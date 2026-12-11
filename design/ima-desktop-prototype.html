@@ -1,0 +1,2006 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>IMA · Liquid Glass Desktop Prototype</title>
+<style>
+  *,*::before,*::after{box-sizing:border-box}
+  html,body{
+    margin:0;
+    padding:0;
+    background:transparent;
+    font-family:"Segoe UI Variable",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
+    -webkit-font-smoothing:antialiased;
+    text-rendering:optimizeLegibility;
+  }
+  button{font-family:inherit;color:inherit}
+
+  .frame{
+    --purple:#8C3BF7;
+    --gold:#FFC82C;
+    --cyan:#00D2D3;
+    --coral:#FF5E7E;
+    --navy:#1E134A;
+    --lav:#F4F0FF;
+
+    /* T3 host theme bindings with clean fallbacks for segmented bar */
+    --host-track:var(--secondary, rgba(30, 19, 74, 0.06));
+    --host-pill:var(--card, rgba(255, 255, 255, 0.88));
+    --host-border:var(--border, rgba(30, 19, 74, 0.12));
+    --host-fg:var(--foreground, #1E134A);
+    --host-muted:var(--muted-foreground, rgba(30, 19, 74, 0.58));
+
+    /* Dark Liquid Glass (Default) */
+    --glass:rgba(20, 13, 48, 0.68);
+    --glass-rim:rgba(244, 240, 255, 0.15);
+    --glass-spec:rgba(244, 240, 255, 0.28);
+    --glass-spec-side:rgba(244, 240, 255, 0.09);
+    --glass-shadow:0 24px 56px -16px rgba(10, 6, 28, 0.64), 0 4px 14px -2px rgba(10, 6, 28, 0.28);
+    --ink:#F4F0FF;
+    --ink-2:rgba(244, 240, 255, 0.72);
+    --ink-3:rgba(244, 240, 255, 0.48);
+    --hairline:rgba(244, 240, 255, 0.11);
+    --well:rgba(12, 7, 32, 0.48);
+    --well-rim:rgba(244, 240, 255, 0.08);
+    --cyan-ink:#32E6E7;
+    --gold-ink:#FFD24D;
+    --coral-ink:#FF7692;
+    --scrim:rgba(12, 8, 28, 0.34);
+
+    width:100%;
+    padding:0;
+    background:transparent;
+  }
+
+  .frame[data-theme="light"]{
+    --glass:rgba(244, 240, 255, 0.76);
+    --glass-rim:rgba(30, 19, 74, 0.12);
+    --glass-spec:rgba(255, 255, 255, 0.94);
+    --glass-spec-side:rgba(255, 255, 255, 0.50);
+    --glass-shadow:0 24px 56px -16px rgba(30, 19, 74, 0.22), 0 4px 12px -2px rgba(30, 19, 74, 0.09);
+    --ink:#1E134A;
+    --ink-2:rgba(30, 19, 74, 0.68);
+    --ink-3:rgba(30, 19, 74, 0.46);
+    --hairline:rgba(30, 19, 74, 0.10);
+    --well:rgba(30, 19, 74, 0.055);
+    --well-rim:rgba(30, 19, 74, 0.08);
+    --cyan-ink:#008B8D;
+    --gold-ink:#B58000;
+    --coral-ink:#D9385A;
+    --scrim:rgba(244, 240, 255, 0.30);
+  }
+
+  /* ——— Whisper-thin Apple Segmented Bar ——— */
+  .controls{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:8px;
+    margin-bottom:8px;
+    flex-wrap:wrap;
+  }
+
+  .seg-wrap{
+    position:relative;
+    display:inline-flex;
+    align-items:center;
+    padding:2px;
+    border-radius:9px;
+    background:var(--host-track);
+    border:1px solid var(--host-border);
+    backdrop-filter:blur(16px) saturate(150%);
+    -webkit-backdrop-filter:blur(16px) saturate(150%);
+  }
+
+  .seg-indicator{
+    position:absolute;
+    top:2px;
+    bottom:2px;
+    left:2px;
+    border-radius:7px;
+    background:var(--host-pill);
+    border:1px solid var(--host-border);
+    box-shadow:0 1px 3px rgba(30, 19, 74, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.45);
+    pointer-events:none;
+    transition:transform 320ms cubic-bezier(0.22, 1, 0.36, 1), width 320ms cubic-bezier(0.22, 1, 0.36, 1);
+    z-index:0;
+  }
+
+  .segbtn{
+    position:relative;
+    z-index:1;
+    appearance:none;
+    border:0;
+    background:transparent;
+    color:var(--host-muted);
+    font-size:11.5px;
+    font-weight:500;
+    letter-spacing:0;
+    padding:4px 10px;
+    border-radius:7px;
+    cursor:pointer;
+    white-space:nowrap;
+    transition:color 150ms ease, transform 100ms ease-out;
+    user-select:none;
+  }
+  .segbtn:hover{color:var(--host-fg)}
+  .segbtn:active{transform:scale(0.96)}
+  .segbtn.on{color:var(--host-fg);font-weight:600}
+
+  .theme-seg{
+    display:inline-flex;
+    align-items:center;
+    padding:2px;
+    border-radius:9px;
+    background:var(--host-track);
+    border:1px solid var(--host-border);
+  }
+  .tbtn{
+    display:inline-flex;
+    align-items:center;
+    gap:4px;
+    appearance:none;
+    border:1px solid transparent;
+    background:transparent;
+    color:var(--host-muted);
+    font-size:11px;
+    font-weight:500;
+    padding:4px 8px;
+    border-radius:7px;
+    cursor:pointer;
+    transition:color 150ms ease, background 150ms ease, transform 100ms ease-out;
+  }
+  .tbtn:hover{color:var(--host-fg)}
+  .tbtn:active{transform:scale(0.96)}
+  .tbtn.on{
+    background:var(--host-pill);
+    border-color:var(--host-border);
+    color:var(--host-fg);
+    font-weight:600;
+    box-shadow:0 1px 2px rgba(30, 19, 74, 0.08);
+  }
+  .tbtn svg{width:11px;height:11px;flex:none}
+
+  /* ——— 16:9 Desktop Stage ——— */
+  .stage{
+    position:relative;
+    width:100%;
+    aspect-ratio:16/9;
+    border-radius:16px;
+    overflow:hidden;
+    container-type:inline-size;
+    isolation:isolate;
+    background:#14151c;
+    color:var(--ink);
+    box-shadow:0 20px 50px -24px rgba(15, 10, 36, 0.45), 0 0 0 1px rgba(30, 19, 74, 0.12);
+    user-select:none;
+    touch-action:none;
+  }
+
+  .stage > img.wall{
+    position:absolute;
+    inset:0;
+    width:100%;
+    height:100%;
+    object-fit:cover;
+    pointer-events:none;
+    user-select:none;
+  }
+
+  /* ——— Multi-Layered Apple Liquid Glass ——— */
+  .glass{
+    background:var(--glass);
+    border:1px solid var(--glass-rim);
+    backdrop-filter:blur(36px) saturate(190%);
+    -webkit-backdrop-filter:blur(36px) saturate(190%);
+    box-shadow:
+      var(--glass-shadow),
+      inset 0 1px 0 var(--glass-spec),
+      inset 1px 0 0 var(--glass-spec-side);
+    color:var(--ink);
+    transition:background 260ms ease, border-color 260ms ease, color 260ms ease, box-shadow 260ms ease;
+  }
+
+  /* ——— Listening Ambient Aura (Apple Intelligence / Siri inspired) ——— */
+  .listen-aura{
+    position:absolute;
+    inset:0;
+    pointer-events:none;
+    opacity:0;
+    z-index:2;
+    transition:opacity 360ms ease;
+    background:
+      radial-gradient(65% 42% at 50% 92%, rgba(0, 210, 211, 0.22), transparent 68%),
+      radial-gradient(45% 40% at 86% 76%, rgba(140, 59, 247, 0.28), transparent 72%),
+      linear-gradient(180deg, rgba(140, 59, 247, 0.08) 0%, transparent 24%, transparent 72%, rgba(0, 210, 211, 0.12) 100%);
+    box-shadow:inset 0 0 0 1.5px rgba(0, 210, 211, 0.22), inset 0 0 3.5cqw rgba(140, 59, 247, 0.18);
+  }
+  .stage[data-state="1"] .listen-aura{opacity:1}
+
+  /* ——— Safety Gate Calm Focus Scrim ——— */
+  .gate-scrim{
+    position:absolute;
+    inset:0;
+    z-index:4;
+    pointer-events:none;
+    background:var(--scrim);
+    opacity:0;
+    transition:opacity 300ms ease;
+  }
+  .stage[data-state="3"] .gate-scrim{opacity:1}
+
+  /* ——— Privacy Blackout Demo Overlay ——— */
+  .privacy-veil{
+    position:absolute;
+    inset:0;
+    z-index:20;
+    display:flex;
+    align-items:center;
+    justify-content:center;
+    background:rgba(14, 9, 34, 0.86);
+    backdrop-filter:blur(28px);
+    -webkit-backdrop-filter:blur(28px);
+    color:#F4F0FF;
+    opacity:0;
+    visibility:hidden;
+    pointer-events:none;
+    transition:opacity 220ms ease, visibility 220ms;
+  }
+  .privacy-veil.on{opacity:1;visibility:visible;pointer-events:auto}
+  .privacy-card{
+    display:flex;
+    align-items:center;
+    gap:1.1cqw;
+    padding:1.1cqw 1.6cqw;
+    border-radius:1.4cqw;
+    background:rgba(30, 19, 74, 0.85);
+    border:1px solid rgba(255, 94, 126, 0.35);
+    box-shadow:0 20px 50px rgba(0,0,0,0.45);
+    font-size:1.35cqw;
+  }
+  .privacy-card svg{width:1.8cqw;height:1.8cqw;color:var(--coral);flex:none}
+
+  /* ——— Refined Windows LTspice XVII Window ——— */
+  .ltspice{
+    position:absolute;
+    left:3.2cqw;
+    top:5.2cqw;
+    width:49.5cqw;
+    height:38.8cqw;
+    z-index:3;
+    display:flex;
+    flex-direction:column;
+    border-radius:1.15cqw;
+    overflow:hidden;
+    background:rgba(252, 252, 254, 0.96);
+    border:1px solid rgba(30, 19, 74, 0.14);
+    box-shadow:0 20px 48px -16px rgba(14, 10, 32, 0.36), 0 2px 6px rgba(14, 10, 32, 0.08);
+    color:#1E134A;
+    opacity:0;
+    visibility:hidden;
+    pointer-events:none;
+    transform:translate3d(0, 1cqw, 0) scale(0.96);
+    transition:opacity 280ms ease, transform 360ms cubic-bezier(0.22, 1, 0.36, 1), filter 300ms ease, visibility 300ms;
+  }
+  .stage[data-state="2"] .ltspice{
+    opacity:1;
+    visibility:visible;
+    pointer-events:auto;
+    transform:translate3d(0, 0, 0) scale(1);
+  }
+  .stage[data-state="3"] .ltspice{
+    opacity:0.55;
+    visibility:visible;
+    transform:translate3d(0, 0, 0) scale(0.985);
+    filter:saturate(0.8);
+  }
+
+  .lt-titlebar{
+    display:flex;
+    align-items:center;
+    gap:0.75cqw;
+    padding:0.68cqw 1cqw;
+    background:linear-gradient(180deg, #ffffff, #f5f5fa);
+    border-bottom:1px solid rgba(30, 19, 74, 0.08);
+    font-size:1.18cqw;
+  }
+  .lt-app-ic{
+    width:1.4cqw;
+    height:1.4cqw;
+    border-radius:0.35cqw;
+    background:linear-gradient(135deg, #2d3858, #1E134A);
+    display:grid;
+    place-items:center;
+    color:#F4F0FF;
+    flex:none;
+  }
+  .lt-app-ic svg{width:0.95cqw;height:0.95cqw}
+  .lt-title{font-weight:600;letter-spacing:-0.01em;color:#1E134A}
+  .lt-doc{color:rgba(30, 19, 74, 0.55);font-size:1.12cqw}
+  .lt-win-btns{
+    margin-left:auto;
+    display:flex;
+    align-items:center;
+    gap:0.95cqw;
+    color:rgba(30, 19, 74, 0.48);
+  }
+  .lt-win-btns svg{width:0.95cqw;height:0.95cqw}
+
+  .lt-toolbar{
+    display:flex;
+    align-items:center;
+    gap:1.15cqw;
+    padding:0.46cqw 1.05cqw;
+    background:#fafafd;
+    border-bottom:1px solid rgba(30, 19, 74, 0.07);
+    font-size:1.05cqw;
+    color:rgba(30, 19, 74, 0.62);
+  }
+  .lt-tools-ic{
+    margin-left:auto;
+    display:flex;
+    align-items:center;
+    gap:0.85cqw;
+    color:rgba(30, 19, 74, 0.58);
+  }
+  .lt-tools-ic svg{width:1.15cqw;height:1.15cqw}
+
+  .lt-canvas{
+    position:relative;
+    flex:1;
+    background:#fdfdfe;
+    overflow:hidden;
+  }
+  .lt-canvas svg{
+    width:100%;
+    height:100%;
+    display:block;
+  }
+
+  /* Luminous Cyan Focus Reticle on R2 */
+  .focus-reticle{
+    position:absolute;
+    left:27%;
+    top:16%;
+    width:22.5%;
+    height:22%;
+    border-radius:0.85cqw;
+    background:rgba(0, 210, 211, 0.09);
+    border:1.5px solid rgba(0, 210, 211, 0.72);
+    box-shadow:0 0 0 0.35cqw rgba(0, 210, 211, 0.12), 0 8px 20px -6px rgba(0, 210, 211, 0.35);
+    pointer-events:none;
+    transition:all 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .focus-reticle::before{
+    content:"R2 · Focus";
+    position:absolute;
+    left:0.55cqw;
+    top:-1.55cqw;
+    padding:0.16cqw 0.52cqw;
+    border-radius:999px;
+    background:#1E134A;
+    color:#32E6E7;
+    font-size:0.95cqw;
+    font-weight:600;
+    letter-spacing:0.02em;
+    box-shadow:0 4px 10px rgba(30, 19, 74, 0.22);
+    white-space:nowrap;
+  }
+  .focus-reticle.updated{
+    background:rgba(140, 59, 247, 0.10);
+    border-color:rgba(140, 59, 247, 0.78);
+    box-shadow:0 0 0 0.45cqw rgba(140, 59, 247, 0.16);
+  }
+  .focus-reticle.updated::before{
+    content:"R2 · Updated";
+    color:#F4F0FF;
+    background:#8C3BF7;
+  }
+
+  /* ——— HUD Panels (Materialize from Orb) ——— */
+  .hud{
+    position:absolute;
+    left:0;
+    top:0;
+    z-index:6;
+    opacity:0;
+    visibility:hidden;
+    pointer-events:none;
+    transform-origin:85% 95%;
+    transform:scale(0.86) translate3d(0, 0.8cqw, 0);
+    transition:
+      opacity 220ms ease,
+      transform 340ms cubic-bezier(0.22, 1, 0.36, 1),
+      visibility 340ms;
+  }
+  .stage[data-state="2"] #hudQA,
+  .stage[data-state="3"] #hudGate,
+  .stage[data-state="1"] #transcript{
+    opacity:1;
+    visibility:visible;
+    pointer-events:auto;
+    transform:scale(1) translate3d(0, 0, 0);
+  }
+
+  /* ——— State 2: Screen Q&A HUD ——— */
+  #hudQA{
+    left:55.2cqw;
+    top:15.5cqw;
+    width:39.2cqw;
+    padding:1.15cqw 1.35cqw 1.25cqw;
+    border-radius:1.65cqw;
+    font-size:1.28cqw;
+    line-height:1.45;
+  }
+
+  .qa-top{
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:0.6cqw;
+  }
+
+  .voice-wave-btn{
+    appearance:none;
+    border:1px solid transparent;
+    background:var(--well);
+    color:var(--cyan-ink);
+    height:2.05cqw;
+    padding:0 0.68cqw;
+    border-radius:999px;
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    gap:0.24cqw;
+    cursor:pointer;
+    transition:background 150ms ease, border-color 150ms ease, color 150ms ease, transform 100ms ease-out;
+  }
+  .voice-wave-btn:hover{
+    background:rgba(0, 210, 211, 0.14);
+    border-color:rgba(0, 210, 211, 0.28);
+  }
+  .voice-wave-btn:active{transform:scale(0.92)}
+  .voice-wave-btn i{
+    display:block;
+    width:0.21cqw;
+    border-radius:999px;
+    background:currentColor;
+    transform-origin:center;
+    animation:eqBeat 1.1s ease-in-out infinite;
+  }
+  .voice-wave-btn i:nth-child(1){height:0.56cqw;animation-delay:0s}
+  .voice-wave-btn i:nth-child(2){height:1.06cqw;animation-delay:0.18s}
+  .voice-wave-btn i:nth-child(3){height:0.72cqw;animation-delay:0.36s}
+  .voice-wave-btn.muted{color:var(--ink-3)}
+  .voice-wave-btn.muted i{
+    animation:none;
+    height:0.22cqw;
+    opacity:0.55;
+  }
+  @keyframes eqBeat{
+    0%,100%{transform:scaleY(0.45);opacity:0.65}
+    50%{transform:scaleY(1);opacity:1}
+  }
+
+  .qa-win{
+    display:flex;
+    align-items:center;
+    gap:0.25cqw;
+  }
+  .ic-btn{
+    appearance:none;
+    border:0;
+    background:transparent;
+    color:var(--ink-3);
+    width:2.05cqw;
+    height:2.05cqw;
+    border-radius:999px;
+    display:grid;
+    place-items:center;
+    cursor:pointer;
+    transition:background 150ms ease, color 150ms ease, transform 100ms ease-out;
+  }
+  .ic-btn:hover{background:var(--well);color:var(--ink)}
+  .ic-btn:active{transform:scale(0.92)}
+  .ic-btn.pinned{
+    color:#FFC82C;
+    background:rgba(255, 200, 44, 0.15);
+  }
+  .ic-btn.pinned svg{fill:rgba(255, 200, 44, 0.28)}
+  .ic-btn svg{width:1.12cqw;height:1.12cqw}
+
+  /* What IMA is saying */
+  .qa-speech{
+    margin:0.95cqw 0 0;
+    font-size:1.38cqw;
+    font-weight:450;
+    line-height:1.48;
+    letter-spacing:-0.005em;
+    color:var(--ink-2);
+  }
+  .qa-speech strong{
+    font-weight:600;
+    color:var(--ink);
+    font-variant-numeric:tabular-nums;
+  }
+  .qa-speech .arrow{
+    color:var(--cyan-ink);
+    font-weight:600;
+  }
+
+  /* Compact single-row bottom action strip */
+  .qa-actions{
+    margin-top:1.15cqw;
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    gap:0.75cqw;
+  }
+  .code-chip{
+    display:inline-flex;
+    align-items:center;
+    gap:0.4cqw;
+    padding:0.32cqw 0.36cqw 0.32cqw 0.78cqw;
+    border-radius:999px;
+    background:var(--well);
+    border:1px solid var(--well-rim);
+    min-width:0;
+  }
+  .code-chip code{
+    font-family:"Cascadia Code","JetBrains Mono",Consolas,monospace;
+    font-size:1.16cqw;
+    font-weight:500;
+    color:var(--ink);
+    letter-spacing:0;
+    white-space:nowrap;
+  }
+  .copy-ic-btn{
+    appearance:none;
+    border:0;
+    background:transparent;
+    color:var(--ink-3);
+    width:1.9cqw;
+    height:1.9cqw;
+    border-radius:999px;
+    display:grid;
+    place-items:center;
+    cursor:pointer;
+    flex:none;
+    transition:background 150ms ease, color 150ms ease, transform 100ms ease-out;
+  }
+  .copy-ic-btn:hover{background:rgba(140, 59, 247, 0.14);color:var(--ink)}
+  .copy-ic-btn:active{transform:scale(0.92)}
+  .copy-ic-btn.copied{
+    color:var(--cyan-ink);
+    background:rgba(0, 210, 211, 0.12);
+  }
+  .copy-ic-btn svg{width:1.05cqw;height:1.05cqw}
+
+  .action-pill{
+    display:inline-flex;
+    align-items:center;
+    gap:0.48cqw;
+    appearance:none;
+    border:0;
+    background:linear-gradient(180deg, #9A52FA 0%, #8C3BF7 100%);
+    color:#FFFFFF;
+    font-size:1.2cqw;
+    font-weight:600;
+    letter-spacing:0;
+    padding:0.62cqw 1.1cqw;
+    border-radius:999px;
+    cursor:pointer;
+    white-space:nowrap;
+    flex:none;
+    box-shadow:0 8px 20px -8px rgba(140, 59, 247, 0.72), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+    transition:filter 150ms ease, transform 100ms ease-out;
+  }
+  .action-pill:hover{filter:brightness(1.06)}
+  .action-pill:active{transform:scale(0.95)}
+  .action-pill svg{width:1.12cqw;height:1.12cqw}
+
+  /* ——— State 1: Listening Dynamic-Island Voice Capsule ——— */
+  #transcript{
+    left:19cqw;
+    top:41.5cqw;
+    width:58cqw;
+    padding:0.95cqw 1.35cqw;
+    border-radius:999px;
+    display:flex;
+    align-items:center;
+    gap:1cqw;
+    transform-origin:100% 50%;
+  }
+  .rec-dot{
+    width:0.75cqw;
+    height:0.75cqw;
+    border-radius:50%;
+    background:var(--coral);
+    box-shadow:0 0 0 0.35cqw rgba(255, 94, 126, 0.2);
+    flex:none;
+    animation:recPulse 1.6s ease-in-out infinite;
+  }
+  @keyframes recPulse{
+    0%,100%{transform:scale(1);opacity:1}
+    50%{transform:scale(0.8);opacity:0.55}
+  }
+  .trans-text{
+    font-size:1.32cqw;
+    font-weight:500;
+    letter-spacing:0;
+    color:var(--ink);
+    white-space:nowrap;
+    overflow:hidden;
+    text-overflow:ellipsis;
+  }
+  .trans-text em{
+    font-style:normal;
+    color:var(--cyan-ink);
+    font-weight:600;
+  }
+  .siri-wave{
+    margin-left:auto;
+    display:flex;
+    align-items:center;
+    gap:0.28cqw;
+    height:1.6cqw;
+    flex:none;
+  }
+  .siri-wave i{
+    display:block;
+    width:0.26cqw;
+    border-radius:999px;
+    background:linear-gradient(180deg, var(--cyan), var(--purple));
+    animation:siriBar 0.9s ease-in-out infinite;
+  }
+  .siri-wave i:nth-child(1){height:0.65cqw;animation-delay:0s}
+  .siri-wave i:nth-child(2){height:1.35cqw;animation-delay:0.12s}
+  .siri-wave i:nth-child(3){height:0.95cqw;animation-delay:0.24s}
+  .siri-wave i:nth-child(4){height:1.5cqw;animation-delay:0.36s}
+  .siri-wave i:nth-child(5){height:0.75cqw;animation-delay:0.48s}
+  @keyframes siriBar{
+    0%,100%{transform:scaleY(0.45)}
+    50%{transform:scaleY(1.05)}
+  }
+
+  /* ——— State 3: Safety Gate Sheet ——— */
+  #hudGate{
+    left:30.5cqw;
+    top:12.5cqw;
+    width:37.5cqw;
+    padding:1.45cqw 1.55cqw 1.25cqw;
+    border-radius:1.7cqw;
+    font-size:1.28cqw;
+    transform-origin:100% 80%;
+  }
+  .gate-head{
+    display:flex;
+    align-items:center;
+    gap:0.85cqw;
+  }
+  .shield-badge{
+    width:2.75cqw;
+    height:2.75cqw;
+    border-radius:0.85cqw;
+    background:rgba(255, 200, 44, 0.14);
+    border:1px solid rgba(255, 200, 44, 0.34);
+    display:grid;
+    place-items:center;
+    color:var(--gold-ink);
+    flex:none;
+  }
+  .shield-badge svg{width:1.55cqw;height:1.55cqw}
+  .gate-title{
+    font-size:1.48cqw;
+    font-weight:700;
+    letter-spacing:-0.02em;
+    color:var(--ink);
+    line-height:1.18;
+  }
+  .gate-sub{
+    font-size:1.14cqw;
+    color:var(--ink-3);
+    margin-top:0.12cqw;
+  }
+
+  .gate-payload{
+    margin-top:1.1cqw;
+    padding:0.78cqw 1cqw;
+    border-radius:1cqw;
+    background:var(--well);
+    border:1px solid var(--well-rim);
+    display:flex;
+    align-items:center;
+    justify-content:center;
+  }
+  .gate-payload code{
+    font-family:"Cascadia Code","JetBrains Mono",Consolas,monospace;
+    font-size:1.28cqw;
+    font-weight:600;
+    color:var(--cyan-ink);
+  }
+
+  .gate-actions{
+    margin-top:1.15cqw;
+    display:grid;
+    grid-template-columns:1fr 1fr;
+    gap:0.8cqw;
+  }
+  .gbtn{
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    gap:0.55cqw;
+    appearance:none;
+    border-radius:0.95cqw;
+    padding:0.75cqw 1cqw;
+    font-size:1.26cqw;
+    font-weight:600;
+    cursor:pointer;
+    transition:filter 150ms ease, background 150ms ease, transform 100ms ease-out;
+  }
+  .gbtn:active{transform:scale(0.96)}
+  .gbtn.approve{
+    border:0;
+    background:linear-gradient(180deg, #9A52FA 0%, #8C3BF7 100%);
+    color:#FFFFFF;
+    box-shadow:0 10px 24px -10px rgba(140, 59, 247, 0.78), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  }
+  .gbtn.approve:hover{filter:brightness(1.07)}
+  .gbtn.cancel{
+    border:1px solid rgba(255, 94, 126, 0.32);
+    background:rgba(255, 94, 126, 0.10);
+    color:var(--coral-ink);
+  }
+  .gbtn.cancel:hover{background:rgba(255, 94, 126, 0.18)}
+  .gbtn kbd{
+    display:inline-flex;
+    align-items:center;
+    justify-content:center;
+    padding:0.14cqw 0.42cqw;
+    border-radius:0.4cqw;
+    font-family:inherit;
+    font-size:0.98cqw;
+    font-weight:600;
+    background:rgba(255, 255, 255, 0.16);
+    border:1px solid rgba(255, 255, 255, 0.22);
+  }
+  .gbtn.cancel kbd{
+    background:rgba(255, 94, 126, 0.12);
+    border-color:rgba(255, 94, 126, 0.24);
+  }
+  .gbtn svg{width:1.05cqw;height:1.05cqw}
+
+  .gate-foot{
+    margin-top:1.05cqw;
+    padding-top:0.85cqw;
+    border-top:1px solid var(--hairline);
+    display:flex;
+    align-items:center;
+    justify-content:space-between;
+    font-size:1.06cqw;
+    color:var(--ink-3);
+  }
+  .foot-link{
+    display:inline-flex;
+    align-items:center;
+    gap:0.38cqw;
+    appearance:none;
+    border:0;
+    background:transparent;
+    padding:0.2cqw 0.4cqw;
+    border-radius:0.5cqw;
+    color:var(--ink-2);
+    font-size:1.06cqw;
+    font-weight:500;
+    cursor:pointer;
+    transition:background 150ms ease, color 150ms ease;
+  }
+  .foot-link:hover{background:var(--well);color:var(--ink)}
+  .foot-link.kill:hover{color:var(--coral-ink)}
+  .foot-link svg{width:1.05cqw;height:1.05cqw}
+
+  /* ——— State 4: Brand Kit Showcase ——— */
+  .brandkit{
+    position:absolute;
+    left:3.5cqw;
+    top:6.2cqw;
+    width:81cqw;
+    padding:1.5cqw 1.65cqw;
+    border-radius:1.75cqw;
+    z-index:5;
+    opacity:0;
+    visibility:hidden;
+    pointer-events:none;
+    transform:scale(0.95) translate3d(0, 0.8cqw, 0);
+    transition:opacity 240ms ease, transform 340ms cubic-bezier(0.22, 1, 0.36, 1), visibility 340ms;
+  }
+  .stage[data-state="4"] .brandkit{
+    opacity:1;
+    visibility:visible;
+    pointer-events:auto;
+    transform:scale(1) translate3d(0, 0, 0);
+  }
+
+  .bk-head{
+    display:flex;
+    align-items:baseline;
+    justify-content:space-between;
+    padding-bottom:0.85cqw;
+    border-bottom:1px solid var(--hairline);
+  }
+  .bk-head h2{
+    margin:0;
+    font-size:1.55cqw;
+    font-weight:700;
+    letter-spacing:-0.02em;
+    color:var(--ink);
+  }
+  .bk-head span{
+    font-size:1.1cqw;
+    color:var(--ink-3);
+    letter-spacing:0.015em;
+  }
+
+  .bk-grid{
+    margin-top:1.05cqw;
+    display:grid;
+    grid-template-columns:1.38fr 1fr;
+    gap:1.4cqw;
+    align-items:start;
+  }
+
+  .expr-grid{
+    display:grid;
+    grid-template-columns:repeat(4, 1fr);
+    gap:0.65cqw;
+  }
+  .expr-card{
+    appearance:none;
+    display:flex;
+    flex-direction:column;
+    align-items:center;
+    gap:0.35cqw;
+    padding:0.55cqw 0.4cqw;
+    border-radius:1cqw;
+    background:var(--well);
+    border:1px solid var(--well-rim);
+    cursor:pointer;
+    transition:background 150ms ease, border-color 150ms ease, transform 100ms ease-out;
+  }
+  .expr-card:hover{
+    background:rgba(140, 59, 247, 0.14);
+    border-color:rgba(140, 59, 247, 0.38);
+  }
+  .expr-card:active{transform:scale(0.95)}
+  .expr-card.on{
+    background:rgba(140, 59, 247, 0.22);
+    border-color:rgba(140, 59, 247, 0.72);
+    box-shadow:0 6px 16px -8px rgba(140, 59, 247, 0.65);
+  }
+  .expr-card svg{width:4.4cqw;height:4.4cqw;display:block}
+  .expr-card span{
+    font-size:0.98cqw;
+    font-weight:500;
+    color:var(--ink-2);
+    text-transform:capitalize;
+    letter-spacing:0.01em;
+  }
+  .expr-card.on span{color:var(--ink);font-weight:600}
+
+  .bk-right{
+    display:flex;
+    flex-direction:column;
+    gap:0.95cqw;
+  }
+  .bk-sub{
+    font-size:1.04cqw;
+    font-weight:600;
+    letter-spacing:0.02em;
+    color:var(--ink-3);
+    text-transform:uppercase;
+    margin-bottom:0.45cqw;
+  }
+  .swatches{
+    display:grid;
+    grid-template-columns:1fr 1fr;
+    gap:0.55cqw;
+  }
+  .swatch{
+    appearance:none;
+    display:flex;
+    align-items:center;
+    gap:0.65cqw;
+    padding:0.52cqw 0.65cqw;
+    border-radius:0.9cqw;
+    background:var(--well);
+    border:1px solid var(--well-rim);
+    text-align:left;
+    cursor:pointer;
+    transition:border-color 150ms ease, transform 100ms ease-out;
+  }
+  .swatch:hover{border-color:rgba(140, 59, 247, 0.45)}
+  .swatch:active{transform:scale(0.96)}
+  .sw-chip{
+    width:2.1cqw;
+    height:2.1cqw;
+    border-radius:0.58cqw;
+    flex:none;
+    box-shadow:inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 2px 6px rgba(0, 0, 0, 0.16);
+  }
+  .sw-meta{min-width:0}
+  .sw-name{
+    font-size:1.05cqw;
+    font-weight:600;
+    color:var(--ink);
+    white-space:nowrap;
+    overflow:hidden;
+    text-overflow:ellipsis;
+  }
+  .sw-hex{
+    font-family:"Cascadia Code","JetBrains Mono",Consolas,monospace;
+    font-size:0.96cqw;
+    color:var(--ink-3);
+  }
+
+  .mat-chips{
+    display:grid;
+    grid-template-columns:1fr 1fr;
+    gap:0.65cqw;
+  }
+  .mchip{
+    appearance:none;
+    display:flex;
+    align-items:center;
+    gap:0.65cqw;
+    padding:0.65cqw 0.75cqw;
+    border-radius:0.95cqw;
+    background:var(--well);
+    border:1px solid var(--well-rim);
+    cursor:pointer;
+    text-align:left;
+    transition:border-color 150ms ease, transform 100ms ease-out;
+  }
+  .mchip:hover{border-color:rgba(140, 59, 247, 0.45)}
+  .mchip:active{transform:scale(0.96)}
+  .mchip.on{border-color:rgba(140, 59, 247, 0.75);background:rgba(140, 59, 247, 0.14)}
+  .mprev{
+    width:2.2cqw;
+    height:2.2cqw;
+    border-radius:0.6cqw;
+    flex:none;
+  }
+  .mprev.dark{
+    background:rgba(20, 13, 48, 0.85);
+    border:1px solid rgba(244, 240, 255, 0.25);
+    box-shadow:inset 0 1px 0 rgba(244, 240, 255, 0.35);
+  }
+  .mprev.light{
+    background:rgba(244, 240, 255, 0.92);
+    border:1px solid rgba(30, 19, 74, 0.16);
+    box-shadow:inset 0 1px 0 #ffffff;
+  }
+  .mchip b{display:block;font-size:1.08cqw;color:var(--ink)}
+  .mchip span{display:block;font-size:0.95cqw;color:var(--ink-3)}
+
+  /* ——— Floating Purple Magnifying-Glass Orb ——— */
+  .orb{
+    position:absolute;
+    left:0;
+    top:0;
+    width:8.2cqw;
+    height:8.2cqw;
+    z-index:12;
+    cursor:grab;
+    outline:none;
+    will-change:transform;
+    transform-origin:center center;
+  }
+  .orb.dragging{cursor:grabbing}
+  .orb:focus-visible .orb-body{
+    filter:drop-shadow(0 0 0.7cqw rgba(0, 210, 211, 0.75)) drop-shadow(0 1.1cqw 1.8cqw rgba(14, 8, 36, 0.46));
+  }
+
+  /* Delicate luminous ambient halo */
+  .orb-aura{
+    position:absolute;
+    inset:-18%;
+    border-radius:50%;
+    pointer-events:none;
+    background:radial-gradient(circle, rgba(0, 210, 211, 0.24) 0%, rgba(140, 59, 247, 0.12) 48%, transparent 72%);
+    opacity:0.55;
+    transform:scale(0.92);
+    animation:auraBreath 3.4s ease-in-out infinite;
+    transition:opacity 280ms ease, transform 280ms ease;
+  }
+  .stage[data-state="1"] .orb-aura{
+    inset:-34%;
+    background:radial-gradient(circle, rgba(0, 210, 211, 0.42) 0%, rgba(140, 59, 247, 0.34) 46%, transparent 74%);
+    opacity:1;
+    animation:auraListen 1.8s ease-in-out infinite;
+  }
+  @keyframes auraBreath{
+    0%,100%{transform:scale(0.90);opacity:0.45}
+    50%{transform:scale(1.04);opacity:0.72}
+  }
+  @keyframes auraListen{
+    0%,100%{transform:scale(0.94);opacity:0.85}
+    50%{transform:scale(1.14);opacity:1}
+  }
+
+  .orb-body{
+    position:relative;
+    width:100%;
+    height:100%;
+    filter:drop-shadow(0 1cqw 1.8cqw rgba(16, 8, 42, 0.44)) drop-shadow(0 0.25cqw 0.5cqw rgba(16, 8, 42, 0.22));
+    transition:filter 220ms ease;
+  }
+  .orb-body svg{
+    width:100%;
+    height:100%;
+    display:block;
+    overflow:visible;
+  }
+
+  /* Delicate breathing status micro-pip (no glued-on giant circle) */
+  .orb-pip{
+    position:absolute;
+    left:16%;
+    bottom:16%;
+    width:0.72cqw;
+    height:0.72cqw;
+    border-radius:50%;
+    background:var(--cyan);
+    box-shadow:0 0 0 0.18cqw rgba(20, 13, 48, 0.48), 0 0 0.85cqw var(--cyan);
+    pointer-events:none;
+    animation:pipBreath 2.8s ease-in-out infinite;
+    transition:background 220ms ease, box-shadow 220ms ease;
+  }
+  .stage[data-state="1"] .orb-pip{
+    background:var(--cyan);
+    box-shadow:0 0 0 0.2cqw rgba(20, 13, 48, 0.52), 0 0 1.2cqw var(--cyan);
+  }
+  .stage[data-state="3"] .orb-pip{
+    background:var(--gold);
+    box-shadow:0 0 0 0.18cqw rgba(20, 13, 48, 0.48), 0 0 0.9cqw var(--gold);
+  }
+  @keyframes pipBreath{
+    0%,100%{opacity:0.78;transform:scale(0.92)}
+    50%{opacity:1;transform:scale(1.12)}
+  }
+
+  /* ——— Confirmation Toast ——— */
+  .toast{
+    position:absolute;
+    left:50%;
+    top:3.2cqw;
+    z-index:18;
+    display:inline-flex;
+    align-items:center;
+    gap:0.55cqw;
+    padding:0.55cqw 1.05cqw;
+    border-radius:999px;
+    font-size:1.18cqw;
+    font-weight:500;
+    opacity:0;
+    visibility:hidden;
+    pointer-events:none;
+    transform:translate(-50%, -0.8cqw) scale(0.95);
+    transition:opacity 200ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1), visibility 280ms;
+  }
+  .toast.show{
+    opacity:1;
+    visibility:visible;
+    transform:translate(-50%, 0) scale(1);
+  }
+  .toast svg{width:1.25cqw;height:1.25cqw;color:var(--cyan-ink);flex:none}
+
+  /* ——— Accessibility: Reduced Motion / Transparency / Contrast ——— */
+  @media (prefers-reduced-motion:reduce){
+    *,*::before,*::after{
+      animation-duration:0.01ms !important;
+      animation-iteration-count:1 !important;
+    }
+    .hud,.ltspice,.brandkit,.toast,.seg-indicator{
+      transition:opacity 160ms ease !important;
+      transform:none !important;
+    }
+    .toast.show{transform:translate(-50%, 0) !important}
+  }
+  @media (prefers-reduced-transparency:reduce){
+    .glass{
+      backdrop-filter:none !important;
+      -webkit-backdrop-filter:none !important;
+      background:rgba(20, 13, 48, 0.96);
+    }
+    .frame[data-theme="light"] .glass{
+      background:rgba(244, 240, 255, 0.98);
+    }
+  }
+</style>
+</head>
+<body>
+
+<div class="frame" id="frame" data-theme="dark">
+  <!-- Minimal Apple Segmented Control Bar -->
+  <div class="controls">
+    <div class="seg-wrap" id="segWrap" role="tablist" aria-label="IMA desktop state">
+      <div class="seg-indicator" id="segIndicator" aria-hidden="true"></div>
+      <button class="segbtn" type="button" role="tab" aria-selected="false" data-state="0">Idle</button>
+      <button class="segbtn" type="button" role="tab" aria-selected="false" data-state="1">Listening</button>
+      <button class="segbtn on" type="button" role="tab" aria-selected="true" data-state="2">Screen Q&amp;A</button>
+      <button class="segbtn" type="button" role="tab" aria-selected="false" data-state="3">Safety Gate</button>
+      <button class="segbtn" type="button" role="tab" aria-selected="false" data-state="4">Brand Kit</button>
+    </div>
+
+    <div class="theme-seg" role="group" aria-label="Glass material">
+      <button class="tbtn on" type="button" data-theme-set="dark">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M13.2 9.8A5.5 5.5 0 0 1 6.2 2.8a5.5 5.5 0 1 0 7 7Z"/>
+        </svg>
+        Dark
+      </button>
+      <button class="tbtn" type="button" data-theme-set="light">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="8" cy="8" r="3"/>
+          <path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1"/>
+        </svg>
+        Light
+      </button>
+    </div>
+  </div>
+
+  <!-- 16:9 Windows Desktop Stage -->
+  <div class="stage" id="stage" data-state="2">
+    <img class="wall" src="D:/Project/IMA/design/assets/desktop-wallpaper.png" alt="Windows 11 desktop wallpaper" />
+
+    <div class="listen-aura" aria-hidden="true"></div>
+    <div class="gate-scrim" aria-hidden="true"></div>
+
+    <!-- Refined LTspice XVII Window -->
+    <section class="ltspice" id="ltspice" aria-label="LTspice XVII schematic window">
+      <div class="lt-titlebar">
+        <span class="lt-app-ic" aria-hidden="true">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2 8h2.5l1.5-3.5 2 7 1.8-4.5 1.2 1h3"/>
+          </svg>
+        </span>
+        <span class="lt-title">LTspice XVII</span>
+        <span class="lt-doc">RC_Filter.asc</span>
+        <div class="lt-win-btns" aria-hidden="true">
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><path d="M2 6h8"/></svg>
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2"/></svg>
+          <svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7"/></svg>
+        </div>
+      </div>
+
+      <div class="lt-toolbar">
+        <span>File</span><span>Edit</span><span>View</span><span>Simulate</span><span>Tools</span>
+        <div class="lt-tools-ic" aria-hidden="true">
+          <!-- Wire / Resistor / Cap / Ground / Run -->
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 8h12"/><circle cx="2" cy="8" r="1.2" fill="currentColor"/><circle cx="14" cy="8" r="1.2" fill="currentColor"/></svg>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8h2l1.2-3 2 6 2-6 2 6 1.3-3h2.5"/></svg>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M2 8h4.5M9.5 8H14M6.5 3.5v9M9.5 3.5v9"/></svg>
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M8 2.5v5.5M4 8h8M5.5 10.6h5M7 13.2h2"/></svg>
+          <svg viewBox="0 0 16 16" fill="none" stroke="#008B8D" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="4.5,3 12.5,8 4.5,13"/></svg>
+        </div>
+      </div>
+
+      <div class="lt-canvas">
+        <svg viewBox="0 0 460 255" preserveAspectRatio="xMidYMid meet" aria-label="RC low-pass filter schematic">
+          <defs>
+            <pattern id="ltGrid" width="18" height="18" patternUnits="userSpaceOnUse">
+              <circle cx="1" cy="1" r="0.75" fill="rgba(30,19,74,0.14)"/>
+            </pattern>
+          </defs>
+          <rect width="460" height="255" fill="url(#ltGrid)"/>
+
+          <!-- Clean thin-line green schematic traces -->
+          <g fill="none" stroke="#187846" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M72 78 H138"/>
+            <path d="M214 78 H312"/>
+            <path d="M312 78 H392"/>
+            <path d="M72 78 V114"/>
+            <path d="M72 158 V206"/>
+            <path d="M312 78 V118"/>
+            <path d="M312 130 V206"/>
+            <path d="M72 206 H312"/>
+            <path d="M192 206 V222"/>
+          </g>
+
+          <!-- Junction dots -->
+          <circle cx="312" cy="78" r="2.6" fill="#187846"/>
+          <circle cx="192" cy="206" r="2.6" fill="#187846"/>
+
+          <!-- Vin AC Source -->
+          <circle cx="72" cy="136" r="21" fill="#fdfdfe" stroke="#28325C" stroke-width="1.9"/>
+          <path d="M61 136 q5.5 -9 11 0 t11 0" fill="none" stroke="#28325C" stroke-width="1.8" stroke-linecap="round"/>
+          <text x="102" y="132" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="#1E134A">Vin</text>
+          <text x="102" y="146" font-family="Cascadia Code, monospace" font-size="9.5" fill="rgba(30,19,74,0.58)">AC 1.0</text>
+
+          <!-- R2 Resistor -->
+          <path d="M138 78 L145 69 L157 87 L169 69 L181 87 L193 69 L205 87 L214 78"
+                fill="none" stroke="#28325C" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+          <text id="r2Label" x="176" y="59" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#1E134A">R2 = 10k</text>
+
+          <!-- C1 Capacitor -->
+          <path d="M296 118 H328" stroke="#28325C" stroke-width="2.2" stroke-linecap="round"/>
+          <path d="M296 130 H328" stroke="#28325C" stroke-width="2.2" stroke-linecap="round"/>
+          <text x="336" y="122" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="#1E134A">C1</text>
+          <text x="336" y="136" font-family="Cascadia Code, monospace" font-size="9.5" fill="rgba(30,19,74,0.58)">100nF</text>
+
+          <!-- Vout Probe -->
+          <circle cx="392" cy="78" r="3" fill="#00A8A9"/>
+          <text x="401" y="82" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="600" fill="#1E134A">Vout</text>
+
+          <!-- GND Symbol -->
+          <g stroke="#28325C" stroke-width="1.8" stroke-linecap="round">
+            <path d="M180 222 H204"/>
+            <path d="M185 227 H199"/>
+            <path d="M189.5 232 H194.5"/>
+          </g>
+
+          <!-- SPICE directive -->
+          <text id="spiceDirective" x="24" y="242" font-family="Cascadia Code, monospace" font-size="10" fill="rgba(30,19,74,0.52)">.ac dec 20 1 10k</text>
+        </svg>
+
+        <div class="focus-reticle" id="focusReticle" aria-hidden="true"></div>
+      </div>
+    </section>
+
+    <!-- State 2: Screen Q&A Liquid Glass HUD -->
+    <aside class="hud glass" id="hudQA" role="dialog" aria-label="IMA Screen Q&A">
+      <div class="qa-top">
+        <button class="voice-wave-btn" id="muteBtn" type="button" aria-pressed="false" title="Mute voice summary" aria-label="Mute voice summary">
+          <i></i><i></i><i></i>
+        </button>
+        <div class="qa-win">
+          <button class="ic-btn" id="pinQaBtn" type="button" aria-pressed="false" title="Pin floating bubble" aria-label="Pin floating bubble">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9.8 2.4 13.6 6.2 11.4 8.4l.4 2.8-2.4-2.4-3.6 3.6-1-1 3.6-3.6-2.4-2.4 2.8.4 1-3.4Z"/>
+            </svg>
+          </button>
+          <button class="ic-btn" id="closeQaBtn" type="button" title="Close to Idle" aria-label="Close HUD">
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" aria-hidden="true">
+              <path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <p class="qa-speech">
+        Bumping R2 to <strong>47k</strong> drops the cutoff from <strong>159&nbsp;Hz</strong> <span class="arrow">→</span> <strong>33.9&nbsp;Hz</strong>, filtering out 60&nbsp;Hz hum without affecting passband gain.
+      </p>
+
+      <div class="qa-actions">
+        <div class="code-chip">
+          <code>.param R2=47k</code>
+          <button class="copy-ic-btn" id="copyBtn" type="button" title="Copy .param R2=47k" aria-label="Copy SPICE parameter">
+            <svg id="copyIc" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/>
+              <path d="M10.5 5.5V4A1.5 1.5 0 0 0 9 2.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5"/>
+            </svg>
+            <svg id="copiedIc" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="display:none">
+              <path d="M3.2 8.4 6.4 11.6 12.8 4.8"/>
+            </svg>
+          </button>
+        </div>
+        <button class="action-pill" id="pasteBtn" type="button">
+          Paste into LTspice
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3.5 8h9M8.8 4.2 12.6 8l-3.8 3.8"/>
+          </svg>
+        </button>
+      </div>
+    </aside>
+
+    <!-- State 1: Listening Dynamic-Island Voice Capsule -->
+    <div class="hud glass" id="transcript" role="status" aria-label="Live voice transcript">
+      <span class="rec-dot" aria-hidden="true"></span>
+      <div class="trans-text">“Hey IMA — what if I bump <em>R2 to 47k</em> on this schematic?”</div>
+      <div class="siri-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+    </div>
+
+    <!-- State 3: Safety Gate Permission Sheet -->
+    <section class="hud glass" id="hudGate" role="dialog" aria-label="IMA Safety Gate Approval">
+      <div class="gate-head">
+        <div class="shield-badge" aria-hidden="true">
+          <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M9 2 3.2 4.4v4.4c0 3.7 2.5 6.4 5.8 7.4 3.3-1 5.8-3.7 5.8-7.4V4.4L9 2Z"/>
+            <path d="M9 6.2v3.3M9 12h.01"/>
+          </svg>
+        </div>
+        <div>
+          <div class="gate-title">Paste into LTspice?</div>
+          <div class="gate-sub">RC_Filter.asc</div>
+        </div>
+      </div>
+
+      <div class="gate-payload">
+        <code>.param R2=47k</code>
+      </div>
+
+      <div class="gate-actions">
+        <button class="gbtn approve" id="approveBtn" type="button">
+          Approve
+          <kbd aria-label="Enter">
+            <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M11 3v4.5a1 1 0 0 1-1 1H3.5M5.8 6.2 3.3 8.5l2.5 2.3"/></svg>
+          </kbd>
+        </button>
+        <button class="gbtn cancel" id="cancelBtn" type="button">
+          Cancel
+          <kbd>Esc</kbd>
+        </button>
+      </div>
+
+      <div class="gate-foot">
+        <button class="foot-link" id="privacyBtn" type="button" title="Toggle Privacy Shield blackout preview">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.2 8s2.2-4 5.8-4 5.8 4 5.8 4-2.2 4-5.8 4-5.8-4-5.8-4Z"/>
+            <circle cx="8" cy="8" r="1.7"/>
+            <path d="M2.8 13.2 13.2 2.8"/>
+          </svg>
+          Privacy Shield
+        </button>
+        <button class="foot-link kill" id="killBtn" type="button" title="F12 Kill Switch — reset to Idle">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 2.2v4.6M4.8 4a5.2 5.2 0 1 0 6.4 0"/>
+          </svg>
+          F12 Kill
+        </button>
+      </div>
+    </section>
+
+    <!-- State 4: Brand Kit Showcase -->
+    <section class="brandkit glass" id="brandKit" aria-label="IMA Brand Kit">
+      <div class="bk-head">
+        <h2>IMA Brand Kit</h2>
+        <span>12 Mascot Expressions · Click any expression to morph the orb</span>
+      </div>
+      <div class="bk-grid">
+        <div>
+          <div class="bk-sub">Expressions</div>
+          <div class="expr-grid" id="exprGrid"></div>
+        </div>
+        <div class="bk-right">
+          <div>
+            <div class="bk-sub">Palette · Click to copy</div>
+            <div class="swatches" id="swatches"></div>
+          </div>
+          <div>
+            <div class="bk-sub">Liquid Glass Materials</div>
+            <div class="mat-chips">
+              <button class="mchip on" type="button" data-gtheme="dark">
+                <span class="mprev dark"></span>
+                <span><b>Dark Glass</b><span>#1E134A · 68%</span></span>
+              </button>
+              <button class="mchip" type="button" data-gtheme="light">
+                <span class="mprev light"></span>
+                <span><b>Light Glass</b><span>#F4F0FF · 76%</span></span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Floating Purple Magnifying-Glass Orb -->
+    <div class="orb" id="orb" role="button" tabindex="0" aria-label="IMA mascot orb — drag or click">
+      <div class="orb-aura" aria-hidden="true"></div>
+      <div class="orb-body">
+        <svg viewBox="0 0 120 120" aria-hidden="true">
+          <use href="#imaSilhouette" fill="#8C3BF7"/>
+          <!-- Whisper-subtle inner specular top-left rim -->
+          <path clip-path="url(#imaClip)" fill="none" stroke="rgba(255,255,255,0.16)" stroke-width="1.4" d="M18 66 A34 34 0 0 1 67 17"/>
+
+          <!-- Dynamic pure-white eye group -->
+          <use id="orbEyes" href="#exp-happy"></use>
+        </svg>
+      </div>
+      <span class="orb-pip" id="orbPip" aria-hidden="true"></span>
+    </div>
+
+    <!-- Confirmation Toast -->
+    <div class="toast glass" id="toast" role="status" aria-live="polite">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M3.2 8.4 6.4 11.6 12.8 4.8"/>
+      </svg>
+      <span id="toastMsg"></span>
+    </div>
+
+    <!-- Privacy Shield Blackout Veil (Demo toggle from Safety Gate) -->
+    <div class="privacy-veil" id="privacyVeil" role="dialog" aria-label="Privacy Shield Active">
+      <div class="privacy-card">
+        <svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.2 9s2.6-4.5 6.8-4.5S15.8 9 15.8 9s-2.6 4.5-6.8 4.5S2.2 9 2.2 9Z"/>
+          <path d="M3 15 15 3"/>
+        </svg>
+        <div>
+          <div style="font-weight:600">Privacy Shield Active</div>
+          <div style="font-size:1.12cqw;opacity:0.7">Screen capture paused · click anywhere to resume</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Shared Mascot Silhouette & 12 Expression Templates (120x120 coordinate space matching mascot-expressions.jpg) -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
+  <defs>
+    <path id="imaSilhouette" fill="#8C3BF7" d="M106.02 106.40 Q104.20 108.24 102.93 108.78 Q101.67 109.32 99.49 109.48 Q97.32 109.65 95.51 108.94 Q93.70 108.23 92.25 107.13 Q90.80 106.03 82.80 98.42 Q74.81 90.80 73.73 88.99 Q72.65 87.17 72.24 84.09 Q71.83 81.01 70.95 79.93 Q70.07 78.84 69.20 78.37 Q68.33 77.90 67.25 77.89 Q66.16 77.87 61.99 79.65 Q57.83 81.43 54.93 82.14 Q52.03 82.86 47.14 82.85 Q42.25 82.83 38.08 81.76 Q33.91 80.70 31.20 79.41 Q28.48 78.13 25.76 76.17 Q23.04 74.20 21.03 72.17 Q19.01 70.14 17.21 67.61 Q15.41 65.07 13.60 60.91 Q11.79 56.74 11.07 52.75 Q10.36 48.77 10.35 46.23 Q10.35 43.70 11.07 39.89 Q11.80 36.09 12.87 33.37 Q13.95 30.65 16.14 27.21 Q18.33 23.77 20.14 21.77 Q21.96 19.77 25.22 17.39 Q28.48 15.00 31.56 13.56 Q34.64 12.11 37.36 11.38 Q40.07 10.64 44.24 10.32 Q48.41 9.99 52.75 10.71 Q57.10 11.43 59.82 12.49 Q62.54 13.55 65.62 15.38 Q68.70 17.21 71.62 19.94 Q74.54 22.68 75.80 24.31 Q77.05 25.94 78.69 28.84 Q80.33 31.74 81.05 33.73 Q81.78 35.72 82.50 39.17 Q83.23 42.61 83.25 46.41 Q83.26 50.22 82.88 52.57 Q82.50 54.93 81.43 58.19 Q80.36 61.45 78.75 64.35 Q77.14 67.25 77.32 68.88 Q77.51 70.51 78.36 71.54 Q79.20 72.58 79.93 72.93 Q80.65 73.29 83.19 73.51 Q85.72 73.73 86.99 74.44 Q88.26 75.16 97.70 84.06 Q107.13 92.97 107.84 94.24 Q108.56 95.51 108.93 97.86 Q109.29 100.22 108.57 102.39 Q107.84 104.57 106.02 106.40 Z"/>
+    <clipPath id="imaClip"><use href="#imaSilhouette"/></clipPath>
+    <g id="exp-neutral"><path fill="#FFFFFF" fill-rule="evenodd" d="M30.65 29.37 Q31.74 29.45 32.44 30.23 Q33.15 31.01 33.28 31.92 Q33.41 32.83 32.39 35.50 Q31.38 38.17 30.51 41.30 Q29.64 44.42 29.24 45.04 Q28.84 45.67 28.30 46.07 Q27.75 46.46 26.67 46.67 Q25.58 46.87 24.67 46.39 Q23.77 45.92 23.32 44.99 Q22.87 44.06 23.03 42.61 Q23.19 41.16 24.01 38.26 Q24.82 35.36 25.56 33.61 Q26.30 31.87 27.03 31.00 Q27.75 30.13 28.66 29.71 Q29.57 29.28 30.65 29.37 Z M47.50 31.12 Q48.41 31.13 49.36 31.61 Q50.31 32.10 50.69 32.64 Q51.07 33.19 51.23 34.09 Q51.40 35.00 50.10 38.80 Q48.80 42.61 48.51 44.06 Q48.21 45.51 47.58 46.91 Q46.96 48.31 46.41 48.83 Q45.87 49.36 44.60 49.62 Q43.33 49.89 42.79 49.80 Q42.25 49.72 41.70 49.46 Q41.16 49.20 40.62 48.67 Q40.07 48.13 39.74 47.18 Q39.42 46.23 39.43 45.51 Q39.45 44.78 40.17 41.88 Q40.89 38.99 41.98 36.45 Q43.07 33.91 43.74 33.01 Q44.42 32.11 45.51 31.61 Q46.59 31.11 47.50 31.12 Z"/></g>
+    <g id="exp-happy"><path fill="#FFFFFF" fill-rule="evenodd" d="M37.81 42.61 Q37.49 42.97 36.61 43.11 Q35.72 43.24 35.18 42.94 Q34.64 42.64 34.34 42.08 Q34.04 41.52 33.79 39.74 Q33.55 37.95 33.19 37.38 Q32.83 36.81 32.28 36.37 Q31.74 35.92 30.83 35.70 Q29.93 35.48 29.02 35.78 Q28.12 36.09 27.39 36.85 Q26.67 37.62 25.86 39.21 Q25.05 40.80 24.41 41.10 Q23.77 41.40 23.04 41.26 Q22.32 41.12 21.97 40.78 Q21.63 40.43 21.46 39.89 Q21.29 39.35 21.46 38.44 Q21.63 37.54 22.34 36.14 Q23.04 34.73 23.59 34.10 Q24.13 33.47 25.04 32.82 Q25.94 32.16 26.49 31.88 Q27.03 31.60 28.30 31.32 Q29.57 31.05 31.20 31.29 Q32.83 31.54 33.73 32.01 Q34.64 32.47 35.36 33.11 Q36.09 33.74 37.00 35.28 Q37.91 36.81 38.25 38.44 Q38.59 40.07 38.36 41.16 Q38.12 42.25 37.81 42.61 Z M61.76 45.86 Q61.45 46.21 60.72 46.46 Q60.00 46.71 59.28 46.35 Q58.55 45.99 58.28 45.39 Q58.01 44.78 57.66 42.97 Q57.32 41.16 56.94 40.62 Q56.57 40.07 55.80 39.53 Q55.03 38.99 54.01 38.99 Q53.00 38.99 52.10 39.53 Q51.20 40.07 50.88 40.43 Q50.56 40.80 50.01 42.25 Q49.45 43.70 48.93 44.17 Q48.41 44.65 47.68 44.69 Q46.96 44.72 46.54 44.57 Q46.11 44.42 45.71 43.88 Q45.30 43.33 45.35 42.43 Q45.40 41.52 46.41 39.53 Q47.42 37.54 48.27 36.81 Q49.13 36.08 50.76 35.30 Q52.39 34.52 54.20 34.53 Q56.01 34.53 57.57 35.31 Q59.12 36.09 60.07 37.17 Q61.03 38.26 61.31 38.80 Q61.59 39.35 62.01 41.70 Q62.44 44.06 62.25 44.78 Q62.07 45.51 61.76 45.86 Z"/></g>
+    <g id="exp-sad"><path fill="#FFFFFF" fill-rule="evenodd" d="M34.82 35.25 Q35.72 35.26 36.25 35.67 Q36.78 36.09 36.90 36.81 Q37.03 37.54 36.81 38.08 Q36.59 38.62 35.68 39.53 Q34.78 40.43 34.73 42.43 Q34.68 44.42 33.72 48.04 Q32.76 51.67 32.37 52.39 Q31.97 53.12 31.49 53.55 Q31.01 53.98 30.11 54.34 Q29.20 54.69 28.30 54.59 Q27.39 54.50 26.46 53.81 Q25.52 53.12 25.24 52.21 Q24.96 51.30 25.76 47.86 L26.57 44.42 L26.26 44.23 Q25.94 44.03 24.67 44.19 Q23.41 44.34 22.86 44.11 Q22.32 43.88 21.81 43.06 Q21.29 42.25 21.37 41.70 Q21.44 41.16 22.06 40.57 Q22.68 39.98 24.61 39.66 Q26.55 39.35 28.24 38.67 Q29.93 38.00 31.92 36.62 Q33.91 35.24 34.82 35.25 Z M52.03 57.39 Q51.30 57.73 50.40 57.71 Q49.49 57.69 48.77 57.38 Q48.04 57.07 47.57 56.54 Q47.09 56.01 46.76 55.11 Q46.43 54.20 46.37 51.12 Q46.32 48.04 46.77 45.33 Q47.22 42.61 46.57 41.52 Q45.91 40.43 45.77 39.89 Q45.62 39.35 45.89 38.62 Q46.16 37.90 46.74 37.54 Q47.32 37.18 48.33 37.36 Q49.35 37.54 50.40 38.80 Q51.45 40.07 52.64 41.19 Q53.84 42.31 54.75 42.91 Q55.65 43.52 57.46 44.38 Q59.28 45.25 59.78 45.92 Q60.28 46.59 60.23 47.32 Q60.18 48.04 59.55 48.55 Q58.91 49.06 58.37 49.16 Q57.83 49.27 56.56 48.84 Q55.29 48.41 54.93 48.46 L54.57 48.51 L54.19 52.08 Q53.82 55.65 53.29 56.36 Q52.75 57.06 52.03 57.39 Z"/></g>
+    <g id="exp-surprised"><path fill="#FFFFFF" fill-rule="evenodd" d="M29.38 27.13 Q30.83 26.82 32.46 27.14 Q34.09 27.46 34.82 27.88 Q35.54 28.29 36.27 29.11 Q37.00 29.93 37.84 31.56 Q38.68 33.19 38.97 34.46 Q39.25 35.72 39.28 36.63 Q39.30 37.54 38.93 39.53 Q38.56 41.52 37.75 43.33 Q36.93 45.14 35.50 46.59 Q34.07 48.04 32.99 48.55 Q31.92 49.05 31.01 49.24 Q30.11 49.42 28.30 49.06 Q26.49 48.69 25.20 47.64 Q23.91 46.59 22.94 44.78 Q21.97 42.97 21.69 40.98 Q21.41 38.99 21.71 36.99 Q22.00 35.00 22.38 33.91 Q22.77 32.83 23.54 31.58 Q24.31 30.33 25.04 29.57 Q25.76 28.80 26.85 28.12 Q27.93 27.43 29.38 27.13 Z M52.57 30.18 Q54.02 29.99 55.29 30.34 Q56.56 30.69 58.06 31.94 Q59.56 33.19 60.22 34.46 Q60.87 35.72 61.25 36.99 Q61.62 38.26 61.67 39.89 Q61.72 41.52 61.40 43.33 Q61.08 45.14 60.12 46.96 Q59.15 48.77 57.85 49.99 Q56.56 51.22 54.93 51.90 Q53.30 52.58 51.67 52.42 Q50.04 52.26 49.35 51.96 Q48.67 51.67 47.78 50.94 Q46.88 50.22 46.12 49.13 Q45.35 48.04 44.92 46.96 Q44.48 45.87 44.27 43.70 Q44.07 41.52 44.20 40.25 Q44.32 38.99 44.71 37.72 Q45.10 36.45 46.10 34.82 Q47.11 33.19 48.03 32.36 Q48.95 31.53 50.04 30.94 Q51.12 30.36 52.57 30.18 Z M30.32 31.51 Q31.20 31.29 32.10 31.73 Q33.01 32.16 33.53 32.86 Q34.05 33.55 34.39 34.82 Q34.73 36.09 34.75 37.17 Q34.77 38.26 34.43 39.53 Q34.09 40.80 33.37 42.03 Q32.64 43.26 31.92 43.88 Q31.20 44.49 30.47 44.70 Q29.75 44.91 28.96 44.66 Q28.17 44.42 27.51 43.76 Q26.85 43.10 26.35 41.59 Q25.85 40.07 25.83 39.35 Q25.80 38.62 26.14 37.13 Q26.49 35.64 27.10 34.41 Q27.72 33.19 28.58 32.46 Q29.45 31.74 30.32 31.51 Z M53.12 34.65 Q54.02 34.50 54.55 34.75 Q55.08 35.00 55.82 35.78 Q56.56 36.56 56.92 37.75 Q57.28 38.95 57.28 40.39 Q57.28 41.84 56.92 43.23 Q56.56 44.61 55.86 45.60 Q55.17 46.59 54.59 47.14 Q54.02 47.68 52.93 47.93 Q51.85 48.19 51.05 47.75 Q50.26 47.32 49.73 46.59 Q49.21 45.87 48.82 44.24 Q48.43 42.61 48.45 41.88 Q48.48 41.16 48.71 40.06 Q48.95 38.97 49.75 37.53 Q50.56 36.09 51.38 35.44 Q52.21 34.80 53.12 34.65 Z"/></g>
+    <g id="exp-angry"><path fill="#FFFFFF" fill-rule="evenodd" d="M24.54 29.82 Q25.22 29.35 25.94 29.42 Q26.67 29.49 27.39 29.96 Q28.12 30.44 32.10 33.94 Q36.09 37.43 36.77 38.39 Q37.46 39.35 37.48 39.71 Q37.50 40.07 37.16 40.68 Q36.81 41.28 36.45 41.53 Q36.09 41.78 35.14 42.01 L34.19 42.25 L33.87 43.03 Q33.55 43.82 33.18 45.57 Q32.81 47.32 32.35 48.04 Q31.89 48.77 31.27 49.18 Q30.65 49.59 29.93 49.68 Q29.20 49.77 28.48 49.65 Q27.75 49.53 27.03 49.04 Q26.30 48.54 25.90 47.75 Q25.49 46.96 25.40 46.23 Q25.31 45.51 26.18 40.80 Q27.05 36.09 26.86 35.68 Q26.67 35.26 25.30 34.05 Q23.93 32.83 23.65 32.10 Q23.38 31.38 23.62 30.83 Q23.86 30.29 24.54 29.82 Z M58.37 34.56 Q58.91 34.74 59.42 35.41 Q59.92 36.09 59.89 36.63 Q59.85 37.17 59.20 37.93 Q58.55 38.68 56.94 39.38 Q55.34 40.07 54.95 41.16 Q54.57 42.25 54.09 45.51 Q53.62 48.77 53.19 50.10 Q52.75 51.43 52.39 51.86 Q52.03 52.28 51.12 52.74 Q50.22 53.20 49.49 53.18 Q48.77 53.16 48.04 52.90 Q47.32 52.64 46.50 51.61 Q45.68 50.58 45.66 49.31 Q45.65 48.04 45.94 46.26 Q46.23 44.47 46.05 44.20 Q45.87 43.93 45.03 43.45 Q44.20 42.97 43.97 42.43 Q43.74 41.88 43.77 41.34 Q43.80 40.80 44.29 40.26 Q44.78 39.73 45.51 39.36 Q46.23 38.99 51.12 36.89 Q56.01 34.80 56.92 34.59 Q57.83 34.38 58.37 34.56 Z"/></g>
+    <g id="exp-confused"><path fill="#FFFFFF" fill-rule="evenodd" d="M59.94 32.83 Q59.67 33.55 59.20 33.88 Q58.73 34.21 58.01 34.15 Q57.28 34.09 56.92 33.88 Q56.56 33.67 55.65 32.47 Q54.75 31.26 54.02 30.74 Q53.30 30.21 52.21 29.89 Q51.12 29.57 49.49 29.58 Q47.86 29.59 47.26 29.04 Q46.65 28.48 46.56 27.93 Q46.47 27.39 46.64 26.85 Q46.81 26.30 47.34 25.82 Q47.86 25.34 49.31 25.20 Q50.76 25.06 52.21 25.21 Q53.66 25.37 54.93 25.93 Q56.20 26.50 57.04 27.13 Q57.88 27.75 58.99 29.38 Q60.09 31.01 60.15 31.56 Q60.21 32.10 59.94 32.83 Z M31.01 29.19 Q31.92 29.28 32.72 29.97 Q33.52 30.65 33.68 31.38 Q33.85 32.10 33.78 32.64 Q33.72 33.19 32.82 35.34 Q31.92 37.48 30.69 41.31 Q29.46 45.14 28.52 45.75 Q27.57 46.36 26.85 46.45 Q26.12 46.54 25.40 46.31 Q24.67 46.07 24.20 45.61 Q23.72 45.14 23.39 44.06 Q23.05 42.97 24.28 38.62 Q25.50 34.28 26.29 32.83 Q27.08 31.38 27.69 30.66 Q28.30 29.94 29.20 29.52 Q30.11 29.09 31.01 29.19 Z M48.22 37.11 Q49.31 36.78 50.04 36.89 Q50.76 36.99 51.33 37.26 Q51.90 37.54 52.57 38.44 Q53.24 39.35 53.34 40.07 Q53.44 40.80 53.34 41.88 Q53.24 42.97 52.91 44.20 Q52.57 45.43 51.67 46.33 Q50.76 47.23 49.86 47.45 Q48.95 47.67 48.04 47.51 Q47.14 47.36 46.41 46.73 Q45.69 46.10 45.34 45.44 Q45.00 44.78 44.91 44.06 Q44.83 43.33 45.28 41.34 Q45.74 39.35 45.96 38.99 Q46.17 38.62 46.65 38.03 Q47.14 37.43 48.22 37.11 Z"/></g>
+    <g id="exp-excited"><path fill="#FFFFFF" fill-rule="evenodd" d="M32.46 27.32 L32.88 27.72 Q33.30 28.12 33.32 29.57 Q33.34 31.01 33.63 32.28 Q33.92 33.55 34.46 34.54 Q35.00 35.54 36.27 36.69 Q37.54 37.85 37.63 38.24 Q37.72 38.62 37.54 38.99 Q37.36 39.35 35.91 39.89 Q34.46 40.43 33.28 41.41 Q32.10 42.38 31.12 44.49 Q30.13 46.59 29.85 47.00 Q29.57 47.40 29.20 47.53 L28.84 47.66 L28.44 47.31 Q28.03 46.96 27.77 44.42 Q27.51 41.88 27.17 40.98 Q26.84 40.07 26.39 39.46 Q25.94 38.85 24.86 38.00 Q23.77 37.15 23.61 36.62 L23.45 36.09 L23.79 35.74 Q24.13 35.39 24.93 35.20 Q25.74 35.00 26.93 34.27 Q28.12 33.54 28.84 32.66 Q29.57 31.77 30.35 29.94 Q31.14 28.12 31.44 27.81 Q31.74 27.51 32.10 27.41 L32.46 27.32 Z M53.48 29.02 L53.84 29.13 Q54.20 29.25 54.42 29.59 Q54.64 29.93 54.88 32.64 Q55.11 35.36 55.56 36.51 Q56.01 37.65 56.64 38.50 Q57.26 39.35 58.46 40.25 Q59.66 41.16 59.80 41.52 L59.94 41.88 L59.61 42.37 Q59.28 42.85 58.01 43.26 Q56.74 43.66 55.41 44.58 Q54.08 45.51 53.23 46.89 Q52.39 48.27 51.81 49.79 Q51.22 51.30 50.54 51.80 L49.86 52.29 L49.49 52.09 Q49.13 51.89 48.90 51.41 Q48.66 50.94 48.49 48.41 Q48.33 45.87 48.00 45.12 Q47.68 44.37 46.96 43.25 Q46.23 42.13 44.96 41.10 Q43.70 40.07 43.64 39.71 Q43.58 39.35 43.82 39.02 Q44.06 38.70 45.87 38.00 Q47.68 37.29 48.41 36.80 Q49.13 36.30 49.86 35.31 Q50.58 34.31 51.49 32.06 Q52.39 29.81 52.93 29.41 L53.48 29.02 Z"/></g>
+    <g id="exp-tired"><path fill="#FFFFFF" fill-rule="evenodd" d="M37.69 40.98 Q37.68 41.52 37.16 42.22 Q36.63 42.91 35.91 43.09 Q35.18 43.27 28.84 42.68 Q22.50 42.10 21.81 41.63 Q21.11 41.16 20.92 40.43 Q20.73 39.71 21.07 38.96 Q21.41 38.20 22.14 37.92 Q22.86 37.63 28.84 38.09 Q34.82 38.55 35.36 38.65 Q35.91 38.76 36.63 39.22 Q37.36 39.68 37.53 40.06 Q37.70 40.43 37.69 40.98 Z M62.03 45.14 Q62.13 45.87 61.99 46.23 Q61.85 46.59 61.38 47.05 Q60.91 47.51 59.46 47.50 Q58.01 47.48 52.57 46.29 Q47.14 45.10 46.49 44.58 Q45.85 44.06 45.70 43.33 Q45.56 42.61 45.80 41.99 Q46.05 41.38 46.41 41.14 Q46.78 40.91 48.59 40.92 Q50.40 40.93 55.65 42.12 Q60.91 43.31 61.42 43.86 Q61.93 44.42 62.03 45.14 Z"/></g>
+    <g id="exp-wink"><path fill="#FFFFFF" fill-rule="evenodd" d="M38.30 41.70 Q38.17 42.79 37.49 43.36 Q36.81 43.94 36.09 43.84 Q35.36 43.75 34.83 43.27 Q34.30 42.79 33.64 41.70 Q32.99 40.62 31.82 39.97 Q30.65 39.33 30.11 39.22 Q29.57 39.12 28.12 39.40 Q26.67 39.69 25.58 40.48 Q24.49 41.26 23.77 41.47 Q23.04 41.67 22.50 41.44 Q21.96 41.22 21.59 40.82 Q21.23 40.43 21.16 39.80 Q21.10 39.17 21.27 38.62 Q21.44 38.08 21.94 37.54 Q22.45 36.99 23.65 36.23 Q24.86 35.47 26.30 35.05 Q27.75 34.63 29.38 34.68 Q31.01 34.72 32.46 35.26 Q33.91 35.81 35.48 37.13 Q37.06 38.44 37.75 39.53 Q38.44 40.62 38.30 41.70 Z M52.75 34.84 Q53.48 34.75 54.57 35.31 Q55.65 35.86 56.13 36.61 Q56.61 37.36 56.77 38.26 Q56.92 39.17 56.59 41.52 Q56.27 43.88 56.08 45.14 Q55.89 46.41 55.41 47.51 Q54.93 48.61 54.02 49.17 Q53.12 49.72 52.21 49.85 Q51.30 49.98 50.58 49.71 Q49.86 49.44 49.07 48.65 Q48.29 47.86 48.10 47.14 Q47.91 46.41 47.95 45.33 Q48.00 44.24 48.70 40.62 Q49.41 36.99 50.06 36.27 Q50.72 35.54 51.37 35.23 Q52.03 34.92 52.75 34.84 Z"/></g>
+    <g id="exp-worried"><path fill="#FFFFFF" fill-rule="evenodd" d="M33.73 29.50 Q34.64 29.43 35.19 29.77 L35.74 30.11 L35.86 31.01 Q35.98 31.92 35.74 32.46 Q35.49 33.01 34.38 33.91 L33.27 34.82 L33.83 35.72 Q34.39 36.63 34.55 37.54 Q34.71 38.44 33.72 42.25 Q32.73 46.05 32.42 46.90 Q32.10 47.75 31.61 48.35 Q31.11 48.95 30.16 49.36 Q29.20 49.78 28.66 49.80 Q28.12 49.81 27.39 49.48 Q26.67 49.15 26.14 48.69 Q25.62 48.22 25.30 47.32 Q24.99 46.41 25.05 45.51 Q25.11 44.60 26.07 40.89 L27.03 37.17 L26.85 37.02 Q26.67 36.87 25.22 36.70 L23.77 36.53 L23.31 35.85 Q22.84 35.18 22.86 34.64 Q22.87 34.09 23.02 33.73 Q23.18 33.37 23.65 32.95 Q24.13 32.52 26.85 32.00 Q29.57 31.48 31.20 30.52 Q32.83 29.56 33.73 29.50 Z M48.77 32.65 Q49.13 32.44 50.16 32.54 Q51.19 32.64 53.06 34.60 Q54.93 36.56 56.92 37.70 Q58.91 38.84 59.26 39.36 Q59.61 39.89 59.60 40.62 Q59.60 41.34 59.07 41.91 Q58.55 42.48 57.64 42.57 Q56.74 42.66 56.01 42.33 Q55.29 42.01 54.85 42.04 L54.41 42.07 L54.14 45.14 Q53.88 48.22 54.30 49.86 L54.72 51.49 L54.20 52.14 L51.30 51.53 Q48.41 50.92 46.78 51.03 L45.14 51.13 L44.52 50.40 L44.65 49.89 Q44.78 49.37 45.34 48.80 Q45.89 48.22 46.36 44.42 Q46.82 40.62 47.25 39.86 Q47.68 39.11 48.46 38.41 L49.25 37.72 L47.67 34.46 L48.04 33.66 Q48.41 32.86 48.77 32.65 Z"/></g>
+    <g id="exp-mischievous"><path fill="#FFFFFF" fill-rule="evenodd" d="M36.34 44.06 Q35.76 44.96 34.84 45.58 Q33.91 46.19 32.83 46.19 Q31.74 46.18 31.20 45.95 Q30.65 45.72 30.17 45.34 Q29.68 44.96 29.33 44.42 Q28.98 43.88 28.78 43.15 Q28.58 42.43 28.72 41.52 Q28.86 40.62 28.77 40.25 L28.68 39.89 L28.30 39.71 Q27.91 39.53 25.11 39.11 Q22.32 38.69 21.66 38.02 Q21.00 37.36 20.95 36.81 Q20.89 36.27 21.03 35.91 Q21.17 35.54 21.56 35.08 Q21.96 34.62 23.04 34.55 Q24.13 34.48 28.48 35.00 Q32.83 35.51 35.00 36.05 Q37.17 36.58 37.52 36.97 Q37.86 37.36 38.01 38.08 Q38.16 38.80 37.53 40.98 Q36.91 43.15 36.34 44.06 Z M61.50 46.59 Q60.78 48.22 60.03 48.81 Q59.28 49.40 58.55 49.63 Q57.83 49.85 57.28 49.85 Q56.74 49.86 55.83 49.51 Q54.93 49.16 54.23 48.15 Q53.54 47.14 53.51 45.31 L53.48 43.49 L52.03 43.13 Q50.58 42.77 49.13 42.64 Q47.68 42.50 47.14 42.26 Q46.59 42.03 46.23 41.73 Q45.87 41.43 45.72 41.02 Q45.57 40.62 45.74 39.71 Q45.91 38.80 46.25 38.49 Q46.59 38.18 47.14 38.07 Q47.68 37.95 49.49 38.10 Q51.30 38.25 56.01 38.95 Q60.72 39.65 61.43 39.95 Q62.14 40.25 62.44 40.80 Q62.75 41.34 62.82 41.88 Q62.90 42.43 62.56 43.70 Q62.22 44.96 61.50 46.59 Z"/></g>
+    <g id="exp-laughing"><path fill="#FFFFFF" fill-rule="evenodd" d="M24.41 30.47 Q24.95 29.75 25.72 29.67 Q26.49 29.60 27.26 30.04 Q28.03 30.47 32.21 34.46 Q36.38 38.44 36.88 39.35 L37.38 40.25 L37.00 41.18 Q36.63 42.11 35.91 42.38 Q35.18 42.65 29.38 43.30 Q23.59 43.94 22.86 43.92 Q22.14 43.91 21.61 43.53 Q21.09 43.15 20.86 42.61 Q20.64 42.07 20.67 41.52 Q20.71 40.98 21.43 40.33 Q22.14 39.67 25.46 39.24 Q28.79 38.80 29.09 38.62 L29.38 38.44 L29.22 38.08 Q29.06 37.72 27.23 36.05 Q25.40 34.39 24.69 33.52 Q23.98 32.64 23.92 31.92 Q23.86 31.20 24.41 30.47 Z M59.66 35.41 Q60.22 35.91 60.33 36.63 Q60.44 37.36 60.13 38.02 Q59.82 38.68 56.48 40.37 L53.15 42.07 L53.14 42.43 L53.58 42.71 Q54.02 42.99 56.56 44.05 Q59.09 45.12 59.64 45.49 Q60.18 45.86 60.51 46.68 Q60.84 47.50 60.66 48.04 Q60.49 48.59 60.15 48.92 Q59.82 49.26 59.28 49.43 Q58.73 49.61 57.83 49.42 Q56.92 49.23 51.77 46.92 Q46.61 44.60 45.98 44.06 Q45.34 43.51 45.21 42.97 Q45.07 42.43 45.20 41.83 Q45.33 41.23 45.69 40.87 Q46.05 40.52 47.32 39.82 Q48.59 39.13 53.12 37.00 Q57.64 34.86 58.37 34.89 Q59.09 34.91 59.66 35.41 Z"/></g>
+  </defs>
+</svg>
+
+<script>
+(() => {
+  const frame = document.getElementById('frame');
+  const stage = document.getElementById('stage');
+  const segWrap = document.getElementById('segWrap');
+  const segIndicator = document.getElementById('segIndicator');
+  const segBtns = [...document.querySelectorAll('.segbtn')];
+  const themeBtns = [...document.querySelectorAll('[data-theme-set]')];
+  const gthemeBtns = [...document.querySelectorAll('[data-gtheme]')];
+
+  const orb = document.getElementById('orb');
+  const orbEyes = document.getElementById('orbEyes');
+  const hudQA = document.getElementById('hudQA');
+  const hudGate = document.getElementById('hudGate');
+  const transcript = document.getElementById('transcript');
+  const ltspice = document.getElementById('ltspice');
+  const r2Label = document.getElementById('r2Label');
+  const focusReticle = document.getElementById('focusReticle');
+
+  const copyBtn = document.getElementById('copyBtn');
+  const copyIc = document.getElementById('copyIc');
+  const copiedIc = document.getElementById('copiedIc');
+
+  const muteBtn = document.getElementById('muteBtn');
+  const pinQaBtn = document.getElementById('pinQaBtn');
+  const pasteBtn = document.getElementById('pasteBtn');
+  const closeQaBtn = document.getElementById('closeQaBtn');
+  const approveBtn = document.getElementById('approveBtn');
+  const cancelBtn = document.getElementById('cancelBtn');
+  const privacyBtn = document.getElementById('privacyBtn');
+  const killBtn = document.getElementById('killBtn');
+  const privacyVeil = document.getElementById('privacyVeil');
+
+  const exprGrid = document.getElementById('exprGrid');
+  const swatchesEl = document.getElementById('swatches');
+  const toast = document.getElementById('toast');
+  const toastMsg = document.getElementById('toastMsg');
+
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+  const EXPRESSIONS = [
+    'neutral', 'happy', 'sad', 'surprised',
+    'angry', 'confused', 'excited', 'tired',
+    'wink', 'worried', 'mischievous', 'laughing'
+  ];
+
+  const SWATCHES = [
+    { name: 'Mascot Purple', hex: '#8C3BF7' },
+    { name: 'Sunshine Gold', hex: '#FFC82C' },
+    { name: 'Electric Cyan', hex: '#00D2D3' },
+    { name: 'Coral Punch',   hex: '#FF5E7E' },
+    { name: 'Midnight Navy', hex: '#1E134A' },
+    { name: 'Lavender Cream',hex: '#F4F0FF' }
+  ];
+
+  const STATE_EYES = {
+    0: 'neutral',
+    1: 'excited',
+    2: 'happy',
+    3: 'worried',
+    4: 'happy'
+  };
+
+  let currentState = 2;
+  let manualOrbDock = null; // null or { nx, ny } when user flicks/places the orb
+  let toastTimer = null;
+
+  /* ——— Damped Spring Physics ($apple-design) ——— */
+  function makeSpring(value, damping = 1.0, response = 0.35) {
+    return { value, target: value, velocity: 0, damping, response };
+  }
+
+  function stepSpring(s, dt) {
+    if (reducedMotion.matches) {
+      s.value = s.target;
+      s.velocity = 0;
+      return false;
+    }
+    const maxSubStep = 0.004;
+    let remaining = Math.min(dt, 0.032);
+    const omega = (2 * Math.PI) / Math.max(0.08, s.response);
+    const k = omega * omega;
+    const c = 2 * s.damping * omega;
+
+    while (remaining > 0) {
+      const h = Math.min(remaining, maxSubStep);
+      const disp = s.value - s.target;
+      const accel = -k * disp - c * s.velocity;
+      s.velocity += accel * h;
+      s.value += s.velocity * h;
+      remaining -= h;
+    }
+
+    const done = Math.abs(s.value - s.target) < 0.05 && Math.abs(s.velocity) < 0.25;
+    if (done) {
+      s.value = s.target;
+      s.velocity = 0;
+    }
+    return !done;
+  }
+
+  /* Apple exponential momentum projection (WWDC 2018) */
+  function projectMomentum(velocity, decelerationRate = 0.998) {
+    return (velocity / 1000) * decelerationRate / (1 - decelerationRate);
+  }
+
+  /* Progressive edge rubber-banding */
+  function rubberband(overshoot, dim, constant = 0.55) {
+    return (overshoot * dim * constant) / (dim + constant * Math.abs(overshoot));
+  }
+
+  /* ——— Stage Geometry & Resting Targets ——— */
+  function stageMetrics() {
+    const w = stage.clientWidth || 728;
+    const h = stage.clientHeight || 409.5;
+    const size = orb.offsetWidth || (w * 0.082);
+    const padX = w * 0.035;
+    const minY = h * 0.06;
+    const maxY = h * 0.905 - size; // always safely above Windows taskbar (~5%)
+    return { w, h, size, padX, minX: padX, maxX: w - size - padX, minY, maxY };
+  }
+
+  function restingCoordsForState(state) {
+    const m = stageMetrics();
+    if (manualOrbDock && state === 0) {
+      return {
+        x: Math.max(m.minX, Math.min(m.maxX, manualOrbDock.nx * m.w)),
+        y: Math.max(m.minY, Math.min(m.maxY, manualOrbDock.ny * m.h))
+      };
+    }
+    switch (state) {
+      case 0: return { x: m.w * 0.878, y: Math.min(m.maxY, m.h * 0.74) };
+      case 1: return { x: m.w * 0.805, y: Math.min(m.maxY, m.h * 0.72) };
+      case 2: return { x: m.w * 0.875, y: Math.min(m.maxY, m.h * 0.68) };
+      case 3: return { x: m.w * 0.742, y: Math.min(m.maxY, m.h * 0.65) };
+      case 4: return { x: m.w * 0.882, y: m.h * 0.41 };
+      default: return { x: m.w * 0.878, y: m.h * 0.74 };
+    }
+  }
+
+  const initPos = restingCoordsForState(currentState);
+  const sprX = makeSpring(initPos.x, 1.0, 0.35);
+  const sprY = makeSpring(initPos.y, 1.0, 0.35);
+  const sprScale = makeSpring(1.0, 1.0, 0.25);
+  const sprTilt = makeSpring(0, 0.9, 0.35);
+
+  let rafId = 0;
+  let lastTime = 0;
+  let isDragging = false;
+
+  function renderOrb() {
+    orb.style.transform =
+      `translate3d(${sprX.value.toFixed(2)}px, ${sprY.value.toFixed(2)}px, 0) ` +
+      `scale(${sprScale.value.toFixed(4)}) rotate(${sprTilt.value.toFixed(2)}deg)`;
+  }
+
+  function ensureLoop() {
+    if (rafId) return;
+    lastTime = performance.now();
+    rafId = requestAnimationFrame(tick);
+  }
+
+  function tick(now) {
+    const dt = (now - lastTime) / 1000;
+    lastTime = now;
+
+    let active = false;
+    if (!isDragging) {
+      active = stepSpring(sprX, dt) || active;
+      active = stepSpring(sprY, dt) || active;
+    }
+    active = stepSpring(sprScale, dt) || active;
+    active = stepSpring(sprTilt, dt) || active;
+
+    renderOrb();
+
+    if (active || isDragging) {
+      rafId = requestAnimationFrame(tick);
+    } else {
+      rafId = 0;
+    }
+  }
+
+  /* ——— Anchor HUD transform-origin symmetrically to Orb center ——— */
+  function syncHudOrigins() {
+    const m = stageMetrics();
+    const cx = sprX.target + m.size * 0.5;
+    const cy = sprY.target + m.size * 0.5;
+    [hudQA, hudGate, transcript].forEach((el) => {
+      const ox = cx - el.offsetLeft;
+      const oy = cy - el.offsetTop;
+      el.style.transformOrigin = `${ox}px ${oy}px`;
+    });
+  }
+
+  /* ——— Segmented Control Indicator ——— */
+  function updateSegmentIndicator() {
+    const activeBtn = segBtns.find((b) => Number(b.dataset.state) === currentState);
+    if (!activeBtn) return;
+    segIndicator.style.width = `${activeBtn.offsetWidth}px`;
+    segIndicator.style.transform = `translate3d(${activeBtn.offsetLeft - 2}px, 0, 0)`;
+  }
+
+  /* ——— Eye Morphing ——— */
+  function setExpression(name) {
+    orbEyes.setAttribute('href', `#exp-${name}`);
+    // Brand Kit highlight sync
+    const cards = exprGrid.querySelectorAll('.expr-card');
+    cards.forEach((c) => c.classList.toggle('on', c.dataset.expr === name));
+  }
+
+  /* ——— State Switching ——— */
+  function setState(nextState, opts = {}) {
+    currentState = Number(nextState);
+    stage.dataset.state = String(currentState);
+
+    segBtns.forEach((b) => {
+      const on = Number(b.dataset.state) === currentState;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    updateSegmentIndicator();
+
+    setExpression(STATE_EYES[currentState] || 'neutral');
+
+    if (!opts.keepOrbPosition) {
+      const dest = restingCoordsForState(currentState);
+      sprX.damping = 1.0;
+      sprX.response = 0.35;
+      sprY.damping = 1.0;
+      sprY.response = 0.35;
+      sprX.target = dest.x;
+      sprY.target = dest.y;
+      sprTilt.target = currentState === 1 ? -6 : 0;
+      ensureLoop();
+    }
+
+    syncHudOrigins();
+  }
+
+  /* ——— Theme Switching ——— */
+  function setTheme(theme) {
+    frame.dataset.theme = theme;
+    themeBtns.forEach((b) => b.classList.toggle('on', b.dataset.themeSet === theme));
+    gthemeBtns.forEach((b) => b.classList.toggle('on', b.dataset.gtheme === theme));
+  }
+
+  /* ——— Toast Feedback ——— */
+  function showToast(message) {
+    toastMsg.textContent = message;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 2200);
+  }
+
+  /* ——— 1:1 Pointer Drag + Momentum Projection + Edge Snap ——— */
+  let pointerId = null;
+  let grabOffsetX = 0;
+  let grabOffsetY = 0;
+  let startPointerX = 0;
+  let startPointerY = 0;
+  let hasMovedPastThreshold = false;
+  let samples = [];
+
+  orb.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    pointerId = e.pointerId;
+    orb.setPointerCapture(pointerId);
+
+    const rect = stage.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+
+    // Respect grab offset from live presentation position
+    grabOffsetX = px - sprX.value;
+    grabOffsetY = py - sprY.value;
+    startPointerX = px;
+    startPointerY = py;
+    hasMovedPastThreshold = false;
+    samples = [{ x: sprX.value, y: sprY.value, t: performance.now() }];
+
+    // Instant tactile press response
+    sprScale.damping = 1.0;
+    sprScale.response = 0.18;
+    sprScale.target = 0.94;
+    ensureLoop();
+  });
+
+  orb.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== pointerId) return;
+    const rect = stage.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+
+    if (!hasMovedPastThreshold) {
+      const dist = Math.hypot(px - startPointerX, py - startPointerY);
+      if (dist < 6) return;
+      hasMovedPastThreshold = true;
+      isDragging = true;
+      orb.classList.add('dragging');
+      sprScale.target = 1.03;
+    }
+
+    const m = stageMetrics();
+    let rawX = px - grabOffsetX;
+    let rawY = py - grabOffsetY;
+
+    // Progressive rubber-banding at stage edges
+    if (rawX < m.minX) rawX = m.minX - rubberband(m.minX - rawX, m.w * 0.28);
+    else if (rawX > m.maxX) rawX = m.maxX + rubberband(rawX - m.maxX, m.w * 0.28);
+
+    if (rawY < m.minY) rawY = m.minY - rubberband(m.minY - rawY, m.h * 0.28);
+    else if (rawY > m.maxY) rawY = m.maxY + rubberband(rawY - m.maxY, m.h * 0.28);
+
+    const prevX = sprX.value;
+    sprX.value = rawX;
+    sprY.value = rawY;
+    sprX.target = rawX;
+    sprY.target = rawY;
+    sprTilt.target = Math.max(-14, Math.min(14, (rawX - prevX) * 0.75));
+
+    const now = performance.now();
+    samples.push({ x: rawX, y: rawY, t: now });
+    while (samples.length > 2 && now - samples[0].t > 90) samples.shift();
+
+    renderOrb();
+  });
+
+  function finishPointer(e, isCancel) {
+    if (e.pointerId !== pointerId) return;
+    try { orb.releasePointerCapture(pointerId); } catch (_) {}
+    pointerId = null;
+
+    sprScale.damping = 1.0;
+    sprScale.response = 0.25;
+    sprScale.target = 1.0;
+    sprTilt.target = 0;
+
+    if (!hasMovedPastThreshold) {
+      isDragging = false;
+      orb.classList.remove('dragging');
+      if (!isCancel) {
+        // Tap advances gracefully: Idle -> Listening -> Screen Q&A
+        if (currentState === 0) setState(1);
+        else if (currentState === 1) setState(2);
+        else if (currentState === 4) {
+          const next = EXPRESSIONS[(EXPRESSIONS.indexOf(orbEyes.getAttribute('href').replace('#exp-', '')) + 1) % EXPRESSIONS.length];
+          setExpression(next);
+        } else {
+          setExpression('wink');
+          setTimeout(() => setExpression(STATE_EYES[currentState]), 650);
+        }
+      }
+      ensureLoop();
+      return;
+    }
+
+    isDragging = false;
+    orb.classList.remove('dragging');
+
+    // Compute release velocity from recent sample window
+    let vx = 0;
+    let vy = 0;
+    if (samples.length >= 2) {
+      const first = samples[0];
+      const last = samples[samples.length - 1];
+      const dt = Math.max(0.012, (last.t - first.t) / 1000);
+      vx = (last.x - first.x) / dt;
+      vy = (last.y - first.y) / dt;
+    }
+
+    const m = stageMetrics();
+    const projX = sprX.value + projectMomentum(vx, 0.998);
+    const projY = sprY.value + projectMomentum(vy, 0.998);
+
+    // Snap cleanly to left or right safe edge based on projected endpoint
+    const snapX = (projX + m.size * 0.5) < m.w * 0.5 ? m.minX : m.maxX;
+    const snapY = Math.max(m.minY, Math.min(m.maxY, projY));
+
+    const hasMomentum = Math.hypot(vx, vy) > 160;
+    sprX.damping = hasMomentum ? 0.8 : 1.0;
+    sprY.damping = hasMomentum ? 0.8 : 1.0;
+    sprX.response = 0.35;
+    sprY.response = 0.35;
+    sprX.velocity = vx;
+    sprY.velocity = vy;
+    sprX.target = snapX;
+    sprY.target = snapY;
+
+    manualOrbDock = { nx: snapX / m.w, ny: snapY / m.h };
+    syncHudOrigins();
+    ensureLoop();
+  }
+
+  orb.addEventListener('pointerup', (e) => finishPointer(e, false));
+  orb.addEventListener('pointercancel', (e) => finishPointer(e, true));
+
+  orb.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      if (currentState === 0) setState(1);
+      else if (currentState === 1) setState(2);
+    }
+  });
+
+  /* ——— Populate Brand Kit 12 Expressions & 6 Swatches ——— */
+  EXPRESSIONS.forEach((expr) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'expr-card';
+    btn.dataset.expr = expr;
+    btn.innerHTML =
+      `<svg viewBox="0 0 120 120" aria-hidden="true">` +
+      `<use href="#imaSilhouette" fill="#8C3BF7"></use>` +
+      `<use href="#exp-${expr}"></use>` +
+      `</svg><span>${expr}</span>`;
+    btn.addEventListener('click', () => {
+      setExpression(expr);
+      showToast(`Expression · ${expr}`);
+    });
+    exprGrid.appendChild(btn);
+  });
+
+  SWATCHES.forEach((sw) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'swatch';
+    const rim = sw.hex === '#F4F0FF' ? 'border:1px solid rgba(30,19,74,0.18)' : '';
+    btn.innerHTML =
+      `<span class="sw-chip" style="background:${sw.hex};${rim}"></span>` +
+      `<span class="sw-meta"><div class="sw-name">${sw.name}</div><div class="sw-hex">${sw.hex}</div></span>`;
+    btn.addEventListener('click', () => {
+      navigator.clipboard?.writeText(sw.hex).catch(() => {});
+      showToast(`Copied ${sw.hex}`);
+    });
+    swatchesEl.appendChild(btn);
+  });
+
+  /* ——— Interactive Controls ——— */
+  segBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      manualOrbDock = null;
+      setState(Number(btn.dataset.state));
+    });
+  });
+
+  themeBtns.forEach((b) => b.addEventListener('click', () => setTheme(b.dataset.themeSet)));
+  gthemeBtns.forEach((b) => b.addEventListener('click', () => setTheme(b.dataset.gtheme)));
+
+  // Mute toggle in Screen Q&A
+  muteBtn.addEventListener('click', () => {
+    const muted = muteBtn.classList.toggle('muted');
+    muteBtn.setAttribute('aria-pressed', muted ? 'true' : 'false');
+    muteBtn.title = muted ? 'Unmute voice summary' : 'Mute voice summary';
+    muteBtn.setAttribute('aria-label', muteBtn.title);
+  });
+
+  // Pin toggle in Screen Q&A
+  pinQaBtn.addEventListener('click', () => {
+    const pinned = pinQaBtn.classList.toggle('pinned');
+    pinQaBtn.setAttribute('aria-pressed', pinned ? 'true' : 'false');
+    pinQaBtn.title = pinned ? 'Unpin floating bubble' : 'Pin floating bubble';
+    showToast(pinned ? 'Pinned above RC_Filter.asc' : 'Unpinned');
+  });
+
+  // Copy .param R2=47k
+  copyBtn.addEventListener('click', () => {
+    navigator.clipboard?.writeText('.param R2=47k').catch(() => {});
+    copyBtn.classList.add('copied');
+    copyIc.style.display = 'none';
+    copiedIc.style.display = 'block';
+    setTimeout(() => {
+      copyBtn.classList.remove('copied');
+      copyIc.style.display = 'block';
+      copiedIc.style.display = 'none';
+    }, 1600);
+  });
+
+  pasteBtn.addEventListener('click', () => setState(3));
+  closeQaBtn.addEventListener('click', () => setState(0));
+
+  // Safety Gate Approve & Cancel
+  function approveAction() {
+    r2Label.textContent = 'R2 = 47k';
+    r2Label.setAttribute('fill', '#8C3BF7');
+    focusReticle.classList.add('updated');
+    setState(2);
+    setExpression('happy');
+    showToast('Applied .param R2=47k to RC_Filter.asc');
+  }
+
+  function cancelAction() {
+    setState(2);
+    showToast('Paste cancelled · schematic unchanged');
+  }
+
+  approveBtn.addEventListener('click', approveAction);
+  cancelBtn.addEventListener('click', cancelAction);
+
+  privacyBtn.addEventListener('click', () => privacyVeil.classList.add('on'));
+  privacyVeil.addEventListener('click', () => privacyVeil.classList.remove('on'));
+
+  killBtn.addEventListener('click', () => {
+    r2Label.textContent = 'R2 = 10k';
+    r2Label.setAttribute('fill', '#1E134A');
+    focusReticle.classList.remove('updated');
+    setState(0);
+    showToast('F12 Kill Switch · session cleared');
+  });
+
+  // Real Enter / Escape key support during Safety Gate
+  window.addEventListener('keydown', (e) => {
+    if (privacyVeil.classList.contains('on') && e.key === 'Escape') {
+      privacyVeil.classList.remove('on');
+      return;
+    }
+    if (currentState !== 3) return;
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      approveAction();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      cancelAction();
+    }
+  });
+
+  /* ——— Responsive Resize Sync ——— */
+  const ro = new ResizeObserver(() => {
+    updateSegmentIndicator();
+    if (!isDragging) {
+      const dest = restingCoordsForState(currentState);
+      sprX.value = dest.x;
+      sprX.target = dest.x;
+      sprY.value = dest.y;
+      sprY.target = dest.y;
+      renderOrb();
+    }
+    syncHudOrigins();
+  });
+  ro.observe(stage);
+
+  /* ——— Initial Mount (State 2: Screen Q&A) ——— */
+  segIndicator.style.transition = 'none';
+  setTheme('dark');
+  setState(2);
+  renderOrb();
+  updateSegmentIndicator();
+  syncHudOrigins();
+  void segIndicator.offsetWidth;
+  requestAnimationFrame(() => {
+    segIndicator.style.transition = '';
+    updateSegmentIndicator();
+    syncHudOrigins();
+  });
+  document.fonts?.ready?.then(() => updateSegmentIndicator());
+})();
+</script>
+</body>
+</html>
