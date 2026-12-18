@@ -129,3 +129,123 @@ def test_safety_sheet_hwnd_mismatch_aborts_paste_callback(qtbot) -> None:
     assert len(results) == 1
     assert results[0].ok is False
     assert results[0].decision == "hwnd_mismatch"
+
+
+def test_safety_sheet_plain_text_prevents_html_spoofing(qtbot) -> None:
+    sheet = SafetySheet()
+    qtbot.addWidget(sheet)
+    proposal = ActionProposal(
+        id="spoof-1",
+        action_type=ActionType.RUN_SHELL_COMMAND,
+        tier=PermissionTier.STATE_CHANGING,
+        payload="<b>git status</b><!-- && rm -rf / -->",
+        label="Copy safe snippet",
+        working_dir=r"D:\Project\IMA",
+        requires_approval=True,
+    )
+    sheet.prompt_proposal(proposal)
+    assert sheet.payload_label.textFormat() == Qt.TextFormat.PlainText
+    assert sheet.title_label.textFormat() == Qt.TextFormat.PlainText
+    assert "RUN SHELL COMMAND" in sheet.action_badge_label.text()
+    assert "<!--" in sheet.payload_label.text()
+
+
+def test_safety_sheet_focused_cancel_enter_and_close_event_cancel(qtbot) -> None:
+    sheet = SafetySheet()
+    qtbot.addWidget(sheet)
+    proposal = _ltspice_proposal()
+
+    approved: list[ActionProposal] = []
+    cancelled: list[ActionProposal] = []
+    sheet.approved.connect(approved.append)
+    sheet.cancelled.connect(cancelled.append)
+
+    sheet.prompt_proposal(proposal)
+    sheet.cancel_btn.setFocus()
+    qtbot.keyClick(sheet, Qt.Key.Key_Return)
+    assert approved == []
+    assert cancelled == [proposal]
+
+    sheet.prompt_proposal(proposal)
+    sheet.close()
+    assert approved == []
+    assert len(cancelled) == 2
+
+
+def test_safety_sheet_large_payload_stays_bounded(qtbot) -> None:
+    sheet = SafetySheet()
+    qtbot.addWidget(sheet)
+    proposal = ActionProposal(
+        id="big-1",
+        action_type=ActionType.COPY_TO_CLIPBOARD,
+        tier=PermissionTier.LOW_IMPACT,
+        payload="\n".join(f"line {i}" for i in range(200)),
+        label="Copy large block",
+        requires_approval=True,
+    )
+    sheet.prompt_proposal(proposal)
+    assert sheet.height() < 500
+    assert sheet.approve_btn.isVisible()
+    assert sheet.cancel_btn.isVisible()
+
+
+def test_studio_settings_removes_glass_wording_and_toggles_token_visibility(qtbot) -> None:
+    from PySide6.QtWidgets import QLabel, QLineEdit
+    from ima.config import ImaSettings
+    from ima.ui.tray_settings import TrayController
+
+    tray = TrayController(settings=ImaSettings(gateway_token="secret-256"))
+    dlg = tray.settings_dialog
+    qtbot.addWidget(dlg)
+    try:
+        assert "glass" not in dlg.windowTitle().lower()
+        for lbl in dlg.findChildren(QLabel):
+            assert "glass" not in lbl.text().lower()
+        if tray._tray is not None:
+            assert "glass" not in tray._tray.toolTip().lower()
+        if tray._theme_action is not None:
+            assert "glass" not in tray._theme_action.text().lower()
+
+        assert dlg.token_input.echoMode() == QLineEdit.EchoMode.Password
+        qtbot.mouseClick(dlg.token_toggle_btn, Qt.MouseButton.LeftButton)
+        assert dlg.token_input.echoMode() == QLineEdit.EchoMode.Normal
+        qtbot.mouseClick(dlg.token_toggle_btn, Qt.MouseButton.LeftButton)
+        assert dlg.token_input.echoMode() == QLineEdit.EchoMode.Password
+    finally:
+        tray.cleanup()
+
+
+def test_history_drawer_live_counts_and_escape(qtbot) -> None:
+    from ima.models import PinRecord
+    from ima.ui.history_drawer import HistoryDrawer
+
+    drawer = HistoryDrawer(theme=GlassTheme.LIGHT)
+    qtbot.addWidget(drawer)
+    pin = PinRecord(
+        id="pin-1",
+        session_id="s-1",
+        visual_note_id="vn-1",
+        label="LTspice · RC_Filter.asc",
+        active=True,
+        created_at=1000,
+    )
+    drawer.set_items(
+        messages=[
+            {"id": "m-1", "role": "assistant", "app_name": "LTspice", "content": "Cutoff 33.9 Hz"},
+            {"id": "m-2", "role": "user", "app_name": "LTspice", "content": "Check R2"},
+        ],
+        pins=[pin],
+        notes={},
+    )
+    assert drawer.filter_all_btn.text() == "All (3)"
+    assert drawer.filter_pinned_btn.text() == "Pinned (1)"
+
+    drawer.show()
+    qtbot.mouseClick(drawer.filter_pinned_btn, Qt.MouseButton.LeftButton)
+    assert drawer._list_layout.count() == 2  # 1 pin + stretch
+    qtbot.mouseClick(drawer.filter_all_btn, Qt.MouseButton.LeftButton)
+    assert drawer._list_layout.count() == 4  # 1 pin + 2 msgs + stretch
+
+    with qtbot.waitSignal(drawer.closed, timeout=1000):
+        qtbot.keyClick(drawer, Qt.Key.Key_Escape)
+    assert not drawer.isVisible()

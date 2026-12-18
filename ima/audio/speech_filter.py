@@ -19,7 +19,10 @@ _QUOTE_MARKER = re.compile(r"^\s*(?:>\s?)+")
 _IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _LINK = re.compile(r"\[([^\]]+)\]\([^)]*\)")
 _URL = re.compile(r"(?:https?://|ftp://|www\.)[^\s<>()\[\]]+", re.IGNORECASE)
-_HTML_TAG = re.compile(r"</?[A-Za-z][^>]*>")
+_HTML_TAG = re.compile(
+    r"</?(?:a|b|blockquote|br|code|del|div|em|h[1-6]|hr|i|img|ins|kbd|li|mark|ol|p|pre|q|s|small|span|strong|sub|sup|table|tbody|td|th|thead|tr|u|ul)\b[^>]*>",
+    re.IGNORECASE,
+)
 _INLINE_CODE = re.compile(r"(`+)(.+?)\1")
 _SIMPLE_IDENTIFIER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-/µμΩ%]{0,23}$")
 _BOLD_ITALIC = re.compile(
@@ -47,7 +50,12 @@ def _strip_fenced_blocks(lines: list[str]) -> list[str]:
         if fence is None:
             opened = _FENCE_OPEN.match(line)
             if opened:
-                fence = opened.group(1)
+                marker = opened.group(1)
+                rest = line.strip()[len(marker):]
+                # Single-line fenced snippet like ```code``` should not open a multi-line fence.
+                if rest.endswith(marker) and len(rest) >= len(marker):
+                    continue
+                fence = marker
                 continue
             kept.append(line)
         else:
@@ -118,3 +126,331 @@ def filter_for_speech(markdown_text: str) -> str:
 
     flush()
     return _SPACES.sub(" ", " ".join(s for s in sentences if s)).strip()
+
+
+_ABBREVS = frozenset(
+    {
+        "mr.",
+        "mrs.",
+        "ms.",
+        "dr.",
+        "prof.",
+        "sr.",
+        "jr.",
+        "st.",
+        "vs.",
+        "etc.",
+        "e.g.",
+        "i.e.",
+        "fig.",
+        "no.",
+        "inc.",
+        "ltd.",
+        "approx.",
+    }
+)
+_DANGLING_STOPWORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "to",
+        "of",
+        "in",
+        "for",
+        "and",
+        "or",
+        "but",
+        "with",
+        "on",
+        "at",
+        "my",
+        "your",
+        "our",
+        "his",
+        "her",
+        "their",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "that",
+        "this",
+        "these",
+        "those",
+        "which",
+        "who",
+        "if",
+        "so",
+        "as",
+        "by",
+        "from",
+        "into",
+        "about",
+        "not",
+    }
+)
+_PENDING_FENCE_HOLD = re.compile(r"^\s{0,3}(?:`{1,2}$|~{1,2}$|`{3,}|~{3,})")
+_PENDING_NONPROSE_HOLD = re.compile(r"^\s*(?:\||\.[A-Za-z]*$)|^\s{0,3}[-*_]+\s*$")
+_SENTENCE_BOUNDARY = re.compile(r"([.!?…])(\s+)")
+_CLAUSE_BOUNDARY = re.compile(r"(?:,|;|:|\s—|\s–|\s-)(\s+)")
+_WORD_SPACE_BOUNDARY = re.compile(r"\S+\s+")
+_INITIALISM_BEFORE_DOT = re.compile(r"(?:^|\s|\.)[A-Za-z]\.$")
+_NUMBERED_LIST_DOT = re.compile(r"(?:^|\n)\s*\d+\.$")
+_ABBREV_BEFORE_DOT = re.compile(r"([A-Za-z.]+)\.$")
+
+
+def _is_safe_split_prefix(prefix: str) -> bool:
+    """Return True if ``prefix`` does not leave unclosed inline Markdown or URLs."""
+    in_code = False
+    code_tick_len = 0
+    bold_count = 0
+    bracket_depth = 0
+    paren_after_bracket = 0
+    i = 0
+    n = len(prefix)
+
+    # Strip leading list markers (* ) so a bullet isn't miscounted as emphasis.
+    cleaned_lines = [_LIST_MARKER.sub("", ln, count=1) for ln in prefix.split("\n")]
+    scan = "\n".join(cleaned_lines)
+    n = len(scan)
+
+    while i < n:
+        ch = scan[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "`":
+            j = i
+            while j < n and scan[j] == "`":
+                j += 1
+            run_len = j - i
+            if not in_code:
+                in_code = True
+                code_tick_len = run_len
+            elif run_len == code_tick_len:
+                in_code = False
+                code_tick_len = 0
+            i = j
+            continue
+        if in_code:
+            i += 1
+            continue
+        if ch == "*" and i + 1 < n and scan[i + 1] == "*":
+            bold_count += 1
+            i += 2
+            continue
+        if ch == "[":
+            bracket_depth += 1
+        elif ch == "]" and bracket_depth > 0:
+            bracket_depth -= 1
+            if i + 1 < n and scan[i + 1] == "(":
+                paren_after_bracket += 1
+                i += 2
+                continue
+        elif ch == ")" and paren_after_bracket > 0:
+            paren_after_bracket -= 1
+        i += 1
+
+    return (not in_code) and (bold_count % 2 == 0) and bracket_depth == 0 and paren_after_bracket == 0
+
+
+def _is_real_sentence_end(text: str, punct_idx: int, punct: str) -> bool:
+    if punct != ".":
+        return True
+    before = text[: punct_idx + 1]
+    if len(before) >= 2 and before[-2] == ".":
+        # Ellipsis ("... "): only accept final dot if followed by whitespace, skip ".."
+        if not before.endswith("..."):
+            return False
+    if _NUMBERED_LIST_DOT.search(before):
+        return False
+    if _INITIALISM_BEFORE_DOT.search(before):
+        return False
+    m = _ABBREV_BEFORE_DOT.search(before)
+    if m and m.group(1).lower() in _ABBREVS:
+        return False
+    return True
+
+
+class IncrementalSpeechChunker:
+    """Emit speakable prose chunks incrementally as Markdown tokens stream in.
+
+    Buffers fenced code blocks, tables, SPICE directives, and unclosed inline
+    Markdown so TTS starts right after the first natural sentence, clause, or
+    short word-group without speaking formatting syntax or pausing mid-phrase.
+    """
+
+    def __init__(
+        self,
+        *,
+        first_sentence_min_words: int = 3,
+        next_sentence_min_words: int = 2,
+        first_clause_min_words: int = 4,
+        next_clause_min_words: int = 8,
+        first_fallback_words: int = 10,
+        first_fallback_cap: int = 14,
+        next_fallback_words: int = 16,
+        next_fallback_cap: int = 20,
+    ) -> None:
+        self._first_sentence_min_words = first_sentence_min_words
+        self._next_sentence_min_words = next_sentence_min_words
+        self._first_clause_min_words = first_clause_min_words
+        self._next_clause_min_words = next_clause_min_words
+        self._first_fallback_words = first_fallback_words
+        self._first_fallback_cap = first_fallback_cap
+        self._next_fallback_words = next_fallback_words
+        self._next_fallback_cap = next_fallback_cap
+
+        self._buf = ""
+        self._pending_line = ""
+        self._in_fence: str | None = None
+        self._chunks_emitted = 0
+
+    def feed(self, delta: str) -> list[str]:
+        """Consume a streaming Markdown delta and return ready-to-speak chunks."""
+        if not delta:
+            return []
+        normalized = delta.replace("\r\n", "\n").replace("\r", "\n")
+        for ch in normalized:
+            if ch == "\n":
+                self._commit_pending_line()
+            else:
+                self._pending_line += ch
+        return self._drain_ready_chunks()
+
+    def finish(self) -> list[str]:
+        """Flush any remaining buffered non-fence text at stream end."""
+        out = self._drain_ready_chunks()
+        if self._in_fence is None:
+            remaining = self._buf + self._pending_line
+            if remaining.strip():
+                spoken = filter_for_speech(remaining)
+                if spoken and re.search(r"\w", spoken):
+                    self._chunks_emitted += 1
+                    out.append(spoken)
+        self._buf = ""
+        self._pending_line = ""
+        self._in_fence = None
+        return out
+
+    def _commit_pending_line(self) -> None:
+        line = self._pending_line
+        self._pending_line = ""
+        if self._in_fence is not None:
+            stripped = line.strip()
+            if stripped.startswith(self._in_fence[0] * len(self._in_fence)) and set(stripped) == {self._in_fence[0]}:
+                self._in_fence = None
+            return
+
+        opened = _FENCE_OPEN.match(line)
+        if opened:
+            marker = opened.group(1)
+            rest = line.strip()[len(marker) :]
+            if rest.endswith(marker) and len(rest) >= len(marker):
+                if self._buf and not self._buf.endswith("\n\n"):
+                    self._buf += "\n\n"
+                return
+            self._in_fence = marker
+            if self._buf and not self._buf.endswith("\n\n"):
+                self._buf += "\n\n"
+            return
+
+        if _SPICE_DIRECTIVE.match(line) or _TABLE_LINE.match(line) or _HRULE.match(line):
+            if self._buf and not self._buf.endswith("\n\n"):
+                self._buf += "\n\n"
+            return
+
+        self._buf += line + "\n"
+
+    def _active_text(self) -> str:
+        if self._in_fence is not None:
+            return self._buf
+        if self._pending_line and (
+            _PENDING_FENCE_HOLD.match(self._pending_line)
+            or _PENDING_NONPROSE_HOLD.match(self._pending_line)
+        ):
+            return self._buf
+        return self._buf + self._pending_line
+
+    def _consume(self, count: int) -> None:
+        if count <= len(self._buf):
+            self._buf = self._buf[count:]
+        else:
+            rem = count - len(self._buf)
+            self._buf = ""
+            self._pending_line = self._pending_line[rem:]
+
+    def _drain_ready_chunks(self) -> list[str]:
+        chunks: list[str] = []
+        while True:
+            text = self._active_text()
+            if not text.strip():
+                break
+            emitted = self._try_emit_one(text)
+            if not emitted:
+                break
+            split_pos, spoken = emitted
+            self._consume(split_pos)
+            if spoken:
+                self._chunks_emitted += 1
+                chunks.append(spoken)
+        return chunks
+
+    def _try_emit_one(self, text: str) -> tuple[int, str] | None:
+        # 1. Paragraph break (\n\n) or block line break (heading/list followed by \n)
+        para_idx = text.find("\n\n")
+        if para_idx != -1:
+            prefix = text[:para_idx]
+            split_pos = para_idx + 2
+            while split_pos < len(text) and text[split_pos] == "\n":
+                split_pos += 1
+            if _is_safe_split_prefix(prefix):
+                spoken = filter_for_speech(prefix)
+                return split_pos, spoken if (spoken and re.search(r"\w", spoken)) else ""
+
+        # 2. Sentence boundary
+        sent_min = self._first_sentence_min_words if self._chunks_emitted == 0 else self._next_sentence_min_words
+        for m in _SENTENCE_BOUNDARY.finditer(text):
+            if not _is_real_sentence_end(text, m.start(1), m.group(1)):
+                continue
+            split_pos = m.end(2)
+            prefix = text[:split_pos]
+            if not _is_safe_split_prefix(prefix):
+                continue
+            spoken = filter_for_speech(prefix)
+            if len(spoken.split()) >= sent_min and re.search(r"\w", spoken):
+                return split_pos, spoken
+
+        # 3. Clause boundary
+        clause_min = self._first_clause_min_words if self._chunks_emitted == 0 else self._next_clause_min_words
+        for m in _CLAUSE_BOUNDARY.finditer(text):
+            split_pos = m.end(1)
+            prefix = text[:split_pos]
+            if not _is_safe_split_prefix(prefix):
+                continue
+            spoken = filter_for_speech(prefix)
+            if len(spoken.split()) >= clause_min and re.search(r"\w", spoken):
+                return split_pos, spoken
+
+        # 4. Unpunctuated word-count fallback
+        target = self._first_fallback_words if self._chunks_emitted == 0 else self._next_fallback_words
+        cap = self._first_fallback_cap if self._chunks_emitted == 0 else self._next_fallback_cap
+        for m in _WORD_SPACE_BOUNDARY.finditer(text):
+            split_pos = m.end()
+            prefix = text[:split_pos]
+            if not _is_safe_split_prefix(prefix):
+                continue
+            spoken = filter_for_speech(prefix)
+            words = spoken.split()
+            wc = len(words)
+            if wc < target:
+                continue
+            last_w = words[-1].rstrip(",.;:!?\"')").lower()
+            if last_w not in _DANGLING_STOPWORDS or wc >= cap:
+                if re.search(r"\w", spoken):
+                    return split_pos, spoken
+
+        return None

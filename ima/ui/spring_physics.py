@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import math
 
 
@@ -15,10 +15,15 @@ class Spring1D:
     velocity: float = 0.0
     damping: float = 1.0
     response: float = 0.35
+    position_epsilon: float = 0.05
+    velocity_epsilon: float = 0.25
 
     @property
     def is_settled(self) -> bool:
-        return abs(self.value - self.target) < 0.05 and abs(self.velocity) < 0.25
+        return (
+            abs(self.value - self.target) < self.position_epsilon
+            and abs(self.velocity) < self.velocity_epsilon
+        )
 
     def retarget(
         self,

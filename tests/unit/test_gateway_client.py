@@ -417,3 +417,143 @@ async def test_monitor_start_stop_background_loop() -> None:
     await asyncio.sleep(0.02)
     assert len(polls) >= 2 and not m.running
     await client.aclose()
+
+
+async def test_transcribe_500_surfaces_detail_without_leaking_token() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            500,
+            json={"detail": f"Transcription failed: bad av token={TOKEN}"},
+        )
+
+    c = _client(handler)
+    with pytest.raises(GatewayUnavailableError) as exc:
+        await c.transcribe(b"RIFFfakewav")
+    msg = str(exc.value)
+    assert "Unexpected gateway HTTP 500: Transcription failed: bad av" in msg
+    assert "[REDACTED]" in msg
+    assert TOKEN not in msg
+    await c.aclose()
+
+
+async def test_stream_chat_400_surfaces_detail_without_leaking_token() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "message": f'"auto" tool choice requires --enable-auto-tool-choice token={TOKEN}'
+                }
+            },
+        )
+
+    c = _client(handler)
+    events = await _collect(c.stream_chat([{"role": "user", "content": "x"}]))
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["type"] == "error" and ev["kind"] == "client" and ev["status"] == 400
+    assert 'Gateway returned HTTP 400: "auto" tool choice requires --enable-auto-tool-choice' in ev["message"]
+    assert "[REDACTED]" in ev["message"]
+    assert TOKEN not in json.dumps(ev)
+    await c.aclose()
+
+
+async def test_pinggy_header_and_stream_error_and_redirect_handling() -> None:
+    seen_headers: list[dict[str, str]] = []
+
+    def err_stream_handler(req: httpx.Request) -> httpx.Response:
+        seen_headers.append(dict(req.headers))
+        body = _sse(
+            _delta("half "),
+            {"error": {"message": f"upstream dropped token={TOKEN}", "type": "bad_gateway"}},
+            "[DONE]",
+        )
+        return httpx.Response(200, content=body, headers={"content-type": "text/event-stream"})
+
+    c = _client(err_stream_handler)
+    events = await _collect(c.stream_chat([{"role": "user", "content": "hi"}]))
+    assert seen_headers[0].get("x-pinggy-no-screen") == "1"
+    assert seen_headers[0].get("ngrok-skip-browser-warning") == "1"
+    assert events[0] == {"type": "delta", "content": "half "}
+    assert events[-1]["type"] == "error" and events[-1]["kind"] == "gateway"
+    assert "[REDACTED]" in events[-1]["message"]
+    assert TOKEN not in events[-1]["message"]
+    assert not any(e["type"] == "done" for e in events)
+    await c.aclose()
+
+    redir = _client(lambda r: httpx.Response(302, headers={"location": "https://other.example"}))
+    revents = await _collect(redir.stream_chat([{"role": "user", "content": "hi"}]))
+    assert revents[0]["type"] == "error" and revents[0]["kind"] == "redirect"
+    await redir.aclose()
+
+
+async def test_stream_chat_repeated_tool_name_chunk_not_duplicated() -> None:
+    body = _sse(
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "open_url", "arguments": '{"url":'}}]}}]},
+        {"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"name": "open_url", "arguments": '"https://example.com"}'}}]}}]},
+        "[DONE]",
+    )
+    c = _client(lambda r: httpx.Response(200, content=body))
+    events = await _collect(c.stream_chat([{"role": "user", "content": "x"}]))
+    calls = [e for e in events if e["type"] == "tool_call"]
+    assert len(calls) == 1
+    assert calls[0]["name"] == "open_url"
+    await c.aclose()
+
+
+async def test_session_monitor_waits_for_health_and_survives_callback_error() -> None:
+    clock = FakeClock()
+    ok_calls = 0
+
+    def flaky_cb(ok: bool, h) -> None:  # noqa: ANN001
+        nonlocal ok_calls
+        if ok:
+            ok_calls += 1
+            if ok_calls == 1:
+                raise RuntimeError("transient ui error")
+
+    client = _client(lambda r: httpx.Response(200, json=HEALTH))
+    s = ImaSettings(gateway_url=URL, gateway_token=TOKEN, health_poll_seconds=30)
+    m = SessionMonitor(None, s, clock=clock, on_health=flaky_cb, poll_interval_override=0.01)
+    m.start()
+    await asyncio.sleep(0.03)
+    assert m.uptime_seconds() == 0  # offline: timer hasn't started burning
+    m.set_client(client)
+    for _ in range(50):
+        if ok_calls >= 2:
+            break
+        await asyncio.sleep(0.01)
+    m.stop()
+    await asyncio.sleep(0.02)
+    assert ok_calls >= 2
+    assert m.connected is True
+    await client.aclose()
+
+
+async def test_session_monitor_records_actionable_diagnostics_for_530_and_401() -> None:
+    clock = FakeClock()
+    mode = {"status": 530}
+
+    def handler(_req: httpx.Request) -> httpx.Response:
+        if mode["status"] == 200:
+            return httpx.Response(200, json=HEALTH)
+        return httpx.Response(mode["status"], text="error")
+
+    client = _client(handler)
+    s = ImaSettings(gateway_url=URL, gateway_token=TOKEN, health_poll_seconds=30)
+    m = SessionMonitor(client, s, clock=clock)
+
+    assert await m.poll_once() is False
+    assert m.last_error_code == 530
+    assert "530" in m.last_error and "Ctrl+F9" in m.last_error
+
+    mode["status"] = 401
+    assert await m.poll_once() is False
+    assert m.last_error_code == 401
+    assert "Bearer token" in m.last_error
+
+    mode["status"] = 200
+    assert await m.poll_once() is True
+    assert m.last_error == ""
+    assert m.last_error_code is None
+    await client.aclose()

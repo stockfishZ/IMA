@@ -8,6 +8,7 @@ subprocesses, TTS playback, and pending Safety Gate prompts without blocking.
 from __future__ import annotations
 
 import ctypes
+import functools
 import logging
 import sys
 import threading
@@ -24,6 +25,33 @@ _WM_HOTKEY = 0x0312
 _WM_QUIT = 0x0012
 _PM_NOREMOVE = 0x0000
 _MOD_NOREPEAT = 0x4000
+
+
+@functools.lru_cache(maxsize=1)
+def _user32_hotkey() -> ctypes.WinDLL:
+    lib = ctypes.WinDLL("user32", use_last_error=True)
+    lib.PeekMessageW.restype = wintypes.BOOL
+    lib.PeekMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+    ]
+    lib.GetMessageW.restype = wintypes.BOOL
+    lib.GetMessageW.argtypes = [
+        ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
+    ]
+    lib.PostThreadMessageW.restype = wintypes.BOOL
+    lib.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    lib.RegisterHotKey.restype = wintypes.BOOL
+    lib.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+    lib.UnregisterHotKey.restype = wintypes.BOOL
+    lib.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+    return lib
+
+
+@functools.lru_cache(maxsize=1)
+def _kernel32_hotkey() -> ctypes.WinDLL:
+    lib = ctypes.WinDLL("kernel32", use_last_error=True)
+    lib.GetCurrentThreadId.restype = wintypes.DWORD
+    return lib
 
 
 class KillSwitch:
@@ -102,7 +130,7 @@ class KillSwitch:
             thread = self._thread
         if sys.platform == "win32" and tid is not None:
             try:
-                ctypes.WinDLL("user32").PostThreadMessageW(wintypes.DWORD(tid), _WM_QUIT, 0, 0)
+                _user32_hotkey().PostThreadMessageW(wintypes.DWORD(tid), _WM_QUIT, 0, 0)
             except Exception:
                 pass
         if thread is not None and thread.is_alive():
@@ -118,13 +146,13 @@ class KillSwitch:
             self._stop_event.wait()
             return
 
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        self._thread_id = int(kernel32.GetCurrentThreadId())
+        user32 = _user32_hotkey()
+        kernel32 = _kernel32_hotkey()
 
         msg = wintypes.MSG()
-        # Force message queue creation before RegisterHotKey / PostThreadMessageW.
+        # Force message queue creation before publishing _thread_id or registering hotkey.
         user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, _PM_NOREMOVE)
+        self._thread_id = int(kernel32.GetCurrentThreadId())
 
         registered = bool(user32.RegisterHotKey(None, self._hotkey_id, _MOD_NOREPEAT, self._vk))
         if not registered:

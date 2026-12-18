@@ -1,0 +1,650 @@
+"""Deterministic ~1 ms local command fast-path matcher (zero VLM calls).
+
+# Adapted from walidboulanouar/freefall (MIT License)
+
+Matches obvious desktop and workspace utterances locally:
+- ``open <app>``           -> ``ActionType.OPEN_APP``
+- ``open <url>``           -> ``ActionType.OPEN_URL``
+- ``copy <text>``          -> ``ActionType.COPY_TO_CLIPBOARD``
+- ``list <path>``          -> ``ActionType.LIST_DIRECTORY``
+- ``read <file>``          -> ``ActionType.READ_FILE``
+- ``find/search <pat>``    -> ``ActionType.SEARCH_FILES``
+- ``again`` / repeat       -> repeats the last instant match within 15 s
+
+Every returned ``InstantMatch`` converts to an ``ActionProposal`` that MUST still
+flow through IMA's ``ActionPolicy`` and ``SafetySheet`` (Tier-0 reads auto-run
+only after policy verification; Tier-1/2 always require user approval). Ambiguous
+or conversational utterances return ``None`` so they fall through to the VLM.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlsplit
+
+from ima.models import ActionProposal, ActionType, PermissionTier, WindowInfo
+
+REPEAT_WINDOW_S = 15.0
+MAX_UTTERANCE_CHARS = 512
+MAX_OPEN_APP_CHARS = 60
+MAX_OPEN_URL_CHARS = 2048
+MAX_COPY_CHARS = 500
+
+_POLITE_PREFIX_RE = re.compile(
+    r"^(?:please\s+|hey\s+ima[,\s]+|ima[,\s]+|can\s+you\s+|could\s+you\s+|would\s+you\s+)+",
+    re.IGNORECASE,
+)
+_POLITE_SUFFIX_RE = re.compile(r"\s+please[.!]*$", re.IGNORECASE)
+
+# Conversational / multi-step connectors that indicate the VLM should handle it.
+_TASKY_RE = re.compile(
+    r"\b(?:and|then|into|onto|with|for|from|about|after|before|until|so|that|which|if|"
+    r"why|how|what|when|where|who|explain|fix|debug|check|summarize|compare|because|while|unless)\b|[,;:!?]",
+    re.IGNORECASE,
+)
+_OPEN_TASKY_RE = re.compile(
+    r"\b(?:and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if|"
+    r"why|how|what|when|where|who|explain|fix|debug|check|summarize|compare)\b|[,;:!?]",
+    re.IGNORECASE,
+)
+_ARTICLE_RE = re.compile(r"^(?:a|an|the|my|some|this|that|new)\b", re.IGNORECASE)
+_OPEN_NAME_RE = re.compile(r"^[\w .'&+~/-]+$")
+_VAGUE_NOUNS = frozenset(
+    {
+        "it",
+        "this",
+        "that",
+        "them",
+        "those",
+        "these",
+        "here",
+        "there",
+        "up",
+        "file",
+        "files",
+        "folder",
+        "directory",
+        "window",
+        "tab",
+        "new tab",
+        "a new tab",
+        "app",
+        "application",
+        "browser",
+        "settings",
+        "menu",
+        "link",
+        "url",
+        "page",
+        "screen",
+        "out",
+        "something",
+        "anything",
+        "everything",
+        "answer",
+        "solution",
+        "bug",
+        "bugs",
+        "error",
+        "errors",
+        "way",
+        "help",
+    }
+)
+
+_REPEAT_RE = re.compile(
+    r"^(?:again|repeat(?:\s+(?:that|it|last\s+command))?|one\s+more\s+time|once\s+more|do\s+(?:it|that)\s+again)$",
+    re.IGNORECASE,
+)
+
+# URL / domain detection (adapted from freefall/open_links.py).
+_SCHEME_RE = re.compile(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*://|mailto:|javascript:|data:|file:)", re.IGNORECASE)
+_DOMAIN_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", re.IGNORECASE | re.ASCII)
+_FILE_SUFFIXES = frozenset(
+    {
+        ".app",
+        ".asc",
+        ".bat",
+        ".c",
+        ".cfg",
+        ".cpp",
+        ".cs",
+        ".csv",
+        ".db",
+        ".docx",
+        ".exe",
+        ".go",
+        ".h",
+        ".hpp",
+        ".ini",
+        ".java",
+        ".jpg",
+        ".jpeg",
+        ".js",
+        ".json",
+        ".kicad_pcb",
+        ".kicad_sch",
+        ".log",
+        ".md",
+        ".pdf",
+        ".png",
+        ".ps1",
+        ".py",
+        ".rs",
+        ".sh",
+        ".sql",
+        ".svg",
+        ".toml",
+        ".ts",
+        ".tsx",
+        ".txt",
+        ".webp",
+        ".xlsx",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".zip",
+    }
+)
+_WEB_TLDS = frozenset(
+    {
+        "ai",
+        "app",
+        "ar",
+        "au",
+        "be",
+        "biz",
+        "br",
+        "ca",
+        "cc",
+        "ch",
+        "cloud",
+        "club",
+        "cn",
+        "co",
+        "com",
+        "de",
+        "dev",
+        "edu",
+        "es",
+        "eu",
+        "fr",
+        "gg",
+        "gov",
+        "info",
+        "in",
+        "io",
+        "it",
+        "jp",
+        "kr",
+        "live",
+        "me",
+        "mil",
+        "net",
+        "news",
+        "nl",
+        "online",
+        "org",
+        "page",
+        "pro",
+        "ru",
+        "se",
+        "shop",
+        "site",
+        "tech",
+        "tv",
+        "uk",
+        "us",
+        "wiki",
+        "xyz",
+    }
+)
+
+_PATH_LIKE_EXT_RE = re.compile(r"\.[a-z0-9_]{1,10}$", re.IGNORECASE)
+_WIN_ABS_PATH_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+
+_LIST_RE = re.compile(
+    r"^(?:list(?:\s+(?:the\s+)?(?:files\s+in|directory|folder|dir))?|ls|dir)\s+(.+)$",
+    re.IGNORECASE,
+)
+_READ_RE = re.compile(
+    r"^(?:read(?:\s+(?:the\s+)?file)?|cat)\s+(.+)$",
+    re.IGNORECASE,
+)
+_READ_LINES_SUFFIX_RE = re.compile(
+    r"^(.+?)\s+lines?\s+(\d+)\s*(?:to|-|:)\s*(\d+)$",
+    re.IGNORECASE,
+)
+_READ_LINES_PREFIX_RE = re.compile(
+    r"^lines?\s+(\d+)\s*(?:to|-|:)\s*(\d+)\s+of\s+(.+)$",
+    re.IGNORECASE,
+)
+_SEARCH_RE = re.compile(
+    r"^(?:find|search)(?:\s+files)?(?:\s+(?:for|matching))?\s+(.+)$",
+    re.IGNORECASE,
+)
+_SEARCH_IN_DIR_RE = re.compile(
+    r"^(.+?)\s+(?:in|under)\s+(.+)$",
+    re.IGNORECASE,
+)
+_COPY_TO_CLIP_RE = re.compile(
+    r"^copy\s+(.+?)\s+to\s+(?:the\s+|my\s+)?clipboard$",
+    re.IGNORECASE,
+)
+_COPY_RE = re.compile(r"^copy\s+(.+)$", re.IGNORECASE)
+
+
+def _unquote(s: str) -> str | None:
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'":
+        return s[1:-1]
+    if len(s) >= 2 and s[0] == "\u201c" and s[-1] == "\u201d":
+        return s[1:-1]
+    return None
+
+
+def _strip_quotes(s: str) -> str:
+    q = _unquote(s)
+    return q if q is not None else s.strip()
+
+
+def _looks_like_url(raw: str) -> str | None:
+    """Return normalized http/https URL if ``raw`` is an explicit URL or clear web domain."""
+    cand = raw.strip()
+    if not cand or any(ch.isspace() or ord(ch) < 32 for ch in cand) or "\\" in cand:
+        return None
+    if _WIN_ABS_PATH_RE.match(cand):
+        return None
+    if _SCHEME_RE.match(cand):
+        parsed = urlsplit(cand)
+        if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+            return cand
+        return None
+
+    # Dictated URLs often end with a trailing sentence period ("open github.com.").
+    if cand.endswith(".") and not any(ch in cand for ch in "/#?"):
+        cand = cand[:-1]
+    if not cand:
+        return None
+
+    host_part = re.split(r"[/#?]", cand, maxsplit=1)[0]
+    domain, _, port = host_part.partition(":")
+    if port and not port.isdecimal():
+        return None
+    low_domain = domain.lower()
+    if any(low_domain.endswith(ext) for ext in _FILE_SUFFIXES):
+        return None
+    if low_domain == "localhost" and port:
+        return f"http://{cand}"
+    tld = low_domain.rpartition(".")[2]
+    if tld in _WEB_TLDS and _DOMAIN_RE.fullmatch(domain):
+        return f"https://{cand}"
+    return None
+
+
+def _looks_like_path(raw: str, *, allow_bare_dir: bool = False) -> bool:
+    s = _strip_quotes(raw)
+    if not s or len(s) > 260:
+        return False
+    if s.lower() in _VAGUE_NOUNS:
+        return False
+    if _WIN_ABS_PATH_RE.match(s) or "/" in s or "\\" in s or s in (".", ".."):
+        return True
+    if allow_bare_dir and len(s.split()) == 1 and _OPEN_NAME_RE.match(s) and not _ARTICLE_RE.match(s):
+        return True
+    if not allow_bare_dir and _PATH_LIKE_EXT_RE.search(s):
+        return True
+    return False
+
+
+def _resolve_path_str(raw: str, default_root: Path | None) -> str:
+    clean = _strip_quotes(raw)
+    p = Path(clean)
+    if not p.is_absolute() and default_root is not None:
+        return str((default_root / p).resolve(strict=False))
+    return clean
+
+
+@dataclass(frozen=True)
+class InstantMatch:
+    """Structured deterministic match ready for ActionPolicy + SafetySheet."""
+
+    action_type: ActionType
+    args: dict[str, Any]
+    summary: str
+    spoken_ack: str
+
+    def to_proposal(
+        self,
+        target_window: WindowInfo | None = None,
+        *,
+        proposal_id: str | None = None,
+    ) -> ActionProposal:
+        """Convert this match into an IMA ``ActionProposal`` for policy evaluation."""
+        pid = proposal_id or uuid.uuid4().hex
+        if self.action_type == ActionType.READ_FILE:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.READ_FILE,
+                tier=PermissionTier.READ_ONLY,
+                payload=str(self.args.get("path") or ""),
+                label=self.summary,
+                working_dir=self.args.get("line_range"),
+                requires_approval=False,
+            )
+        if self.action_type == ActionType.LIST_DIRECTORY:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.LIST_DIRECTORY,
+                tier=PermissionTier.READ_ONLY,
+                payload=str(self.args.get("path") or ""),
+                label=self.summary,
+                requires_approval=False,
+            )
+        if self.action_type == ActionType.SEARCH_FILES:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.SEARCH_FILES,
+                tier=PermissionTier.READ_ONLY,
+                payload=str(self.args.get("pattern") or "*"),
+                label=self.summary,
+                working_dir=self.args.get("root_dir"),
+                requires_approval=False,
+            )
+        if self.action_type == ActionType.OPEN_APP:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.OPEN_APP,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=str(self.args.get("app") or ""),
+                label=self.summary,
+                target_window=target_window,
+                requires_approval=True,
+            )
+        if self.action_type == ActionType.OPEN_URL:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.OPEN_URL,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=str(self.args.get("url") or ""),
+                label=self.summary,
+                target_window=target_window,
+                requires_approval=True,
+            )
+        if self.action_type == ActionType.COPY_TO_CLIPBOARD:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.COPY_TO_CLIPBOARD,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=str(self.args.get("payload") or ""),
+                label=self.summary,
+                target_window=target_window,
+                requires_approval=True,
+            )
+        raise ValueError(f"Unsupported instant action type: {self.action_type!r}")
+
+
+class InstantCommandMatcher:
+    """Deterministic ~1 ms local matcher for obvious desktop/workspace commands."""
+
+    def __init__(
+        self,
+        *,
+        default_root: str | Path | None = None,
+        repeat_window_s: float = REPEAT_WINDOW_S,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self._default_root = Path(default_root).resolve(strict=False) if default_root else None
+        self.repeat_window_s = float(repeat_window_s)
+        self._clock = clock or time.monotonic
+        self._last_match: tuple[float, InstantMatch] | None = None
+
+    def reset_repeat(self) -> None:
+        """Clear any remembered repeat command."""
+        self._last_match = None
+
+    def _remember(self, match_obj: InstantMatch) -> InstantMatch:
+        self._last_match = (self._clock(), match_obj)
+        return match_obj
+
+    def match(self, text: str) -> InstantMatch | None:
+        """Return an ``InstantMatch`` for clear local commands, else ``None`` for VLM."""
+        if not isinstance(text, str):
+            return None
+        raw = text.strip()
+        if not raw or "\n" in raw or "\r" in raw or len(raw) > MAX_UTTERANCE_CHARS:
+            return None
+
+        request = _POLITE_PREFIX_RE.sub("", raw).strip()
+        if m_suf := _POLITE_SUFFIX_RE.search(request):
+            request = request[: m_suf.start()].rstrip().removesuffix(",").strip()
+        if not request:
+            return None
+
+        # Normalize curly quotes/apostrophes only on a cleaned probe for non-verbatim commands.
+        cleaned = request.replace("\u2019", "'").rstrip(" .!").strip()
+        if not cleaned:
+            return None
+
+        # 1. Repeat ("again", "one more time", "repeat") within repeat_window_s.
+        if _REPEAT_RE.match(cleaned):
+            if self._last_match is None:
+                return None
+            last_ts, last_cmd = self._last_match
+            if 0.0 <= (self._clock() - last_ts) <= self.repeat_window_s:
+                return self._remember(last_cmd)
+            return None
+
+        # 2. open <url> or open <app> (keep trailing dot before check for URLs like "open github.com.").
+        if m_open := re.fullmatch(r"(?:open|launch)\s+(.+)", request, re.IGNORECASE):
+            matched = self._match_open(m_open.group(1).strip(), is_launch=request.lower().startswith("launch"))
+            if matched is not None:
+                return self._remember(matched)
+            return None
+
+        # 3. copy <text>
+        if m_clip := _COPY_TO_CLIP_RE.match(cleaned):
+            matched = self._match_copy(m_clip.group(1).strip(), explicit_clipboard=True)
+            return self._remember(matched) if matched is not None else None
+        if m_copy := _COPY_RE.match(cleaned):
+            matched = self._match_copy(m_copy.group(1).strip(), explicit_clipboard=False)
+            return self._remember(matched) if matched is not None else None
+
+        # 4. list <path>
+        if m_list := _LIST_RE.match(cleaned):
+            matched = self._match_list(m_list.group(1).strip())
+            return self._remember(matched) if matched is not None else None
+
+        # 5. read <file> [lines X to Y]
+        if m_read := _READ_RE.match(cleaned):
+            matched = self._match_read(m_read.group(1).strip())
+            return self._remember(matched) if matched is not None else None
+
+        # 6. find/search <pattern> [in <dir>]
+        if m_search := _SEARCH_RE.match(cleaned):
+            matched = self._match_search(m_search.group(1).strip())
+            return self._remember(matched) if matched is not None else None
+
+        return None
+
+    def _match_open(self, rest: str, *, is_launch: bool = False) -> InstantMatch | None:
+        if not rest:
+            return None
+        quoted = _unquote(rest)
+        candidate = quoted if quoted is not None else rest
+
+        # Try URL first when not explicitly `launch`
+        if not is_launch and (quoted is not None or not any(ch.isspace() for ch in candidate)):
+            url = _looks_like_url(candidate)
+            if url is not None and len(url) <= MAX_OPEN_URL_CHARS:
+                host = urlsplit(url).netloc or url
+                return InstantMatch(
+                    action_type=ActionType.OPEN_URL,
+                    args={"url": url},
+                    summary=f"Open {host}",
+                    spoken_ack=f"Opening {host}.",
+                )
+
+        # Otherwise treat as open <app> (only when clean and unambiguous).
+        clean = candidate.rstrip(" .!").strip()
+        clean = re.sub(r"^(?:the|my)\s+", "", clean, flags=re.IGNORECASE).strip()
+        clean = re.sub(r"\s+(?:app|application)$", "", clean, flags=re.IGNORECASE).strip()
+        if not clean or len(clean) > MAX_OPEN_APP_CHARS:
+            return None
+        if clean.lower() in _VAGUE_NOUNS:
+            return None
+        if _ARTICLE_RE.match(clean):
+            return None
+        if quoted is None:
+            if (
+                len(clean.split()) > 4
+                or _OPEN_TASKY_RE.search(clean)
+                or not _OPEN_NAME_RE.match(clean)
+                or clean.lower().startswith("file ")
+            ):
+                return None
+        return InstantMatch(
+            action_type=ActionType.OPEN_APP,
+            args={"app": clean},
+            summary=f"Open {clean}",
+            spoken_ack=f"Opening {clean}.",
+        )
+
+    def _match_copy(self, rest: str, *, explicit_clipboard: bool) -> InstantMatch | None:
+        if not rest:
+            return None
+        quoted = _unquote(rest)
+        if quoted is not None:
+            body = quoted
+        else:
+            body = rest
+            low = body.lower()
+            if low in _VAGUE_NOUNS:
+                return None
+            if not explicit_clipboard and _ARTICLE_RE.match(body):
+                return None
+            if _TASKY_RE.search(body):
+                return None
+            if explicit_clipboard and _ARTICLE_RE.match(body) and len(body.split()) <= 3:
+                return None
+        if not body or len(body) > MAX_COPY_CHARS or "\n" in body or not body.isprintable():
+            return None
+        preview = body if len(body) <= 32 else f"{body[:29]}..."
+        return InstantMatch(
+            action_type=ActionType.COPY_TO_CLIPBOARD,
+            args={"payload": body},
+            summary=f"Copy {preview}",
+            spoken_ack="Copied to clipboard.",
+        )
+
+    def _match_list(self, rest: str) -> InstantMatch | None:
+        if not rest:
+            return None
+        quoted = _unquote(rest)
+        has_sep = bool(_WIN_ABS_PATH_RE.match(_strip_quotes(rest)) or "/" in rest or "\\" in rest)
+        if quoted is None and not has_sep and _TASKY_RE.search(rest):
+            return None
+        if quoted is None and has_sep and re.search(r"[,;!?]|\b(?:and|then)\b", rest, re.IGNORECASE):
+            return None
+        if not _looks_like_path(rest, allow_bare_dir=self._default_root is not None):
+            return None
+        if quoted is None and rest.lower() in _VAGUE_NOUNS:
+            return None
+        resolved = _resolve_path_str(rest, self._default_root)
+        name = Path(resolved).name or resolved
+        return InstantMatch(
+            action_type=ActionType.LIST_DIRECTORY,
+            args={"path": resolved},
+            summary=f"List {name}",
+            spoken_ack=f"Listing {name}.",
+        )
+
+    def _match_read(self, rest: str) -> InstantMatch | None:
+        if not rest:
+            return None
+        line_range: str | None = None
+        target = rest
+        if m_pref := _READ_LINES_PREFIX_RE.match(rest):
+            line_range = f"{m_pref.group(1)}:{m_pref.group(2)}"
+            target = m_pref.group(3).strip()
+        elif m_suf := _READ_LINES_SUFFIX_RE.match(rest):
+            target = m_suf.group(1).strip()
+            line_range = f"{m_suf.group(2)}:{m_suf.group(3)}"
+
+        quoted = _unquote(target)
+        has_win_drive = bool(_WIN_ABS_PATH_RE.match(_strip_quotes(target)))
+        if quoted is None:
+            if target.lower() in _VAGUE_NOUNS or _ARTICLE_RE.match(target):
+                return None
+            if has_win_drive:
+                if re.search(r"[,;!?]|\b(?:and|then)\b", target, re.IGNORECASE):
+                    return None
+            elif _TASKY_RE.search(target):
+                return None
+            if len(target.split()) > 2:
+                return None
+        if not _looks_like_path(target, allow_bare_dir=False):
+            return None
+
+        resolved = _resolve_path_str(target, self._default_root)
+        args: dict[str, Any] = {"path": resolved}
+        if line_range is not None:
+            args["line_range"] = line_range
+        name = Path(resolved).name or resolved
+        return InstantMatch(
+            action_type=ActionType.READ_FILE,
+            args=args,
+            summary=f"Read {name}",
+            spoken_ack=f"Reading {name}.",
+        )
+
+    def _match_search(self, rest: str) -> InstantMatch | None:
+        if not rest:
+            return None
+        root_dir: str | None = str(self._default_root) if self._default_root is not None else None
+        pattern_raw = rest
+
+        if m_in := _SEARCH_IN_DIR_RE.match(rest):
+            cand_pat = m_in.group(1).strip()
+            cand_dir = m_in.group(2).strip()
+            clean_dir = _strip_quotes(cand_dir)
+            explicit_dir = _looks_like_path(cand_dir, allow_bare_dir=False)
+            bare_subdir = (
+                self._default_root is not None
+                and _looks_like_path(cand_dir, allow_bare_dir=True)
+                and (self._default_root / clean_dir).is_dir()
+            )
+            if explicit_dir or bare_subdir:
+                pattern_raw = cand_pat
+                root_dir = _resolve_path_str(cand_dir, self._default_root)
+            else:
+                return None
+
+        if root_dir is None:
+            return None
+
+        quoted = _unquote(pattern_raw)
+        if quoted is not None:
+            pattern = quoted.strip()
+        else:
+            pattern = pattern_raw.strip()
+            if not pattern or pattern.lower() in _VAGUE_NOUNS:
+                return None
+            if _ARTICLE_RE.match(pattern) or _TASKY_RE.search(pattern):
+                return None
+            if len(pattern.split()) > 2 or len(pattern) > 80:
+                return None
+
+        if not pattern:
+            return None
+        return InstantMatch(
+            action_type=ActionType.SEARCH_FILES,
+            args={"root_dir": root_dir, "pattern": pattern},
+            summary=f"Search {pattern}",
+            spoken_ack=f"Searching for {pattern}.",
+        )

@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
+import sys
+import threading
 from pathlib import Path
-from pydantic import Field
+from typing import Literal
+from urllib.parse import urlparse
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from ima.models import GlassTheme
+
+logger = logging.getLogger(__name__)
 
 
 def _default_privacy_processes() -> list[str]:
@@ -17,6 +25,13 @@ def _default_privacy_processes() -> list[str]:
         "keepass.exe",
         "keepassxc.exe",
         "consent.exe",
+        "CredentialUIBroker.exe",
+        "LockApp.exe",
+        "LogonUI.exe",
+        "dashlane.exe",
+        "lastpass.exe",
+        "protonpass.exe",
+        "enpass.exe",
     ]
 
 
@@ -30,7 +45,25 @@ def _default_privacy_keywords() -> list[str]:
         "id_rsa",
         "password",
         "banking",
+        "private browsing",
+        "kdbx",
+        "vault",
     ]
+
+
+OPENAI_COMPATIBLE_HOSTS = frozenset(
+    {
+        "api.groq.com",
+        "openrouter.ai",
+        "api.openai.com",
+        "api.together.xyz",
+        "api.fireworks.ai",
+        "generativelanguage.googleapis.com",
+    }
+)
+
+BackendMode = Literal["auto", "gemini", "openai_compatible", "colab"]
+EffectiveBackendMode = Literal["gemini", "openai_compatible", "colab"]
 
 
 class ImaSettings(BaseSettings):
@@ -48,12 +81,40 @@ class ImaSettings(BaseSettings):
     gateway_token: str = ""
     fallback_gateway_url: str = ""
     fallback_gateway_token: str = ""
+    colab_notebook_url: str = ""
+    gateway_sync_file: str = ""
     vlm_model: str = "Qwen/Qwen2.5-VL-7B-Instruct"
+
+    backend_mode: BackendMode = "auto"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_stt_model: str = "gemini-3.5-flash-lite"
+    openai_stt_model: str = "whisper-large-v3-turbo"
+    capture_max_edge: int = 1280
 
     glass_theme: GlassTheme = GlassTheme.DARK
     wake_word_enabled: bool = True
     wake_phrase: str = "hey_ima"
+    wake_word_threshold: float = 0.18
+    wake_word_boost: float = 1.7
+    wake_chime_enabled: bool = True
+    mic_device: str = ""
     tts_enabled: bool = True
+    tts_provider: str = "auto"
+    tts_voice: str = "af_heart"
+    pocket_tts_voice: str = "alba"
+    edge_tts_voice: str = "en-US-AvaMultilingualNeural"
+    gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
+    gemini_tts_voice: str = "Aoede"
+    tts_speed: float = 1.0
+    assistant_persona: str = ""
+
+    guide_overlay_enabled: bool = True
+    instant_commands_enabled: bool = True
+    vad_noise_escape_enabled: bool = True
+    local_only_privacy: bool = False
+    allow_cloud_tts: bool = True
+    telemetry_enabled: bool = True
 
     hot_image_limit: int = 2
     hot_text_turns: int = 8
@@ -61,8 +122,50 @@ class ImaSettings(BaseSettings):
     health_poll_seconds: int = 30
 
     allowed_project_roots: list[str] = Field(default_factory=lambda: [r"D:\Project\IMA"])
+    allowed_read_roots: list[str] = Field(default_factory=lambda: [str(Path.home()), r"D:\\"])
     privacy_blocked_processes: list[str] = Field(default_factory=_default_privacy_processes)
     privacy_blocked_title_keywords: list[str] = Field(default_factory=_default_privacy_keywords)
+
+    @property
+    def local_only(self) -> bool:
+        """Alias used by EgressPolicy.from_settings."""
+        return bool(self.local_only_privacy)
+
+    def resolve_gemini_api_key(self) -> str:
+        """Return explicit Gemini API key or fall back to GEMINI_API_KEY / GOOGLE_API_KEY."""
+        return (
+            (self.gemini_api_key or "").strip()
+            or os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("GOOGLE_API_KEY", "").strip()
+        )
+
+    def effective_backend_mode(self) -> EffectiveBackendMode:
+        """Resolve effective backend from explicit backend_mode or auto-detection."""
+        if self.backend_mode != "auto":
+            return self.backend_mode
+        if self.resolve_gemini_api_key() and not self.local_only_privacy:
+            return "gemini"
+        raw_url = (self.gateway_url or "").strip()
+        if raw_url:
+            host = (urlparse(raw_url).hostname or "").lower()
+            if host in OPENAI_COMPATIBLE_HOSTS:
+                return "openai_compatible"
+        return "colab"
+
+    def save(self, path: Path | None = None) -> Path:
+        """Persist this settings object atomically to JSON."""
+        return save_settings(self, path)
+
+    @model_validator(mode="after")
+    def _sync_privacy_defaults(self) -> "ImaSettings":
+        if self.local_only_privacy:
+            self.allow_cloud_tts = False
+        elif (
+            str(self.tts_provider or "").strip().lower() == "local"
+            and "allow_cloud_tts" not in self.model_fields_set
+        ):
+            self.allow_cloud_tts = False
+        return self
 
     def ensure_data_dirs(self) -> None:
         """Create local runtime directories if missing."""
@@ -81,14 +184,83 @@ def load_settings(path: Path | None = None) -> ImaSettings:
     """Load settings from JSON if present, layered with IMA_* env vars."""
     target = path or default_settings_path()
     if target.exists():
-        raw = json.loads(target.read_text(encoding="utf-8"))
-        return ImaSettings(**raw)
+        try:
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("settings JSON root must be an object")
+            env_keys = {k.upper() for k in os.environ}
+            filtered = {
+                k: v for k, v in raw.items()
+                if f"IMA_{str(k).upper()}" not in env_keys
+            }
+            return ImaSettings(**filtered)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("Failed to load settings from %s (%s); using defaults.", target, exc)
     return ImaSettings()
 
 
 def save_settings(settings: ImaSettings, path: Path | None = None) -> Path:
-    """Persist settings cleanly to JSON and return the written path."""
+    """Persist settings atomically to JSON and return the written path."""
     target = path or default_settings_path(settings.data_dir)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(settings.model_dump_json(indent=2), encoding="utf-8")
+    tmp = target.with_name(f"{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        payload = settings.model_dump(mode="json")
+        # Never persist an environment-sourced GEMINI_API_KEY / GOOGLE_API_KEY when gemini_api_key is unset.
+        if not (settings.gemini_api_key or "").strip():
+            payload["gemini_api_key"] = ""
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return target
+
+
+def startup_launcher_path() -> Path:
+    """Return the Windows per-user Startup VBScript path for auto-launching IMA on login."""
+    appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+    return Path(appdata) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "IMA.vbs"
+
+
+def is_windows_autostart_enabled(launcher_path: Path | None = None) -> bool:
+    """Return ``True`` when the IMA Startup launcher file exists."""
+    if sys.platform != "win32" and launcher_path is None:
+        return False
+    return (launcher_path or startup_launcher_path()).is_file()
+
+
+def set_windows_autostart(
+    enabled: bool,
+    *,
+    project_root: Path | None = None,
+    pythonw_exe: Path | None = None,
+    launcher_path: Path | None = None,
+) -> bool:
+    """Create or remove the silent Windows Startup VBScript launcher for IMA."""
+    target = launcher_path or startup_launcher_path()
+    if not enabled:
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Failed to remove startup launcher %s: %s", target, exc)
+        return target.is_file()
+
+    root = (project_root or Path(r"D:\Project\IMA")).resolve(strict=False)
+    py_exe = pythonw_exe
+    if py_exe is None:
+        venv_pyw = root / ".venv" / "Scripts" / "pythonw.exe"
+        py_exe = venv_pyw if venv_pyw.is_file() else Path(sys.executable)
+
+    root_vbs = str(root).replace('"', '""')
+    py_vbs = str(py_exe).replace('"', '""')
+    script = (
+        'Set shell = CreateObject("WScript.Shell")\n'
+        f'shell.CurrentDirectory = "{root_vbs}"\n'
+        f'shell.Run """{py_vbs}"" -m ima.main", 0, False\n'
+    )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(script, encoding="utf-8")
+    return True

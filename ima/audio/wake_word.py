@@ -27,6 +27,165 @@ OWW_FRAME_SAMPLES = 1280  # 80 ms @ 16 kHz, the chunk size openWakeWord expects
 SAMPLE_RATE = 16000
 
 
+def _load_sherpa_onnx() -> Any | None:
+    """Import sherpa_onnx lazily; ``None`` when not installed or unusable."""
+    try:
+        import sherpa_onnx
+
+        return sherpa_onnx
+    except Exception as exc:
+        log.info("sherpa_onnx unavailable (%s); checking openwakeword fallback", exc)
+        return None
+
+
+def _default_wake_variants(wake_phrase: str) -> list[tuple[str, float, float]]:
+    """Return upper-case phrase variants with ``(phrase, delta_boost, delta_threshold)``."""
+    norm = (wake_phrase or "hey_ima").strip().lower().replace("-", "_").replace(" ", "_")
+    if norm in ("hey_ima", "ima"):
+        return [
+            ("HEY IMA", 0.0, -0.02),
+            ("AI IMA", 0.0, -0.02),
+            ("AY IMA", 0.0, -0.02),
+            ("HEY IMMA", -0.1, 0.0),
+            ("HEY EMMA", -0.2, 0.02),
+            ("HEY EEMA", 0.0, -0.02),
+            ("HEY I MA", 0.0, -0.02),
+            ("HI IMA", 0.0, -0.02),
+            ("HI AMAS", -0.1, 0.0),
+            ("OKAY IMA", 0.0, -0.02),
+            ("OKAY AMAZ", -0.1, 0.0),
+        ]
+    custom = " ".join(wake_phrase.replace("_", " ").replace("-", " ").upper().split())
+    return [(custom or "HEY IMA", 0.0, 0.0)]
+
+
+def _pick_kws_onnx(model_dir: Path, prefix: str, *, prefer_int8: bool) -> Path | None:
+    all_matches = sorted(model_dir.glob(f"{prefix}*.onnx"))
+    if not all_matches:
+        return None
+    int8_matches = [p for p in all_matches if p.name.endswith(".int8.onnx")]
+    fp_matches = [p for p in all_matches if not p.name.endswith(".int8.onnx")]
+    if prefer_int8 and int8_matches:
+        return int8_matches[0]
+    if not prefer_int8 and fp_matches:
+        return fp_matches[0]
+    return all_matches[0]
+
+
+def _build_bpe_keywords_file(model_dir: Path, wake_phrase: str, boost: float, threshold: float) -> Path:
+    """Encode wake-word variants into SentencePiece BPE tokens for sherpa-onnx KeywordSpotter."""
+    import sentencepiece as spm
+
+    bpe_path = model_dir / "bpe.model"
+    if not bpe_path.is_file():
+        raise FileNotFoundError(f"Missing bpe.model in {model_dir}")
+    sp = spm.SentencePieceProcessor(model_file=str(bpe_path))
+
+    lines: list[str] = []
+    for phrase, d_boost, d_thresh in _default_wake_variants(wake_phrase):
+        pieces = [str(tok).strip() for tok in sp.encode(phrase, out_type=str) if str(tok).strip()]
+        if not pieces:
+            continue
+        p_boost = max(0.0, float(boost) + d_boost)
+        p_thresh = max(0.01, min(0.99, float(threshold) + d_thresh))
+        label = "_".join(phrase.split())
+        lines.append(f"{' '.join(pieces)} :{p_boost:.2f} #{p_thresh:.2f} @{label}")
+
+    if not lines:
+        raise ValueError(f"Could not tokenize wake phrase {wake_phrase!r} with {bpe_path}")
+
+    out_path = model_dir / "hey_ima_keywords.txt"
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+class SherpaKwsDetector:
+    """Streaming open-vocabulary keyword spotter powered by ``sherpa_onnx``."""
+
+    def __init__(
+        self,
+        model_dir: Path,
+        phrase: str,
+        *,
+        threshold: float = 0.25,
+        boost: float = 1.5,
+        cooldown_s: float = 1.5,
+        on_detect: Callable[[], None],
+        clock: Callable[[], float] = time.monotonic,
+        sherpa_mod: Any | None = None,
+    ) -> None:
+        sherpa = sherpa_mod or _load_sherpa_onnx()
+        if sherpa is None:
+            raise RuntimeError("sherpa_onnx is unavailable")
+
+        tokens = model_dir / "tokens.txt"
+        encoder = _pick_kws_onnx(model_dir, "encoder-", prefer_int8=True)
+        decoder = _pick_kws_onnx(model_dir, "decoder-", prefer_int8=False)
+        joiner = _pick_kws_onnx(model_dir, "joiner-", prefer_int8=True)
+        if not tokens.is_file() or encoder is None or decoder is None or joiner is None:
+            raise FileNotFoundError(f"Incomplete sherpa-onnx KWS model files in {model_dir}")
+
+        keywords_file = _build_bpe_keywords_file(model_dir, phrase, boost=boost, threshold=threshold)
+        self._kws = sherpa.KeywordSpotter(
+            tokens=str(tokens),
+            encoder=str(encoder),
+            decoder=str(decoder),
+            joiner=str(joiner),
+            keywords_file=str(keywords_file),
+            num_threads=2,
+            sample_rate=SAMPLE_RATE,
+            max_active_paths=8,
+            keywords_score=float(boost),
+            keywords_threshold=float(threshold),
+            provider="cpu",
+        )
+        self._stream = self._kws.create_stream()
+        self.phrase = phrase
+        self.cooldown_s = cooldown_s
+        self._on_detect = on_detect
+        self._clock = clock
+        self._last_fire: float | None = None
+        self._running_peak: float = 0.25
+
+    def reset(self) -> None:
+        self._running_peak = 0.25
+        self._kws.reset_stream(self._stream)
+
+    def _apply_agc(self, samples: np.ndarray) -> np.ndarray:
+        """Apply gentle streaming AGC so quiet laptop mics reach keyword-spotting levels."""
+        if samples.size == 0:
+            return samples
+        rms = float(np.sqrt(np.mean(samples * samples)))
+        peak = float(np.max(np.abs(samples)))
+        if rms < 0.0025 or peak <= 0.0:
+            self._running_peak = max(0.20, self._running_peak * 0.99)
+            return samples
+        self._running_peak = max(peak, self._running_peak * 0.96)
+        gain = min(6.0, 0.75 / max(self._running_peak, 0.08))
+        if gain <= 1.05:
+            return samples
+        return np.clip(samples * gain, -1.0, 1.0).astype(np.float32, copy=False)
+
+    def process(self, frame: np.ndarray) -> str | None:
+        samples = np.asarray(frame, dtype=np.float32) / 32768.0
+        if samples.ndim > 1:
+            samples = samples[:, 0]
+        samples = self._apply_agc(np.ascontiguousarray(samples, dtype=np.float32))
+        self._stream.accept_waveform(SAMPLE_RATE, samples)
+        while self._kws.is_ready(self._stream):
+            self._kws.decode_stream(self._stream)
+        hit = (self._kws.get_result(self._stream) or "").strip()
+        if not hit:
+            return None
+        self._kws.reset_stream(self._stream)
+        now = self._clock()
+        if self._last_fire is not None and now - self._last_fire < self.cooldown_s:
+            return None
+        self._last_fire = now
+        self._on_detect()
+        return hit
+
+
 def _load_openwakeword() -> Any | None:
     """Import openwakeword lazily; ``None`` when not installed or unusable."""
     try:
@@ -90,6 +249,28 @@ class Win32HotkeyBackend:
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
 
+    @staticmethod
+    def _configure_win32():
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.RegisterHotKey.restype = wintypes.BOOL
+        user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+        user32.UnregisterHotKey.restype = wintypes.BOOL
+        user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+        user32.PeekMessageW.restype = wintypes.BOOL
+        user32.PeekMessageW.argtypes = [
+            ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+        ]
+        user32.GetMessageW.restype = wintypes.BOOL
+        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        user32.PostThreadMessageW.restype = wintypes.BOOL
+        user32.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        return user32, kernel32
+
     def start(self, callback: Callable[[], None]) -> bool:
         if sys.platform != "win32" or self._thread is not None:
             return False
@@ -99,26 +280,28 @@ class Win32HotkeyBackend:
             target=self._run, args=(callback, ready, result), name="ima-hotkey", daemon=True
         )
         self._thread.start()
-        ready.wait(timeout=2.0)
+        if not ready.wait(timeout=2.0):
+            self.stop()
+            return False
         if not result["ok"]:
-            self._thread = None
+            self.stop()
         return bool(result["ok"])
 
     def _run(self, callback: Callable[[], None], ready: threading.Event, result: dict[str, Any]) -> None:
         import ctypes
         from ctypes import wintypes
 
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
-        user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+        user32, kernel32 = self._configure_win32()
+        msg = wintypes.MSG()
+        # Ensure message queue exists before publishing _thread_id.
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        self._thread_id = int(kernel32.GetCurrentThreadId())
 
         registered = False
         try:
             registered = bool(
                 user32.RegisterHotKey(None, self._HOTKEY_ID, self._MOD_ALT | self._MOD_NOREPEAT, self._VK_SPACE)
             )
-            self._thread_id = kernel32.GetCurrentThreadId()
             result["ok"] = registered
             if not registered:
                 log.warning("Alt+Space is already claimed by another app (error %s)", ctypes.get_last_error())
@@ -127,7 +310,6 @@ class Win32HotkeyBackend:
         if not registered:
             return
 
-        msg = wintypes.MSG()
         try:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == self._WM_HOTKEY and msg.wParam == self._HOTKEY_ID:
@@ -144,9 +326,10 @@ class Win32HotkeyBackend:
         if thread is None:
             return
         if thread_id is not None and sys.platform == "win32":
-            import ctypes
+            from ctypes import wintypes
 
-            ctypes.windll.user32.PostThreadMessageW(thread_id, self._WM_QUIT, 0, 0)
+            user32, _ = self._configure_win32()
+            user32.PostThreadMessageW(wintypes.DWORD(thread_id), self._WM_QUIT, 0, 0)
         thread.join(timeout=2.0)
 
 
@@ -159,20 +342,31 @@ class WakeWordListener:
         settings: ImaSettings,
         *,
         hotkey_backend: HotkeyBackend | None = None,
-        threshold: float = 0.5,
+        threshold: float | None = None,
         cooldown_s: float = 2.0,
     ) -> None:
         self._on_wake = on_wake
         self._settings = settings
         self._hotkey: HotkeyBackend = hotkey_backend or Win32HotkeyBackend()
-        self._threshold = threshold
+        self._threshold = (
+            float(threshold)
+            if threshold is not None
+            else float(getattr(settings, "wake_word_threshold", 0.18))
+        )
+        self._oww_threshold = float(threshold) if threshold is not None else 0.5
+        self._boost = float(getattr(settings, "wake_word_boost", 1.7))
         self._cooldown_s = cooldown_s
         self._stop = threading.Event()
         self._paused = threading.Event()
+        self._unpaused = threading.Event()
+        self._unpaused.set()
+        self._mic_released = threading.Event()
+        self._mic_released.set()
         self._thread: threading.Thread | None = None
         self._started = False
         self.hotkey_active = False
         self.wake_word_active = False
+        self.backend_name: str = "none"
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -180,6 +374,8 @@ class WakeWordListener:
             return
         self._started = True
         self._stop.clear()
+        self._paused.clear()
+        self._unpaused.set()
         try:
             self.hotkey_active = bool(self._hotkey.start(lambda: self._emit("hotkey")))
         except Exception:
@@ -193,6 +389,7 @@ class WakeWordListener:
             return
         self._started = False
         self._stop.set()
+        self._unpaused.set()
         try:
             self._hotkey.stop()
         except Exception:
@@ -202,13 +399,17 @@ class WakeWordListener:
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
         self.wake_word_active = False
+        self.backend_name = "none"
 
-    def pause(self) -> None:
-        """Discard mic frames (e.g. while the recorder owns the microphone)."""
+    def pause(self, wait_timeout: float = 0.25) -> None:
+        """Release the mic stream while the recorder owns the microphone."""
+        self._unpaused.clear()
         self._paused.set()
+        self._mic_released.wait(timeout=wait_timeout)
 
     def resume(self) -> None:
         self._paused.clear()
+        self._unpaused.set()
 
     def trigger_hotkey(self) -> None:
         """Programmatic equivalent of pressing Alt+Space (also used by orb click/tests)."""
@@ -221,6 +422,17 @@ class WakeWordListener:
         except Exception:
             log.exception("on_wake callback raised")
 
+    def _kws_model_dir(self) -> Path | None:
+        for base in (self._settings.data_dir, self._settings.project_root):
+            kws_root = Path(base) / "models" / "kws"
+            if not kws_root.is_dir():
+                continue
+            candidates = sorted(kws_root.glob("sherpa-onnx-kws-*")) + [kws_root]
+            for cand in candidates:
+                if (cand / "tokens.txt").is_file() and (cand / "bpe.model").is_file():
+                    return cand
+        return None
+
     def _model_path(self) -> Path | None:
         name = f"{self._settings.wake_phrase}.onnx"
         for base in (self._settings.data_dir, self._settings.project_root):
@@ -230,6 +442,29 @@ class WakeWordListener:
         return None
 
     def _start_wake_word(self) -> None:
+        kws_dir = self._kws_model_dir()
+        if kws_dir is not None:
+            sherpa = _load_sherpa_onnx()
+            if sherpa is not None:
+                try:
+                    detector = SherpaKwsDetector(
+                        kws_dir,
+                        self._settings.wake_phrase,
+                        threshold=self._threshold,
+                        boost=self._boost,
+                        cooldown_s=self._cooldown_s,
+                        on_detect=lambda: self._emit("wake_word"),
+                        sherpa_mod=sherpa,
+                    )
+                    self.backend_name = "sherpa_kws"
+                    self._thread = threading.Thread(
+                        target=self._listen_sherpa, args=(detector,), name="ima-wakeword-kws", daemon=True
+                    )
+                    self._thread.start()
+                    return
+                except Exception:
+                    log.exception("sherpa_onnx KWS failed to start; trying openwakeword fallback")
+
         oww = _load_openwakeword()
         if oww is None:
             return
@@ -243,32 +478,86 @@ class WakeWordListener:
         except Exception:
             log.exception("openwakeword model failed to load; hotkey only")
             return
+        self.backend_name = "openwakeword"
         self._thread = threading.Thread(
             target=self._listen, args=(model,), name="ima-wakeword", daemon=True
         )
         self._thread.start()
 
+    def _listen_sherpa(self, detector: SherpaKwsDetector) -> None:
+        try:
+            import sounddevice as sd
+            from ima.audio.recorder import resolve_input_device
+
+            pref = getattr(self._settings, "mic_device", "")
+            device = resolve_input_device(pref) if pref else None
+            stream_kw: dict[str, Any] = {
+                "samplerate": SAMPLE_RATE,
+                "channels": 1,
+                "dtype": "int16",
+                "blocksize": OWW_FRAME_SAMPLES,
+            }
+            if device is not None:
+                stream_kw["device"] = device
+
+            while not self._stop.is_set():
+                if self._paused.is_set():
+                    self.wake_word_active = False
+                    self._mic_released.set()
+                    self._unpaused.wait(timeout=0.5)
+                    continue
+                detector.reset()
+                self._mic_released.clear()
+                try:
+                    with sd.InputStream(**stream_kw) as stream:
+                        self.wake_word_active = True
+                        while not self._stop.is_set() and not self._paused.is_set():
+                            data, _ = stream.read(OWW_FRAME_SAMPLES)
+                            if self._paused.is_set() or self._stop.is_set():
+                                break
+                            detector.process(np.ascontiguousarray(data[:, 0]))
+                finally:
+                    self.wake_word_active = False
+                    self._mic_released.set()
+        except Exception as exc:  # no microphone / PortAudio error -> hotkey-only mode
+            log.warning("Wake-word listening stopped: %s", exc)
+        finally:
+            self.wake_word_active = False
+            self._mic_released.set()
+
     def _listen(self, model: Any) -> None:
         detector = WakeWordDetector(
             predict=lambda frame: model.predict(frame),
             phrase=self._settings.wake_phrase,
-            threshold=self._threshold,
+            threshold=self._oww_threshold,
             cooldown_s=self._cooldown_s,
             on_detect=lambda: self._emit("wake_word"),
         )
         try:
             import sounddevice as sd
 
-            with sd.InputStream(
-                samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=OWW_FRAME_SAMPLES
-            ) as stream:
-                self.wake_word_active = True
-                while not self._stop.is_set():
-                    data, _ = stream.read(OWW_FRAME_SAMPLES)
-                    if self._paused.is_set():
-                        continue
-                    detector.process(np.ascontiguousarray(data[:, 0]))
+            while not self._stop.is_set():
+                if self._paused.is_set():
+                    self.wake_word_active = False
+                    self._mic_released.set()
+                    self._unpaused.wait(timeout=0.5)
+                    continue
+                self._mic_released.clear()
+                try:
+                    with sd.InputStream(
+                        samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=OWW_FRAME_SAMPLES
+                    ) as stream:
+                        self.wake_word_active = True
+                        while not self._stop.is_set() and not self._paused.is_set():
+                            data, _ = stream.read(OWW_FRAME_SAMPLES)
+                            if self._paused.is_set() or self._stop.is_set():
+                                break
+                            detector.process(np.ascontiguousarray(data[:, 0]))
+                finally:
+                    self.wake_word_active = False
+                    self._mic_released.set()
         except Exception as exc:  # no microphone / PortAudio error -> hotkey-only mode
             log.warning("Wake-word listening stopped: %s", exc)
         finally:
             self.wake_word_active = False
+            self._mic_released.set()

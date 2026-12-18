@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from enum import Enum, IntEnum
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -60,6 +62,10 @@ class CaptureResult(BaseModel):
     width: int
     height: int
     saved_path: str | None = None
+    window_rect: tuple[int, int, int, int] | None = None
+    dpi_scale: float = 1.0
+    ui_elements: Any = Field(default=None, exclude=True)
+    native_image: Any = Field(default=None, exclude=True)
 
 
 class PermissionTier(IntEnum):
@@ -74,10 +80,17 @@ class PermissionTier(IntEnum):
 class ActionType(str, Enum):
     """Permitted action tool names exposed to the assistant."""
 
+    READ_FILE = "read_file"
+    LIST_DIRECTORY = "list_directory"
+    SEARCH_FILES = "search_files"
+    WRITE_FILE = "write_file"
+    OPEN_APP = "open_app"
     PASTE_TO_ACTIVE_WINDOW = "paste_to_active_window"
     RUN_SHELL_COMMAND = "run_shell_command"
     OPEN_URL = "open_url"
     COPY_TO_CLIPBOARD = "copy_to_clipboard"
+    ANNOTATE_SCREEN = "annotate_screen"
+    INSPECT_REGION = "inspect_region"
 
 
 class ActionProposal(BaseModel):

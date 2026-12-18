@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 import uuid
@@ -10,13 +11,16 @@ from pathlib import Path
 
 from ima.memory.store import MemoryStore
 from ima.models import AuditRecord, PermissionTier
+from ima.security.redact import redact_secrets
 
+log = logging.getLogger(__name__)
 PAYLOAD_PREVIEW_MAX = 240
 
 
 def preview(payload: str, limit: int = PAYLOAD_PREVIEW_MAX) -> str:
-    """Single-line, length-bounded payload preview (never log full pasted/ran text)."""
-    flat = " ".join((payload or "").split())
+    """Single-line, secret-scrubbed, length-bounded payload preview."""
+    scrubbed = redact_secrets(payload or "")
+    flat = " ".join(scrubbed.split())
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
@@ -29,13 +33,22 @@ class AuditLogger:
 
     def record(self, entry: AuditRecord) -> None:
         """Persist to SQLite first (enforces the decision CHECK), then append one JSON line."""
-        entry = entry.model_copy(update={"payload_preview": preview(entry.payload_preview)})
+        clean_status = redact_secrets(entry.result_status) if entry.result_status is not None else None
+        entry = entry.model_copy(
+            update={
+                "payload_preview": preview(entry.payload_preview),
+                "result_status": clean_status,
+            }
+        )
         with self._lock:
             self._store.log_audit(entry)
             line = json.dumps(entry.model_dump(mode="json"), ensure_ascii=False)
-            with self._path.open("a", encoding="utf-8") as fh:  # append-only; never rewritten
-                fh.write(line + "\n")
-                fh.flush()
+            try:
+                with self._path.open("a", encoding="utf-8") as fh:  # append-only; never rewritten
+                    fh.write(line + "\n")
+                    fh.flush()
+            except OSError as exc:
+                log.warning("Failed to append audit JSONL (%s): %s", self._path, exc)
 
     def make_record(
         self,
@@ -58,6 +71,6 @@ class AuditLogger:
             target_hwnd=target_hwnd,
             payload_preview=preview(payload),
             decision=decision,
-            result_status=result_status,
+            result_status=redact_secrets(result_status) if result_status is not None else None,
             created_at=int(time.time()),
         )

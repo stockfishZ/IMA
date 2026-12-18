@@ -532,3 +532,115 @@ def test_kill_switch_hotkey_registers_and_stops(settings: ImaSettings) -> None:
     finally:
         ks.stop()
     assert not ks.running
+
+
+@pytest.mark.parametrize(
+    "cmd",
+    [
+        r"Remove-Item -re -Path:C:\Users\me -Filter ok",
+        r"Remove-Item -LiteralPath:'C:\Users\me' -Recurse",
+        "powershell -ec ZQBjAGgAbwA=",
+        "pwsh -Command \"reg add HKLM\\Software\\Foo\"",
+        "Get-ChildItem Env:",
+        "[System.IO.Directory]::Delete('C:\\Users\\me', $true)",
+        "robocopy C:\\src C:\\dst /MIR",
+        "python -c \"import shutil; shutil.rmtree('C:/Users/me')\"",
+    ],
+)
+def test_tier3_hardened_bypasses_blocked(policy: ActionPolicy, cmd: str) -> None:
+    d = policy.evaluate(_shell(cmd))
+    assert d.allowed is False and d.tier == PermissionTier.HARD_BLOCKED
+
+
+def test_action_policy_shares_manual_privacy_shield_and_blocks_vscode_terminal(settings: ImaSettings) -> None:
+    from ima.vision.privacy_guard import PrivacyGuard
+
+    guard = PrivacyGuard(settings)
+    policy = ActionPolicy(settings, privacy_guard=guard)
+    guard.set_manual_shield(True)
+    d = policy.evaluate(_proposal(ActionType.PASTE_TO_ACTIVE_WINDOW, "hello", target=_win()))
+    assert d.allowed is False and d.tier == PermissionTier.HARD_BLOCKED
+
+    guard.set_manual_shield(False)
+    d_vscode = policy.evaluate(
+        _proposal(
+            ActionType.PASTE_TO_ACTIVE_WINDOW,
+            r"Remove-Item -Recurse C:\Users\me",
+            target=_win("Code.exe", "terminal - IMA"),
+        )
+    )
+    assert d_vscode.allowed is False and d_vscode.tier == PermissionTier.HARD_BLOCKED
+
+
+def test_executor_handles_missing_working_dir_and_path_traversal_helper(policy, audit, settings: ImaSettings, tmp_path: Path) -> None:
+    from ima.vision.capture import screenshot_path_for
+
+    logger, _ = audit
+    missing_dir = str(tmp_path / "does_not_exist")
+    ex = _executor(policy, logger, lambda t: t)
+    res = ex.execute(_shell("Write-Output ok", cwd=missing_dir), approved=True)
+    assert res.ok is False
+    assert "Failed to start" in (res.error or "")
+
+    with pytest.raises(ValueError):
+        screenshot_path_for(settings, r"..\secrets.png")
+
+
+def test_new_file_and_app_tools_policy_and_executor(policy, audit, settings: ImaSettings, tmp_path: Path) -> None:
+    logger, _ = audit
+    src_dir = tmp_path / "cproj"
+    src_dir.mkdir()
+    main_c = src_dir / "main.c"
+    main_c.write_text("#include <stdio.h>\nint main(void) { return 0; }\n", encoding="utf-8")
+    env_file = src_dir / ".env"
+    env_file.write_text("SECRET=123\n", encoding="utf-8")
+
+    # Read tools are Tier-0 auto_read for normal project files
+    d_read = policy.evaluate(_proposal(ActionType.READ_FILE, str(main_c)))
+    assert d_read.allowed and d_read.tier == PermissionTier.READ_ONLY and not d_read.requires_approval
+
+    # Tier-3 hard blocks on .env, SSH keys, Windows system files, Chrome Login Data
+    for bad in (
+        str(env_file),
+        r"C:\Windows\win.ini",
+        r"C:\Users\me\.ssh\id_rsa",
+        r"C:\Users\me\AppData\Local\Google\Chrome\User Data\Default\Login Data",
+    ):
+        d_bad = policy.evaluate(_proposal(ActionType.READ_FILE, bad))
+        assert d_bad.allowed is False and d_bad.tier == PermissionTier.HARD_BLOCKED
+
+    # Manual Privacy Shield blocks read tools too
+    policy._privacy.set_manual_shield(True)
+    assert policy.evaluate(_proposal(ActionType.READ_FILE, str(main_c))).tier == PermissionTier.HARD_BLOCKED
+    policy._privacy.set_manual_shield(False)
+
+    # WRITE_FILE is Tier-2 approval-required inside allowed_project_roots, blocked outside or on .env
+    new_file = src_dir / "notes.txt"
+    d_write = policy.evaluate(_proposal(ActionType.WRITE_FILE, "hello world", working_dir=str(new_file)))
+    assert d_write.allowed and d_write.tier == PermissionTier.STATE_CHANGING and d_write.requires_approval
+    assert policy.evaluate(_proposal(ActionType.WRITE_FILE, "x", working_dir=r"C:\outside\notes.txt")).allowed is False
+    assert policy.evaluate(_proposal(ActionType.WRITE_FILE, "x", working_dir=str(env_file))).tier == PermissionTier.HARD_BLOCKED
+
+    # OPEN_APP allows notepad/calc (Tier-1 approval) and Tier-3 blocks shells/registry tools
+    d_app = policy.evaluate(_proposal(ActionType.OPEN_APP, "notepad"))
+    assert d_app.allowed and d_app.tier == PermissionTier.LOW_IMPACT and d_app.requires_approval
+    for bad_app in ("cmd.exe", "powershell.exe", "regedit.exe", "diskpart"):
+        assert policy.evaluate(_proposal(ActionType.OPEN_APP, bad_app)).tier == PermissionTier.HARD_BLOCKED
+
+    # Execute read_file, list_directory, search_files, write_file, open_app cleanly
+    launched: list[str] = []
+    ex = _executor(policy, logger, lambda t: t, open_app_fn=lambda a: launched.append(a) or True)
+    r_read = ex.execute(_proposal(ActionType.READ_FILE, str(main_c)), approved=True)
+    assert r_read.ok and "int main(void)" in r_read.output and r_read.decision == "auto_read"
+
+    r_list = ex.execute(_proposal(ActionType.LIST_DIRECTORY, str(src_dir)), approved=True)
+    assert r_list.ok and "main.c" in r_list.output and ".env" not in r_list.output
+
+    r_search = ex.execute(_proposal(ActionType.SEARCH_FILES, "*.c", working_dir=str(src_dir)), approved=True)
+    assert r_search.ok and "main.c" in r_search.output
+
+    r_write = ex.execute(_proposal(ActionType.WRITE_FILE, "written ok", working_dir=str(new_file)), approved=True)
+    assert r_write.ok and new_file.read_text(encoding="utf-8") == "written ok"
+
+    r_app = ex.execute(_proposal(ActionType.OPEN_APP, "notepad"), approved=True)
+    assert r_app.ok and launched == ["notepad"]

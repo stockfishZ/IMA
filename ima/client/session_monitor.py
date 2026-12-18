@@ -3,12 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
+from typing import Protocol, runtime_checkable
 
-from ima.client.gateway_client import GatewayClient, GatewayError
+from ima.client.gateway_client import (
+    GatewayAuthError,
+    GatewayError,
+    GatewayUnavailableError,
+)
 from ima.config import ImaSettings
 from ima.models import GatewayHealth
+
+logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class HealthCheckClient(Protocol):
+    """Minimal protocol satisfied by GatewayClient, GeminiClient, and test doubles."""
+
+    async def check_health(self) -> GatewayHealth: ...
+
+
+def _format_health_error(exc: GatewayError) -> tuple[str, int | None]:
+    """Turn a raw gateway exception into an actionable short status message and HTTP code."""
+    if isinstance(exc, GatewayAuthError):
+        return ("Invalid Bearer token (HTTP 401/403) — click Sync Now or check Colab Cell 8", 401)
+    if isinstance(exc, GatewayUnavailableError):
+        code = exc.status_code
+        if code in (530, 502, 503, 504):
+            return (f"Colab tunnel expired (HTTP {code}) — press Ctrl+F9 (Run all) in Colab", code)
+        if exc.kind == "timeout":
+            return ("Health check timed out — Colab may still be starting up", code)
+        if exc.kind == "unreachable":
+            return ("Colab tunnel unreachable — check internet or press Ctrl+F9 in Colab", code)
+        return (str(exc), code)
+    return (str(exc), None)
 
 
 class SessionMonitor:
@@ -16,7 +47,7 @@ class SessionMonitor:
 
     def __init__(
         self,
-        client: GatewayClient | None,
+        client: HealthCheckClient | None,
         settings: ImaSettings,
         *,
         clock: Callable[[], float] | None = None,
@@ -39,10 +70,24 @@ class SessionMonitor:
         self._task: asyncio.Task[None] | None = None
         self.connected = False
         self.last_health: GatewayHealth | None = None
+        self.last_error: str = ""
+        self.last_error_code: int | None = None
 
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
+
+    def set_client(self, client: HealthCheckClient | None) -> None:
+        """Update the backend client reference cleanly without resetting an active loop."""
+        self._client = client
+        self.last_health = None
+        self.last_error = ""
+        self.last_error_code = None
+        self._idle_warned = False
+        if client is None:
+            self.connected = False
+            self._session_start = None
+            self._last_activity = None
 
     def begin_session(self) -> None:
         now = self._clock()
@@ -65,9 +110,22 @@ class SessionMonitor:
         minutes = (secs % 3600) // 60
         return f"{hours:02d}:{minutes:02d}"
 
+    def _is_cloud_direct_backend(self) -> bool:
+        """Return True when connected to (or configured with) a direct cloud API that uses no Colab CCUs."""
+        if self.last_health is not None:
+            return "cloud" in (self.last_health.gpu or "").lower()
+        if self._client is not None:
+            if getattr(self._client, "api_mode", None) == "openai_compatible":
+                return True
+            if type(self._client).__name__ == "GeminiClient":
+                return True
+        return False
+
     def check_idle(self) -> bool:
         """Return True and notify once when idle time reaches ``idle_ccu_warning_minutes``."""
         if self._last_activity is None or self._idle_warned:
+            return False
+        if self._is_cloud_direct_backend():
             return False
         threshold_mins = self._settings.idle_ccu_warning_minutes
         if self._clock() - self._last_activity >= threshold_mins * 60:
@@ -81,20 +139,27 @@ class SessionMonitor:
         if self._client is None:
             self.connected = False
             self.last_health = None
+            self.last_error = "Gateway not configured — open Settings or run Colab Cell 8"
+            self.last_error_code = None
             if self._on_health is not None:
                 self._on_health(False, None)
             return False
         try:
             health = await self._client.check_health()
-        except GatewayError:
+        except GatewayError as exc:
             self.connected = False
             self.last_health = None
+            self.last_error, self.last_error_code = _format_health_error(exc)
             if self._on_health is not None:
                 self._on_health(False, None)
             return False
 
         self.connected = True
         self.last_health = health
+        self.last_error = ""
+        self.last_error_code = None
+        if self._session_start is None:
+            self.begin_session()
         if self._on_health is not None:
             self._on_health(True, health)
         return True
@@ -102,8 +167,6 @@ class SessionMonitor:
     def start(self) -> None:
         if self.running:
             return
-        if self._session_start is None:
-            self.begin_session()
         self._task = asyncio.create_task(self._loop(), name="ima-session-monitor")
 
     def stop(self) -> None:
@@ -115,8 +178,18 @@ class SessionMonitor:
     async def _loop(self) -> None:
         try:
             while True:
-                await self.poll_once()
-                self.check_idle()
-                await asyncio.sleep(self._poll_interval)
+                try:
+                    await self.poll_once()
+                    self.check_idle()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("SessionMonitor poll iteration failed: %s", exc)
+                sleep_s = (
+                    self._poll_interval
+                    if self.connected or self._client is None
+                    else min(self._poll_interval, 8.0)
+                )
+                await asyncio.sleep(sleep_s)
         except asyncio.CancelledError:
             return

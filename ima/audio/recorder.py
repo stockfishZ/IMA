@@ -1,9 +1,13 @@
-"""16 kHz mono microphone capture with energy/RMS VAD endpointing."""
+"""16 kHz mono microphone capture with energy/RMS VAD endpointing.
+
+# Adapted from walidboulanouar/freefall (MIT License)
+"""
 
 from __future__ import annotations
 
 import io
 import logging
+import math
 import threading
 import wave
 from typing import Callable, Iterator
@@ -36,13 +40,104 @@ def rms_level(frame: np.ndarray) -> float:
     return float(np.sqrt(np.mean(samples * samples)))
 
 
-def _sounddevice_frames(sample_rate: int) -> FrameSource:
-    """Default frame source: blocking reads from the default input device."""
+def rms_dbfs(frame: np.ndarray) -> float:
+    """Root-mean-square energy of an int16 frame in dBFS (-120.0 floor)."""
+    level = rms_level(frame)
+    if level <= 0.0:
+        return -120.0
+    return 20.0 * math.log10(level)
+
+
+def resolve_input_device(preferred: str | int | None = "") -> int | None:
+    """Resolve an optional input device name/index, preferring Windows WASAPI when matching by name."""
+    if isinstance(preferred, int) and not isinstance(preferred, bool):
+        return preferred
+    query = (str(preferred) if preferred is not None else "").strip().lower()
+    if not query:
+        return None
+    try:
+        import sounddevice as sd
+
+        devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return None
+
+    best_idx: int | None = None
+    best_rank = 99
+    for idx, dev in enumerate(devices):
+        if int(dev.get("max_input_channels", 0)) <= 0:
+            continue
+        name = str(dev.get("name", ""))
+        if query not in name.lower():
+            continue
+        api_name = ""
+        try:
+            api_idx = int(dev.get("hostapi", -1))
+            if 0 <= api_idx < len(hostapis):
+                api_name = str(hostapis[api_idx].get("name", "")).lower()
+        except Exception:
+            pass
+        rank = 0 if "wasapi" in api_name else (1 if "directsound" in api_name else 2)
+        if rank < best_rank:
+            best_rank = rank
+            best_idx = idx
+    return best_idx
+
+
+def normalize_pcm16(
+    samples: np.ndarray,
+    *,
+    target_peak: float = 0.85,
+    max_gain: float = 12.0,
+    min_peak: float = 0.0015,
+) -> np.ndarray:
+    """Apply bounded peak normalization so quiet laptop microphones transcribe cleanly."""
+    if samples.size == 0:
+        return samples
+    arr = samples.astype(np.float32) / 32768.0
+    peak = float(np.max(np.abs(arr)))
+    if peak < min_peak or peak >= target_peak:
+        return samples
+    gain = min(float(max_gain), float(target_peak) / peak)
+    boosted = np.clip(arr * gain, -1.0, 1.0)
+    return (boosted * 32767.0).astype(np.int16)
+
+
+def play_wake_chime() -> None:
+    """Play a brief, non-blocking ascending two-tone activation chime when sounddevice is usable."""
+    try:
+        import sounddevice as sd
+
+        sr = 24000
+        dur1, dur2 = int(sr * 0.055), int(sr * 0.075)
+        t1 = np.arange(dur1, dtype=np.float32) / sr
+        t2 = np.arange(dur2, dtype=np.float32) / sr
+        env1 = np.sin(np.pi * np.arange(dur1, dtype=np.float32) / max(1, dur1 - 1))
+        env2 = np.sin(np.pi * np.arange(dur2, dtype=np.float32) / max(1, dur2 - 1))
+        tone1 = 0.14 * env1 * np.sin(2.0 * np.pi * 587.33 * t1)
+        tone2 = 0.16 * env2 * np.sin(2.0 * np.pi * 880.00 * t2)
+        chime = np.concatenate([tone1, tone2]).astype(np.float32)
+        sd.play(chime, sr, blocking=False)
+    except Exception:
+        pass
+
+
+def _sounddevice_frames(sample_rate: int, device: int | None = None) -> FrameSource:
+    """Default frame source: blocking reads from the configured or default input device."""
 
     def source(frame_len: int, cancel_event: threading.Event | None) -> Iterator[np.ndarray]:
         import sounddevice as sd  # imported lazily: absent/broken PortAudio must not break import
 
-        with sd.InputStream(samplerate=sample_rate, channels=1, dtype="int16", blocksize=frame_len) as stream:
+        kwargs: dict[str, object] = {
+            "samplerate": sample_rate,
+            "channels": 1,
+            "dtype": "int16",
+            "blocksize": frame_len,
+        }
+        if device is not None:
+            kwargs["device"] = device
+        with sd.InputStream(**kwargs) as stream:  # type: ignore[arg-type]
             while not (cancel_event is not None and cancel_event.is_set()):
                 data, _overflowed = stream.read(frame_len)
                 yield np.ascontiguousarray(data[:, 0])
@@ -51,26 +146,22 @@ def _sounddevice_frames(sample_rate: int) -> FrameSource:
 
 
 class AudioRecorder:
-    """Record one utterance and return it as 16 kHz mono 16-bit WAV bytes.
-
-    Endpointing: capture starts at the first frame whose RMS exceeds an adaptive
-    threshold (``max(energy_threshold, noise_floor * 3)``) and ends after
-    ``silence_ms`` of trailing quiet, ``max_seconds``, or cancellation.
-
-    ``record_until_silence`` returns ``b""`` when cancelled, when no speech began
-    within ``no_speech_timeout_s``, or when no microphone is usable
-    (see :attr:`last_error`). It is blocking: call it from a worker thread.
-    """
+    """Record one utterance and return it as normalized 16 kHz mono 16-bit WAV bytes."""
 
     def __init__(
         self,
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         *,
         frame_ms: int = 30,
-        energy_threshold: float = 0.015,
-        silence_ms: int = 800,
-        no_speech_timeout_s: float = 6.0,
-        pre_roll_ms: int = 150,
+        energy_threshold: float = 0.008,
+        silence_ms: int = 1350,
+        no_speech_timeout_s: float = 8.0,
+        pre_roll_ms: int = 420,
+        noise_escape_enabled: bool = True,
+        noise_escape_ms: int = 750,
+        noise_escape_db: float = 10.0,
+        noise_steady_db: float = 6.0,
+        device: str | int | None = None,
         frame_source: FrameSource | None = None,
     ) -> None:
         self.sample_rate = sample_rate
@@ -79,8 +170,13 @@ class AudioRecorder:
         self.silence_ms = silence_ms
         self.no_speech_timeout_s = no_speech_timeout_s
         self.pre_roll_ms = pre_roll_ms
+        self.noise_escape_enabled = noise_escape_enabled
+        self.noise_escape_ms = noise_escape_ms
+        self.noise_escape_db = noise_escape_db
+        self.noise_steady_db = noise_steady_db
+        self.device = resolve_input_device(device) if device not in (None, "") else None
         self.last_error: str | None = None
-        self._frame_source: FrameSource = frame_source or _sounddevice_frames(sample_rate)
+        self._frame_source: FrameSource = frame_source or _sounddevice_frames(sample_rate, device=self.device)
 
     @property
     def frame_len(self) -> int:
@@ -93,6 +189,11 @@ class AudioRecorder:
         silence_frames_needed = max(1, int(self.silence_ms / self.frame_ms))
         no_speech_frames = max(1, int(self.no_speech_timeout_s * 1000 / self.frame_ms))
         pre_roll_frames = max(0, int(self.pre_roll_ms / self.frame_ms))
+        escape_frames_needed = (
+            max(1, int(self.noise_escape_ms / self.frame_ms))
+            if self.noise_escape_enabled and self.noise_escape_ms > 0
+            else 0
+        )
 
         def cancelled() -> bool:
             return cancel_event is not None and cancel_event.is_set()
@@ -101,42 +202,81 @@ class AudioRecorder:
             return b""
 
         pre_roll: list[np.ndarray] = []
+        pending_speech: list[np.ndarray] = []
+        pending_dbs: list[float] = []
         captured: list[np.ndarray] = []
         noise_floor = 0.0
         speaking = False
         trailing_silence = 0
-        seen = 0
+        pre_seen = 0
+        speech_frames = 0
+        min_speech_frames = min(2, max_frames)
+        peak_db = -120.0
+        steady_frames = 0
+        steady_lo = 0.0
+        steady_hi = 0.0
 
         try:
             for frame in self._frame_source(frame_len, cancel_event):
                 if cancelled():
                     return b""
-                seen += 1
                 level = rms_level(frame)
-                threshold = max(self.energy_threshold, noise_floor * 3.0)
-                loud = level >= threshold
+                db = 20.0 * math.log10(level) if level > 0.0 else -120.0
+                start_thresh = max(self.energy_threshold, noise_floor * 2.4)
+                sustain_thresh = max(self.energy_threshold * 0.65, noise_floor * 1.8)
+                loud = level >= (sustain_thresh if speaking else start_thresh)
 
                 if not speaking:
+                    pre_seen += 1
                     if loud:
-                        speaking = True
-                        captured.extend(pre_roll)
-                        captured.append(frame)
-                        trailing_silence = 0
+                        pending_speech.append(frame)
+                        pending_dbs.append(db)
+                        if len(pending_speech) >= min_speech_frames:
+                            speaking = True
+                            captured.extend(pre_roll)
+                            captured.extend(pending_speech)
+                            speech_frames = len(pending_speech)
+                            peak_db = max(pending_dbs)
+                            pending_speech.clear()
+                            pending_dbs.clear()
+                            trailing_silence = 0
+                            steady_frames = 0
                     else:
+                        if pending_speech:
+                            pre_roll.extend(pending_speech)
+                            pending_speech.clear()
+                            pending_dbs.clear()
                         noise_floor = level if noise_floor == 0.0 else 0.9 * noise_floor + 0.1 * level
                         pre_roll.append(frame)
                         if len(pre_roll) > pre_roll_frames:
-                            pre_roll.pop(0)
-                        if seen >= no_speech_frames:
+                            del pre_roll[: len(pre_roll) - pre_roll_frames]
+                        if pre_seen >= no_speech_frames:
                             return b""
+                    if speech_frames >= max_frames:
+                        break
                 else:
                     captured.append(frame)
-                    trailing_silence = 0 if loud else trailing_silence + 1
-                    if trailing_silence >= silence_frames_needed:
-                        break
+                    speech_frames += 1
+                    if loud:
+                        peak_db = max(peak_db, db)
+                        trailing_silence = 0
+                        if db > peak_db - self.noise_escape_db:
+                            steady_frames = 0
+                        else:
+                            lo = min(steady_lo, db) if steady_frames else db
+                            hi = max(steady_hi, db) if steady_frames else db
+                            if steady_frames and (hi - lo) <= self.noise_steady_db:
+                                steady_lo, steady_hi = lo, hi
+                                steady_frames += 1
+                            else:
+                                steady_lo = steady_hi = db
+                                steady_frames = 1
+                    else:
+                        trailing_silence += 1
 
-                if seen >= max_frames:
-                    break
+                    escaped = escape_frames_needed > 0 and steady_frames >= escape_frames_needed
+                    if trailing_silence >= silence_frames_needed or escaped or speech_frames >= max_frames:
+                        break
         except Exception as exc:  # no mic / PortAudio failure -> degrade, never crash the caller
             self.last_error = f"{type(exc).__name__}: {exc}"
             log.warning("Audio capture unavailable: %s", self.last_error)
@@ -144,5 +284,6 @@ class AudioRecorder:
 
         if cancelled() or not captured:
             return b""
-        pcm = np.concatenate(captured).astype("<i2", copy=False).tobytes()
+        combined = normalize_pcm16(np.concatenate(captured))
+        pcm = combined.astype("<i2", copy=False).tobytes()
         return pcm16_to_wav(pcm, self.sample_rate)

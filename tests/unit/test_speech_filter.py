@@ -128,3 +128,10 @@ def test_original_markdown_string_is_not_mutated():
 )
 def test_each_spice_directive_variant_is_stripped(line: str):
     assert filter_for_speech(f"Before.\n{line}\nAfter.") == "Before. After."
+
+
+def test_single_line_fenced_block_and_generics_preserved():
+    md = "Before.\n```inline```\nUse `Vec<String>` and keep Vgs<Vth and Id>0 intact."
+    out = filter_for_speech(md)
+    assert "Before." in out
+    assert "Vgs<Vth and Id>0" in out

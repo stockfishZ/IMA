@@ -1,12 +1,13 @@
-"""Floating frameless Liquid Glass mascot orb with spring drag, momentum snap, and aura."""
+"""Floating frameless Tactile Studio mascot medallion with spring drag, momentum snap, and state rings."""
 
 from __future__ import annotations
 
 import math
+import random
 import time
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QRadialGradient
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QEnterEvent, QMouseEvent, QPainter, QPen, QPixmap, QRadialGradient
 from PySide6.QtWidgets import QWidget
 
 from ima.config import ImaSettings
@@ -14,12 +15,13 @@ from ima.models import GlassTheme, ImaState, MascotExpression
 from ima.ui.mascot_assets import (
     CORAL_PUNCH,
     ELECTRIC_CYAN,
-    LAVENDER_CREAM,
     MASCOT_PURPLE,
     SUNSHINE_GOLD,
     detect_windows_accessibility,
     expression_for_state,
+    render_mascot_blink_pixmap,
     render_mascot_pixmap,
+    render_mascot_shadow_pixmap,
     screen_work_area,
 )
 from ima.ui.spring_physics import (
@@ -31,16 +33,41 @@ from ima.ui.spring_physics import (
 )
 
 
+_BLINKABLE_EXPRESSIONS = frozenset(
+    {
+        MascotExpression.NEUTRAL,
+        MascotExpression.HAPPY,
+        MascotExpression.CONFUSED,
+        MascotExpression.WORRIED,
+        MascotExpression.SURPRISED,
+    }
+)
+
+
+def _target_tilt_for_expression(expr: MascotExpression) -> float:
+    if expr == MascotExpression.EXCITED:
+        return -6.0
+    if expr == MascotExpression.CONFUSED:
+        return 5.5
+    if expr in (MascotExpression.HAPPY, MascotExpression.WINK):
+        return -3.0
+    if expr in (MascotExpression.WORRIED, MascotExpression.SAD):
+        return 4.0
+    return 0.0
+
+
 class OrbWindow(QWidget):
-    """Always-on-top transparent mascot orb reacting with Apple damped-spring physics."""
+    """Always-on-top standalone mascot companion with blink, emotion transitions, and spring physics."""
 
     clicked = Signal()
+    double_clicked = Signal()
     drag_finished = Signal(QPoint)
     state_changed = Signal(object)  # ImaState
     history_requested = Signal()
 
     ORB_CANVAS_SIZE = 136
-    MASCOT_RENDER_SIZE = 96
+    MEDALLION_RADIUS = 50.0
+    MASCOT_RENDER_SIZE = 92
     EDGE_MARGIN = 16.0
     DRAG_THRESHOLD_PX = 6.0
 
@@ -52,8 +79,8 @@ class OrbWindow(QWidget):
         super().__init__(parent)
         self._settings = settings or ImaSettings()
         self._theme = self._settings.glass_theme
-        self._state = ImaState.IDLE if not self._settings.gateway_url else ImaState.IDLE
         self._gpu_connected = bool(self._settings.gateway_url)
+        self._state = ImaState.IDLE if self._gpu_connected else ImaState.OFFLINE
         self._expression = (
             MascotExpression.NEUTRAL if self._gpu_connected else MascotExpression.TIRED
         )
@@ -65,12 +92,17 @@ class OrbWindow(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFixedSize(self.ORB_CANVAS_SIZE, self.ORB_CANVAS_SIZE)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.setAccessibleName("IMA Mascot Orb")
+        self.setToolTip(
+            "IMA · Click to chat · Double-click to talk · Drag to move · Right-click for History"
+        )
 
         # Initial resting spot at bottom-right above Windows taskbar
         work_area = screen_work_area()
@@ -81,33 +113,62 @@ class OrbWindow(QWidget):
         )
 
         self._pos_spring = Spring2D(x=init_x, y=init_y, damping=1.0, response=0.35)
-        self._scale_spring = Spring1D(value=1.0, target=1.0, damping=1.0, response=0.22)
+        self._scale_spring = Spring1D(
+            value=1.0,
+            target=1.0,
+            damping=1.0,
+            response=0.22,
+            position_epsilon=0.002,
+            velocity_epsilon=0.01,
+        )
         self._tilt_spring = Spring1D(value=0.0, target=0.0, damping=0.9, response=0.35)
         self.move(int(round(init_x)), int(round(init_y)))
 
         self._dragging = False
+        self._hovered = False
         self._moved_past_threshold = False
+        self._ignore_next_release = False
         self._grab_offset = QPointF()
         self._press_global = QPointF()
         self._samples: list[tuple[float, float, float]] = []
         self._last_tick = time.perf_counter()
+        self._last_anim_tick = self._last_tick
         self._breath_phase = 0.0
+        self._orbit_angle = 0.0
+        self._rendered_dpr = self.devicePixelRatioF() or 1.0
+
+        self._prev_pixmap: QPixmap | None = None
+        self._expr_blend: float = 1.0
+        self._is_blinking = False
+        self._double_blink_pending = False
 
         self._pixmap = render_mascot_pixmap(
             self._expression,
             size=self.MASCOT_RENDER_SIZE,
-            device_pixel_ratio=self.devicePixelRatioF() or 1.0,
+            device_pixel_ratio=self._rendered_dpr,
         )
+        self._blink_pixmap = render_mascot_blink_pixmap(
+            size=self.MASCOT_RENDER_SIZE,
+            device_pixel_ratio=self._rendered_dpr,
+        )
+        self._shadow_pixmap = self._render_shadow_pixmap(self._rendered_dpr)
 
         self._spring_timer = QTimer(self)
         self._spring_timer.setInterval(16)
         self._spring_timer.timeout.connect(self._on_spring_tick)
 
         self._breath_timer = QTimer(self)
-        self._breath_timer.setInterval(40)
+        self._breath_timer.setInterval(16)
         self._breath_timer.timeout.connect(self._on_breath_tick)
-        if not self._reduced_motion:
-            self._breath_timer.start()
+
+        self._blink_timer = QTimer(self)
+        self._blink_timer.setSingleShot(True)
+        self._blink_timer.timeout.connect(self._on_blink_timer)
+
+        self._blink_end_timer = QTimer(self)
+        self._blink_end_timer.setSingleShot(True)
+        self._blink_end_timer.setInterval(135)
+        self._blink_end_timer.timeout.connect(self._on_blink_end)
 
     @property
     def state(self) -> ImaState:
@@ -126,17 +187,85 @@ class OrbWindow(QWidget):
         pos = self.pos()
         return QPoint(pos.x() + self.width() // 2, pos.y() + self.height() // 2)
 
+    def _render_shadow_pixmap(self, dpr: float) -> QPixmap:
+        dark = self._theme == GlassTheme.DARK
+        return render_mascot_shadow_pixmap(
+            size=self.MASCOT_RENDER_SIZE,
+            color="#000000" if dark else "#0F172A",
+            opacity=0.34 if dark else 0.18,
+            device_pixel_ratio=dpr,
+        )
+
+    def _schedule_next_blink(self, delay_ms: int | None = None) -> None:
+        if self._reduced_motion or not self.isVisible():
+            return
+        self._blink_timer.start(delay_ms if delay_ms is not None else random.randint(3200, 5800))
+
+    def _trigger_blink(self, allow_double: bool = False) -> None:
+        if self._reduced_motion or self._expression not in _BLINKABLE_EXPRESSIONS:
+            return
+        self._double_blink_pending = allow_double and random.random() < 0.18
+        self._is_blinking = True
+        self.update()
+        if self.isVisible():
+            self._blink_end_timer.start(135)
+
+    def _on_blink_timer(self) -> None:
+        if self._reduced_motion or not self.isVisible():
+            return
+        if self._expression in _BLINKABLE_EXPRESSIONS and self._expr_blend >= 1.0:
+            self._trigger_blink(allow_double=True)
+        else:
+            self._schedule_next_blink()
+
+    def _on_blink_end(self) -> None:
+        self._is_blinking = False
+        self.update()
+        if self._double_blink_pending:
+            self._double_blink_pending = False
+            self._schedule_next_blink(delay_ms=120)
+        else:
+            self._schedule_next_blink()
+
+    def showEvent(self, event) -> None:  # noqa: ANN001
+        super().showEvent(event)
+        if not self._reduced_motion:
+            if not self._breath_timer.isActive():
+                self._last_anim_tick = time.perf_counter()
+                self._breath_timer.start()
+            if not self._blink_timer.isActive():
+                self._schedule_next_blink()
+
+    def hideEvent(self, event) -> None:  # noqa: ANN001
+        self._breath_timer.stop()
+        self._spring_timer.stop()
+        self._blink_timer.stop()
+        self._blink_end_timer.stop()
+        self._is_blinking = False
+        self._double_blink_pending = False
+        super().hideEvent(event)
+
     def set_reduced_motion(self, enabled: bool) -> None:
         self._reduced_motion = enabled
         if enabled:
             self._breath_timer.stop()
+            self._blink_timer.stop()
+            self._blink_end_timer.stop()
             self._breath_phase = 0.0
-        else:
+            self._orbit_angle = 0.0
+            self._is_blinking = False
+            self._double_blink_pending = False
+            self._prev_pixmap = None
+            self._expr_blend = 1.0
+        elif self.isVisible():
+            self._last_anim_tick = time.perf_counter()
             self._breath_timer.start()
+            self._schedule_next_blink()
         self.update()
 
     def set_theme(self, theme: GlassTheme) -> None:
         self._theme = theme
+        self._shadow_pixmap = self._render_shadow_pixmap(self.devicePixelRatioF() or 1.0)
         self.update()
 
     def set_gpu_connected(self, connected: bool) -> None:
@@ -158,23 +287,44 @@ class OrbWindow(QWidget):
         else:
             expr = expression_for_state(state)
         self.set_expression(expr)
-
-        # Subtle expressive head tilt when listening
-        self._tilt_spring.retarget(-6.0 if state == ImaState.LISTENING else 0.0, damping=0.9)
+        self._tilt_spring.retarget(_target_tilt_for_expression(expr), damping=0.85, response=0.28)
         self._ensure_spring_loop()
         self.state_changed.emit(state)
         self.update()
 
     def set_expression(self, expr: MascotExpression) -> None:
         """Update pure-white eye expression rendered onto the #8C3BF7 silhouette."""
-        if expr == self._expression and not self._pixmap.isNull():
+        dpr = self.devicePixelRatioF() or 1.0
+        dpr_changed = abs(dpr - self._rendered_dpr) >= 0.01
+        if dpr_changed:
+            self._blink_pixmap = render_mascot_blink_pixmap(
+                size=self.MASCOT_RENDER_SIZE,
+                device_pixel_ratio=dpr,
+            )
+            self._shadow_pixmap = self._render_shadow_pixmap(dpr)
+        if expr == self._expression and not self._pixmap.isNull() and not dpr_changed:
             return
+        self._prev_pixmap = (
+            self._pixmap if (not self._reduced_motion and not self._pixmap.isNull()) else None
+        )
         self._expression = expr
+        self._rendered_dpr = dpr
         self._pixmap = render_mascot_pixmap(
             expr,
             size=self.MASCOT_RENDER_SIZE,
-            device_pixel_ratio=self.devicePixelRatioF() or 1.0,
+            device_pixel_ratio=dpr,
         )
+        self._is_blinking = False
+        self._expr_blend = 1.0 if (self._reduced_motion or self._prev_pixmap is None) else 0.0
+        if not self._reduced_motion and not self._dragging:
+            self._scale_spring.value = 0.95
+            self._scale_spring.retarget(
+                1.06 if self._hovered else 1.0,
+                damping=0.72,
+                response=0.24,
+            )
+            self._tilt_spring.retarget(_target_tilt_for_expression(expr), damping=0.85, response=0.28)
+            self._ensure_spring_loop()
         self.update()
 
     def move_with_spring(self, x: float, y: float, damping: float = 1.0) -> None:
@@ -190,7 +340,15 @@ class OrbWindow(QWidget):
             self._spring_timer.start()
 
     def _on_breath_tick(self) -> None:
-        self._breath_phase = (self._breath_phase + 0.09) % (2.0 * math.pi)
+        now = time.perf_counter()
+        dt = min(0.05, max(0.001, now - self._last_anim_tick))
+        self._last_anim_tick = now
+        self._breath_phase = (self._breath_phase + dt * 2.0) % (2.0 * math.pi)
+        self._orbit_angle = (self._orbit_angle + dt * 190.0) % 360.0
+        if self._expr_blend < 1.0:
+            self._expr_blend = min(1.0, self._expr_blend + dt / 0.22)
+            if self._expr_blend >= 1.0:
+                self._prev_pixmap = None
         self.update()
 
     def _on_spring_tick(self) -> None:
@@ -210,6 +368,22 @@ class OrbWindow(QWidget):
 
         if not active and not self._dragging:
             self._spring_timer.stop()
+
+    def enterEvent(self, event: QEnterEvent) -> None:
+        self._hovered = True
+        if not self._dragging:
+            self._scale_spring.retarget(1.06, damping=0.82, response=0.18)
+            self._ensure_spring_loop()
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self._hovered = False
+        if not self._dragging:
+            self._scale_spring.retarget(1.0, damping=1.0, response=0.22)
+            self._ensure_spring_loop()
+        self.update()
+        super().leaveEvent(event)
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.RightButton:
@@ -271,7 +445,7 @@ class OrbWindow(QWidget):
         if raw_y < min_y:
             raw_y = min_y - rubberband(min_y - raw_y, stage_h * 0.12)
         elif raw_y > max_y:
-            raw_y = max_y
+            raw_y = max_y + rubberband(raw_y - max_y, stage_h * 0.12)
 
         prev_x, _ = self._pos_spring.position
         self._pos_spring.set_value(raw_x, raw_y, snap_target=True)
@@ -286,14 +460,32 @@ class OrbWindow(QWidget):
         self._ensure_spring_loop()
         event.accept()
 
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._ignore_next_release = True
+            self._dragging = False
+            self.double_clicked.emit()
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
+
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
             super().mouseReleaseEvent(event)
             return
 
         self.setCursor(Qt.CursorShape.OpenHandCursor)
-        self._scale_spring.retarget(1.0, damping=1.0, response=0.25)
-        self._tilt_spring.retarget(0.0, damping=0.9, response=0.35)
+        self._scale_spring.retarget(1.06 if self._hovered else 1.0, damping=1.0, response=0.25)
+        self._tilt_spring.retarget(
+            _target_tilt_for_expression(self._expression), damping=0.9, response=0.35
+        )
+
+        if self._ignore_next_release:
+            self._ignore_next_release = False
+            self._dragging = False
+            self._ensure_spring_loop()
+            event.accept()
+            return
 
         if not self._moved_past_threshold:
             self._dragging = False
@@ -331,63 +523,124 @@ class OrbWindow(QWidget):
     def _pip_color(self) -> QColor:
         if self._state == ImaState.SAFETY_GATE:
             return QColor(SUNSHINE_GOLD)
-        if self._state == ImaState.BLOCKED:
+        if self._state in (ImaState.BLOCKED, ImaState.LISTENING):
             return QColor(CORAL_PUNCH)
         if self._state == ImaState.OFFLINE or (
             self._state == ImaState.IDLE and not self._gpu_connected
         ):
-            c = QColor(LAVENDER_CREAM)
-            c.setAlpha(102)  # 40% opacity muted lavender
-            return c
+            return QColor("#64748B") if self._theme == GlassTheme.DARK else QColor("#94A3B8")
         return QColor(ELECTRIC_CYAN)
+
+    def _ring_color(self) -> QColor:
+        """Return sleek medallion state ring color."""
+        if self._state == ImaState.LISTENING or self._state == ImaState.BLOCKED:
+            return QColor(CORAL_PUNCH)
+        if self._state == ImaState.SAFETY_GATE:
+            return QColor(SUNSHINE_GOLD)
+        if self._state == ImaState.OFFLINE or (
+            self._state == ImaState.IDLE and not self._gpu_connected
+        ):
+            return QColor("#2A2D35") if self._theme == GlassTheme.DARK else QColor("#DCE0E8")
+        if self._state in (ImaState.THINKING, ImaState.ANSWERING):
+            return QColor(ELECTRIC_CYAN)
+        if self._hovered:
+            return QColor(MASCOT_PURPLE)
+        return QColor("#2E323B") if self._theme == GlassTheme.DARK else QColor("#DCE0E8")
+
+    def _ambient_glow_color(self) -> QColor:
+        if self._state in (ImaState.LISTENING, ImaState.BLOCKED):
+            return QColor(CORAL_PUNCH)
+        if self._state == ImaState.SAFETY_GATE:
+            return QColor(SUNSHINE_GOLD)
+        if self._state in (ImaState.THINKING, ImaState.ANSWERING):
+            return QColor(ELECTRIC_CYAN)
+        return QColor(MASCOT_PURPLE)
 
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
+        dpr = self.devicePixelRatioF() or 1.0
+        if abs(dpr - self._rendered_dpr) >= 0.01:
+            self._rendered_dpr = dpr
+            self._pixmap = render_mascot_pixmap(
+                self._expression,
+                size=self.MASCOT_RENDER_SIZE,
+                device_pixel_ratio=dpr,
+            )
+            self._blink_pixmap = render_mascot_blink_pixmap(
+                size=self.MASCOT_RENDER_SIZE,
+                device_pixel_ratio=dpr,
+            )
+            self._shadow_pixmap = self._render_shadow_pixmap(dpr)
+            if self._prev_pixmap is not None:
+                self._prev_pixmap = None
+                self._expr_blend = 1.0
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         cx = self.width() * 0.5
         cy = self.height() * 0.5
         breath = 0.5 + 0.5 * math.sin(self._breath_phase)
+        scale = self._scale_spring.value
+        hover_lift = 1.8 if self._hovered else 0.0
 
-        # Ambient halo (intensifies in Listening state)
-        halo_radius = self.width() * (0.49 if self._state == ImaState.LISTENING else 0.44)
-        halo_alpha = int(145 + 65 * breath) if self._state == ImaState.LISTENING else int(75 + 45 * breath)
-        grad = QRadialGradient(QPointF(cx, cy), halo_radius)
-        cyan = QColor(ELECTRIC_CYAN)
-        cyan.setAlpha(halo_alpha)
-        purple = QColor(MASCOT_PURPLE)
-        purple.setAlpha(int(halo_alpha * 0.72))
-        grad.setColorAt(0.0, cyan)
-        grad.setColorAt(0.52, purple)
-        grad.setColorAt(1.0, QColor(0, 0, 0, 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(grad)
-        painter.drawEllipse(QPointF(cx, cy), halo_radius, halo_radius)
+        # Diffuse atmospheric glow ONLY for active states or subtle hover (no circle stroke)
+        is_active = self._state in (
+            ImaState.LISTENING,
+            ImaState.THINKING,
+            ImaState.ANSWERING,
+            ImaState.SAFETY_GATE,
+        )
+        if is_active or self._hovered:
+            glow_r = 54.0 * scale
+            glow_col = self._ambient_glow_color()
+            glow_alpha = int((26 + 34 * breath) if is_active else 26)
+            if self._reduced_motion:
+                glow_alpha = 38 if is_active else 24
+            c_center = QColor(glow_col)
+            c_center.setAlpha(glow_alpha)
+            c_edge = QColor(glow_col)
+            c_edge.setAlpha(0)
+            glow_grad = QRadialGradient(QPointF(cx, cy), glow_r)
+            glow_grad.setColorAt(0.25, c_center)
+            glow_grad.setColorAt(1.0, c_edge)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow_grad)
+            painter.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
 
-        # Mascot silhouette with live scale + tilt transform
-        painter.save()
-        painter.translate(cx, cy)
-        painter.scale(self._scale_spring.value, self._scale_spring.value)
-        painter.rotate(self._tilt_spring.value)
+        # True silhouette drop shadow (matches mascot shape, zero surrounding circle)
         half = self.MASCOT_RENDER_SIZE * 0.5
-        painter.drawPixmap(QRectF(-half, -half, self.MASCOT_RENDER_SIZE, self.MASCOT_RENDER_SIZE), self._pixmap, QRectF(self._pixmap.rect()))
+        mascot_rect = QRectF(-half, -half, self.MASCOT_RENDER_SIZE, self.MASCOT_RENDER_SIZE)
+
+        painter.save()
+        painter.translate(cx, cy + 4.0 + hover_lift)
+        painter.scale(scale, scale)
+        painter.rotate(self._tilt_spring.value)
+        painter.drawPixmap(mascot_rect, self._shadow_pixmap, QRectF(self._shadow_pixmap.rect()))
         painter.restore()
 
-        # Delicate breathing status micro-pip (bottom-left of orb)
-        pip_x = self.width() * 0.22
-        pip_y = self.height() * 0.78
-        pip_r = 5.0 + (0.8 * breath if not self._reduced_motion else 0.0)
-        pip_color = self._pip_color()
-        painter.setPen(QPen(QColor(20, 13, 48, 130), 2.0))
-        painter.setBrush(pip_color)
-        painter.drawEllipse(QPointF(pip_x, pip_y), pip_r, pip_r)
+        # Standalone mascot silhouette with smooth emotion cross-fade & periodic blink
+        painter.save()
+        painter.translate(cx, cy)
+        painter.scale(scale, scale)
+        painter.rotate(self._tilt_spring.value)
+        if self._is_blinking:
+            painter.drawPixmap(mascot_rect, self._blink_pixmap, QRectF(self._blink_pixmap.rect()))
+        elif self._prev_pixmap is not None and self._expr_blend < 1.0:
+            eased = 1.0 - (1.0 - self._expr_blend) ** 3
+            painter.setOpacity(max(0.0, min(1.0, 1.0 - eased)))
+            painter.drawPixmap(mascot_rect, self._prev_pixmap, QRectF(self._prev_pixmap.rect()))
+            painter.setOpacity(max(0.0, min(1.0, eased)))
+            painter.drawPixmap(mascot_rect, self._pixmap, QRectF(self._pixmap.rect()))
+        else:
+            painter.drawPixmap(mascot_rect, self._pixmap, QRectF(self._pixmap.rect()))
+        painter.restore()
 
-        # Live Coral mic dot when listening
-        if self._state == ImaState.LISTENING:
-            mic_color = QColor(CORAL_PUNCH)
-            painter.setPen(QPen(QColor(20, 13, 48, 140), 1.8))
-            painter.setBrush(mic_color)
-            painter.drawEllipse(QPointF(self.width() * 0.78, self.height() * 0.22), 4.6, 4.6)
+        # Discreet corner status dot tucked near the handle bottom-right (no surrounding ring)
+        pip_x = cx + 33.0 * scale
+        pip_y = cy + 36.0 * scale
+        outline_col = QColor("#18191C") if self._theme == GlassTheme.DARK else QColor("#FFFFFF")
+        painter.setPen(QPen(outline_col, 1.6))
+        painter.setBrush(self._pip_color())
+        painter.drawEllipse(QPointF(pip_x, pip_y), 4.5, 4.5)
 
         painter.end()

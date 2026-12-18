@@ -49,7 +49,8 @@ class PrivacyGuard:
 
     @property
     def manual_shield(self) -> bool:
-        return self._shield
+        with self._lock:
+            return self._shield
 
     def set_manual_shield(self, enabled: bool) -> None:
         with self._lock:
@@ -58,9 +59,14 @@ class PrivacyGuard:
     def check_window(self, window: WindowInfo) -> tuple[bool, str | None]:
         """Return ``(blocked, reason)`` for ``window``."""
         app = ntpath.basename(window.process_name.replace("/", "\\")) or "unknown app"
-        if self._shield:
+        with self._lock:
+            shield = self._shield
+        if shield:
             return True, f"Privacy Shield is on - capture blocked for {app}"
-        if _exe_stem(window.process_name) in self._processes:
+        stem = _exe_stem(window.process_name)
+        if not stem or stem == "unknown":
+            return True, f"Privacy Shield blocked capture for {app} (unidentified process)"
+        if stem in self._processes:
             return True, f"Privacy Shield blocked capture for {app}"
         title = _fold(window.title)
         for keyword in self._keywords:

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
-from typing import Any
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -13,8 +14,51 @@ from pydantic import ValidationError
 
 from ima.config import ImaSettings
 from ima.models import GatewayHealth
+from ima.security.egress import EgressPolicy
+from ima.security.redact import redact_secrets
 
 _LOCAL_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+_RETRYABLE_EXCEPTIONS = (httpx.ConnectError, httpx.ReadTimeout, httpx.PoolTimeout)
+_RETRY_BACKOFFS: tuple[float, ...] = (0.35, 0.85)
+_HEALTH_TIMEOUT_S = 8.0
+_DEFAULT_OPENAI_CONTEXT_LIMIT = 128000
+
+
+def _extract_error_detail(body: bytes, secret: str = "") -> str:
+    """Extract a compact, secret-safe single-line error detail from HTTP error bodies."""
+    if not body:
+        return ""
+    raw_text = body.decode("utf-8", errors="replace").strip()
+    if not raw_text:
+        return ""
+    msg = ""
+    try:
+        payload = json.loads(raw_text)
+    except ValueError:
+        payload = None
+
+    if isinstance(payload, dict):
+        detail = payload.get("detail")
+        err = payload.get("error")
+        if isinstance(detail, str) and detail.strip():
+            msg = detail
+        elif detail is not None and detail != "":
+            msg = str(detail)
+        elif isinstance(err, dict) and err.get("message"):
+            msg = str(err["message"])
+        elif isinstance(err, str) and err.strip():
+            msg = err
+    elif not raw_text.lstrip().startswith("<"):
+        msg = raw_text
+
+    msg = " ".join(msg.split())
+    if not msg:
+        return ""
+    msg = redact_secrets(msg, extra_secrets=(secret,) if secret else ())
+    if len(msg) > 240:
+        msg = msg[:237] + "..."
+    return msg
 
 
 class GatewayError(Exception):
@@ -89,41 +133,127 @@ class GatewayClient:
         *,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 60.0,
+        egress_policy: EgressPolicy | None = None,
+        api_mode: Literal["colab", "openai_compatible"] = "colab",
+        stt_model: str = "whisper-large-v3-turbo",
+        health_cache_ttl_s: float = 45.0,
     ) -> None:
+        if api_mode not in ("colab", "openai_compatible"):
+            raise GatewayConfigError(
+                f"Unsupported api_mode {api_mode!r}; expected 'colab' or 'openai_compatible'"
+            )
         self._settings = settings
+        self._api_mode: Literal["colab", "openai_compatible"] = api_mode
+        self._stt_model = (stt_model or "whisper-large-v3-turbo").strip() or "whisper-large-v3-turbo"
+        self._health_cache_ttl_s = max(0.0, float(health_cache_ttl_s))
+        self._health_cache: GatewayHealth | None = None
+        self._health_cache_at: float = 0.0
+
         self.base_url = validate_gateway_url(settings.gateway_url)
         token = (settings.gateway_token or "").strip()
         if not token:
             raise GatewayConfigError("Gateway Bearer token must not be empty")
         self._token = token
+        self._egress_policy: EgressPolicy | None = egress_policy
+        self._enforce_egress()
+
+        headers: dict[str, str] = {"Authorization": f"Bearer {token}"}
+        if self._api_mode == "colab":
+            headers["X-Pinggy-No-Screen"] = "1"
+            headers["ngrok-skip-browser-warning"] = "1"
+
+        client_timeout = httpx.Timeout(connect=8.0, read=timeout, write=30.0, pool=8.0)
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
-            headers={"Authorization": f"Bearer {token}"},
+            headers=headers,
             follow_redirects=False,
-            timeout=timeout,
+            timeout=client_timeout,
             transport=transport,
         )
         self._abort_event = asyncio.Event()
+        self._abort_epoch = 0
+        self._abort_waiters: set[asyncio.Event] = set()
         self._active_response: httpx.Response | None = None
+        self._closing_tasks: set[asyncio.Task[Any]] = set()
+
+    @property
+    def api_mode(self) -> Literal["colab", "openai_compatible"]:
+        return self._api_mode
+
+    @property
+    def stt_model(self) -> str:
+        return self._stt_model
+
+    @property
+    def egress_policy(self) -> EgressPolicy | None:
+        return self._egress_policy
+
+    def set_egress_policy(self, policy: EgressPolicy | None) -> None:
+        """Update the active egress policy enforced before outbound gateway calls."""
+        self._egress_policy = policy
+
+    def _enforce_egress(self) -> None:
+        if self._egress_policy is not None:
+            self.base_url = self._egress_policy.check_gateway_url(self.base_url)
+
+    def _endpoint_url(self, suffix: str) -> str:
+        """Join ``suffix`` onto ``base_url`` while preserving any path prefix."""
+        clean = suffix.lstrip("/")
+        base = self.base_url.rstrip("/")
+        return f"{base}/{clean}" if clean else base
+
+    def _scrub(self, text: str) -> str:
+        return redact_secrets(text, extra_secrets=(self._token,) if self._token else ())
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
+    @staticmethod
+    async def _close_response_safely(resp: httpx.Response) -> None:
+        try:
+            await resp.aclose()
+        except Exception:
+            pass
+
     def abort(self) -> None:
-        """Abort any active SSE chat stream (e.g. from F12 KillSwitch)."""
+        """Abort any active SSE chat stream or pending retry backoff (e.g. from F12 KillSwitch)."""
+        self._abort_epoch += 1
         self._abort_event.set()
+        for waiter in tuple(self._abort_waiters):
+            waiter.set()
         resp = self._active_response
         if resp is not None:
             try:
                 loop = asyncio.get_running_loop()
-                loop.create_task(resp.aclose())
+                task = loop.create_task(self._close_response_safely(resp))
+                self._closing_tasks.add(task)
+                task.add_done_callback(self._closing_tasks.discard)
             except RuntimeError:
                 pass
+
+    @staticmethod
+    async def _sleep_backoff(delay: float, cancel_event: asyncio.Event) -> bool:
+        """Sleep ``delay`` seconds unless ``cancel_event`` fires; return True if retry should proceed."""
+        if cancel_event.is_set():
+            return False
+        try:
+            await asyncio.wait_for(cancel_event.wait(), timeout=delay)
+            return False
+        except asyncio.TimeoutError:
+            return not cancel_event.is_set()
 
     def _raise_for_status(self, resp: httpx.Response) -> None:
         code = resp.status_code
         if code in (401, 403):
             raise GatewayAuthError(f"Gateway rejected Bearer credentials (HTTP {code})")
+        if code == 429:
+            detail = _extract_error_detail(resp.content, self._token)
+            raise GatewayUnavailableError(
+                f"Gateway rate-limited (HTTP 429): {detail}" if detail else "Gateway rate-limited (HTTP 429)",
+                kind="rate_limit",
+                status_code=429,
+                retryable=True,
+            )
         if code in (502, 503, 504):
             raise GatewayUnavailableError(
                 f"Gateway tunnel unavailable (HTTP {code})",
@@ -132,47 +262,165 @@ class GatewayClient:
                 retryable=True,
             )
         if code >= 300:
+            detail = _extract_error_detail(resp.content, self._token)
             raise GatewayUnavailableError(
-                f"Unexpected gateway HTTP {code}",
+                f"Unexpected gateway HTTP {code}: {detail}" if detail else f"Unexpected gateway HTTP {code}",
                 kind="http_error",
                 status_code=code,
                 retryable=code >= 500,
             )
 
-    async def check_health(self) -> GatewayHealth:
+    async def _request_with_retry(
+        self,
+        make_request: Callable[[], Awaitable[httpx.Response]],
+        *,
+        timeout_label: str,
+        transport_label: str,
+    ) -> httpx.Response:
+        """Execute a unary gateway request with transient retry and abort support."""
+        cancel_ev = asyncio.Event()
+        start_epoch = self._abort_epoch
+        self._abort_waiters.add(cancel_ev)
         try:
-            resp = await self._client.get("/health")
-        except httpx.ConnectError as exc:
-            raise GatewayUnavailableError(f"Gateway unreachable: {exc}", kind="unreachable", retryable=True) from exc
-        except httpx.TimeoutException as exc:
-            raise GatewayUnavailableError(f"Gateway health timed out: {exc}", kind="timeout", retryable=True) from exc
-        except httpx.HTTPError as exc:
-            raise GatewayUnavailableError(f"Gateway transport error: {exc}", kind="unreachable", retryable=True) from exc
+            for attempt in range(len(_RETRY_BACKOFFS) + 1):
+                if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                    raise GatewayUnavailableError("Gateway request aborted", kind="aborted", retryable=False)
+                try:
+                    resp = await make_request()
+                except _RETRYABLE_EXCEPTIONS as exc:
+                    if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                        raise GatewayUnavailableError("Gateway request aborted", kind="aborted", retryable=False) from exc
+                    if attempt < len(_RETRY_BACKOFFS):
+                        if await self._sleep_backoff(_RETRY_BACKOFFS[attempt], cancel_ev):
+                            continue
+                        raise GatewayUnavailableError("Gateway request aborted", kind="aborted", retryable=False) from exc
+                    if isinstance(exc, httpx.ConnectError):
+                        raise GatewayUnavailableError(
+                            self._scrub(f"Gateway unreachable: {exc}"),
+                            kind="unreachable",
+                            retryable=True,
+                        ) from exc
+                    raise GatewayUnavailableError(
+                        self._scrub(f"{timeout_label}: {exc}"),
+                        kind="timeout",
+                        retryable=True,
+                    ) from exc
+                except httpx.TimeoutException as exc:
+                    raise GatewayUnavailableError(
+                        self._scrub(f"{timeout_label}: {exc}"),
+                        kind="timeout",
+                        retryable=True,
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise GatewayUnavailableError(
+                        self._scrub(f"{transport_label}: {exc}"),
+                        kind="unreachable",
+                        retryable=True,
+                    ) from exc
 
-        self._raise_for_status(resp)
+                if resp.status_code in _RETRYABLE_STATUS_CODES:
+                    if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                        raise GatewayUnavailableError(
+                            "Gateway request aborted",
+                            kind="aborted",
+                            status_code=resp.status_code,
+                            retryable=False,
+                        )
+                    if attempt < len(_RETRY_BACKOFFS):
+                        if await self._sleep_backoff(_RETRY_BACKOFFS[attempt], cancel_ev):
+                            continue
+                        raise GatewayUnavailableError(
+                            "Gateway request aborted",
+                            kind="aborted",
+                            status_code=resp.status_code,
+                            retryable=False,
+                        )
+
+                self._raise_for_status(resp)
+                return resp
+        finally:
+            self._abort_waiters.discard(cancel_ev)
+        raise GatewayUnavailableError("Gateway request failed after retries", kind="unavailable", retryable=True)
+
+    async def health(self) -> GatewayHealth:
+        """Fetch gateway health (cached ``GET <prefix>/models`` in ``openai_compatible`` mode)."""
+        self._enforce_egress()
+        if self._api_mode == "openai_compatible":
+            now = time.monotonic()
+            if (
+                self._health_cache is not None
+                and self._health_cache_ttl_s > 0.0
+                and (now - self._health_cache_at) < self._health_cache_ttl_s
+            ):
+                return self._health_cache
+
+            url = self._endpoint_url("models")
+            resp = await self._request_with_retry(
+                lambda: self._client.get(url, timeout=_HEALTH_TIMEOUT_S),
+                timeout_label="Gateway health timed out",
+                transport_label="Gateway transport error",
+            )
+            try:
+                payload = resp.json()
+                if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+                    raise ValueError("missing 'data' list in /models response")
+                model_ids = [
+                    str(item["id"]).strip()
+                    for item in payload["data"]
+                    if isinstance(item, dict) and item.get("id")
+                ]
+                configured_vlm = (self._settings.vlm_model or "").strip()
+                resolved_vlm = configured_vlm or (model_ids[0] if model_ids else "unknown")
+                health_obj = GatewayHealth(
+                    status="ok",
+                    gpu="Cloud OpenAI-Compatible API",
+                    vram_free_mb=0,
+                    vlm_model=resolved_vlm,
+                    stt_model=self._stt_model,
+                    context_limit=_DEFAULT_OPENAI_CONTEXT_LIMIT,
+                )
+            except (ValueError, ValidationError, TypeError) as exc:
+                raise GatewayBadResponseError(self._scrub(f"Invalid /models payload: {exc}")) from exc
+
+            self._health_cache = health_obj
+            self._health_cache_at = time.monotonic()
+            return health_obj
+
+        url = self._endpoint_url("health")
+        resp = await self._request_with_retry(
+            lambda: self._client.get(url, timeout=_HEALTH_TIMEOUT_S),
+            timeout_label="Gateway health timed out",
+            transport_label="Gateway transport error",
+        )
         try:
             return GatewayHealth.model_validate(resp.json())
         except (ValueError, ValidationError) as exc:
-            raise GatewayBadResponseError(f"Invalid /health payload: {exc}") from exc
+            raise GatewayBadResponseError(self._scrub(f"Invalid /health payload: {exc}")) from exc
+
+    async def check_health(self) -> GatewayHealth:
+        """Backward-compatible alias for :meth:`health`."""
+        return await self.health()
 
     async def transcribe(self, wav_bytes: bytes, prompt: str = "", language: str = "en") -> str:
+        self._enforce_egress()
         files = {"file": ("audio.wav", wav_bytes, "audio/wav")}
-        data = {"language": language, "prompt": prompt}
-        try:
-            resp = await self._client.post("/v1/audio/transcriptions", files=files, data=data)
-        except httpx.ConnectError as exc:
-            raise GatewayUnavailableError(f"Gateway unreachable: {exc}", kind="unreachable", retryable=True) from exc
-        except httpx.TimeoutException as exc:
-            raise GatewayUnavailableError(f"Transcription timed out: {exc}", kind="timeout", retryable=True) from exc
-        except httpx.HTTPError as exc:
-            raise GatewayUnavailableError(f"Transcription transport error: {exc}", kind="unreachable", retryable=True) from exc
+        data: dict[str, str] = {"language": language, "prompt": prompt}
+        if self._api_mode == "openai_compatible":
+            data["model"] = self._stt_model
+            url = self._endpoint_url("audio/transcriptions")
+        else:
+            url = self._endpoint_url("v1/audio/transcriptions")
 
-        self._raise_for_status(resp)
+        resp = await self._request_with_retry(
+            lambda: self._client.post(url, files=files, data=data),
+            timeout_label="Transcription timed out",
+            transport_label="Transcription transport error",
+        )
         try:
             payload = resp.json()
             text = payload["text"]
         except (ValueError, KeyError, TypeError) as exc:
-            raise GatewayBadResponseError(f"Invalid /v1/audio/transcriptions response: {exc}") from exc
+            raise GatewayBadResponseError(self._scrub(f"Invalid {url} response: {exc}")) from exc
         return str(text).strip()
 
     async def stream_chat(
@@ -182,8 +430,11 @@ class GatewayClient:
         *,
         model: str | None = None,
         max_tokens: int | None = None,
+        temperature: float | None = 0.75,
+        frequency_penalty: float | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream OpenAI-compatible SSE chunks as structured events (never raises HTTP/network exceptions)."""
+        self._enforce_egress()
         self._abort_event = asyncio.Event()
         body: dict[str, Any] = {
             "model": model or self._settings.vlm_model,
@@ -194,113 +445,231 @@ class GatewayClient:
             body["tools"] = tools
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
+        if temperature is not None:
+            body["temperature"] = temperature
+        eff_freq_penalty = 0.3 if (frequency_penalty is None and self._api_mode == "colab") else frequency_penalty
+        if eff_freq_penalty is not None:
+            body["frequency_penalty"] = eff_freq_penalty
+
+        url = self._endpoint_url(
+            "chat/completions" if self._api_mode == "openai_compatible" else "v1/chat/completions"
+        )
 
         tool_acc: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
         usage: dict[str, Any] | None = None
 
-        try:
-            async with self._client.stream("POST", "/v1/chat/completions", json=body) as resp:
-                self._active_response = resp
-                code = resp.status_code
-                if code in (401, 403):
-                    yield {"type": "error", "kind": "auth", "status": code, "retryable": False,
-                           "message": f"Gateway authentication failed (HTTP {code})"}
-                    return
-                if code in (502, 503, 504):
-                    yield {"type": "error", "kind": "unavailable", "status": code, "retryable": True,
-                           "message": f"Gateway tunnel unavailable (HTTP {code})"}
-                    return
-                if code >= 400:
-                    kind = "server" if code >= 500 else "client"
-                    yield {"type": "error", "kind": kind, "status": code, "retryable": False,
-                           "message": f"Gateway returned HTTP {code}"}
-                    return
-
-                lines_iter = resp.aiter_lines().__aiter__()
-                while True:
-                    if self._abort_event.is_set():
-                        yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
-                        return
-
-                    next_line_task = asyncio.create_task(lines_iter.__anext__())
-                    abort_task = asyncio.create_task(self._abort_event.wait())
-                    done_set, pending = await asyncio.wait(
-                        {next_line_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
-                    )
-                    for p in pending:
-                        p.cancel()
-                        try:
-                            await p
-                        except (asyncio.CancelledError, Exception):
-                            pass
-
-                    if abort_task in done_set and self._abort_event.is_set():
-                        yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
-                        return
-
-                    try:
-                        line = next_line_task.result()
-                    except StopAsyncIteration:
-                        break
-
-                    line = line.strip()
-                    if not line or line.startswith(":") or not line.startswith("data:"):
-                        continue
-
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-
-                    try:
-                        chunk = json.loads(data_str)
-                    except ValueError:
-                        continue
-
-                    if isinstance(chunk, dict) and chunk.get("usage"):
-                        usage = chunk["usage"]
-
-                    choices = chunk.get("choices") if isinstance(chunk, dict) else None
-                    if not choices:
-                        continue
-                    choice = choices[0]
-                    if choice.get("finish_reason"):
-                        finish_reason = choice["finish_reason"]
-
-                    delta = choice.get("delta") or {}
-                    content = delta.get("content")
-                    if content:
-                        yield {"type": "delta", "content": content}
-
-                    for tc in delta.get("tool_calls") or []:
-                        idx = int(tc.get("index", 0))
-                        entry = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
-                        if tc.get("id"):
-                            entry["id"] = tc["id"]
-                        fn = tc.get("function") or {}
-                        if fn.get("name"):
-                            entry["name"] += fn["name"]
-                        if fn.get("arguments"):
-                            entry["arguments"] += fn["arguments"]
-
-        except httpx.ConnectError as exc:
-            yield {"type": "error", "kind": "unreachable", "retryable": True, "message": f"Gateway unreachable: {exc}"}
-            return
-        except httpx.TimeoutException as exc:
-            yield {"type": "error", "kind": "timeout", "retryable": True, "message": f"Gateway timed out: {exc}"}
-            return
-        except (httpx.RemoteProtocolError, httpx.StreamError, httpx.ReadError) as exc:
+        for attempt in range(len(_RETRY_BACKOFFS) + 1):
             if self._abort_event.is_set():
                 yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
-            else:
-                yield {"type": "error", "kind": "stream_interrupted", "retryable": True,
-                       "message": f"Stream interrupted: {exc}"}
-            return
-        except httpx.HTTPError as exc:
-            yield {"type": "error", "kind": "unreachable", "retryable": True, "message": f"Transport error: {exc}"}
-            return
-        finally:
-            self._active_response = None
+                return
+
+            tool_acc = {}
+            finish_reason = None
+            usage = None
+            first_event_seen = False
+            retry_delay: float | None = None
+
+            try:
+                async with self._client.stream("POST", url, json=body) as resp:
+                    self._active_response = resp
+                    code = resp.status_code
+                    if code in (401, 403):
+                        yield {
+                            "type": "error",
+                            "kind": "auth",
+                            "status": code,
+                            "retryable": False,
+                            "message": f"Gateway authentication failed (HTTP {code})",
+                        }
+                        return
+                    if code in _RETRYABLE_STATUS_CODES:
+                        if self._abort_event.is_set():
+                            yield {
+                                "type": "error",
+                                "kind": "aborted",
+                                "retryable": False,
+                                "message": "Stream aborted",
+                            }
+                            return
+                        if attempt < len(_RETRY_BACKOFFS):
+                            retry_delay = _RETRY_BACKOFFS[attempt]
+                        else:
+                            msg = (
+                                f"Gateway rate-limited (HTTP {code})"
+                                if code == 429
+                                else f"Gateway tunnel unavailable (HTTP {code})"
+                            )
+                            yield {
+                                "type": "error",
+                                "kind": "rate_limit" if code == 429 else "unavailable",
+                                "status": code,
+                                "retryable": True,
+                                "message": msg,
+                            }
+                            return
+                    elif 300 <= code < 400:
+                        yield {
+                            "type": "error",
+                            "kind": "redirect",
+                            "status": code,
+                            "retryable": True,
+                            "message": f"Gateway redirected unexpectedly (HTTP {code})",
+                        }
+                        return
+                    elif code >= 400:
+                        raw_err = await resp.aread()
+                        detail = _extract_error_detail(raw_err, self._token)
+                        kind = "server" if code >= 500 else "client"
+                        yield {
+                            "type": "error",
+                            "kind": kind,
+                            "status": code,
+                            "retryable": False,
+                            "message": f"Gateway returned HTTP {code}: {detail}" if detail else f"Gateway returned HTTP {code}",
+                        }
+                        return
+                    else:
+                        lines_iter = resp.aiter_lines().__aiter__()
+                        while True:
+                            if self._abort_event.is_set():
+                                yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                                return
+
+                            next_line_task = asyncio.create_task(lines_iter.__anext__())
+                            abort_task = asyncio.create_task(self._abort_event.wait())
+                            done_set, pending = await asyncio.wait(
+                                {next_line_task, abort_task}, return_when=asyncio.FIRST_COMPLETED
+                            )
+                            for p in pending:
+                                p.cancel()
+                                try:
+                                    await p
+                                except (asyncio.CancelledError, Exception):
+                                    pass
+
+                            if abort_task in done_set and self._abort_event.is_set():
+                                if next_line_task in done_set and not next_line_task.cancelled():
+                                    try:
+                                        next_line_task.exception()
+                                    except Exception:
+                                        pass
+                                yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                                return
+
+                            try:
+                                line = next_line_task.result()
+                            except StopAsyncIteration:
+                                break
+
+                            line = line.strip()
+                            if not line or line.startswith(":") or not line.startswith("data:"):
+                                continue
+
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+
+                            try:
+                                chunk = json.loads(data_str)
+                            except ValueError:
+                                continue
+
+                            if isinstance(chunk, dict) and chunk.get("error"):
+                                raw_err = chunk["error"]
+                                err_msg = (
+                                    str(raw_err.get("message") or raw_err)
+                                    if isinstance(raw_err, dict)
+                                    else str(raw_err)
+                                )
+                                err_msg = self._scrub(err_msg)
+                                yield {
+                                    "type": "error",
+                                    "kind": "gateway",
+                                    "retryable": True,
+                                    "message": f"Gateway stream error: {err_msg}",
+                                }
+                                return
+
+                            if isinstance(chunk, dict) and chunk.get("usage"):
+                                usage = chunk["usage"]
+
+                            choices = chunk.get("choices") if isinstance(chunk, dict) else None
+                            if not choices:
+                                continue
+                            first_event_seen = True
+                            choice = choices[0]
+                            if choice.get("finish_reason"):
+                                finish_reason = choice["finish_reason"]
+
+                            delta = choice.get("delta") or {}
+                            content = delta.get("content")
+                            if content:
+                                yield {"type": "delta", "content": content}
+
+                            for tc in delta.get("tool_calls") or []:
+                                idx = int(tc.get("index", 0))
+                                entry = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                                if tc.get("id"):
+                                    entry["id"] = tc["id"]
+                                fn = tc.get("function") or {}
+                                if fn.get("name"):
+                                    name_part = str(fn["name"])
+                                    if not entry["name"]:
+                                        entry["name"] = name_part
+                                    elif name_part != entry["name"] and not entry["name"].endswith(name_part):
+                                        entry["name"] += name_part
+                                if fn.get("arguments"):
+                                    entry["arguments"] += fn["arguments"]
+
+            except _RETRYABLE_EXCEPTIONS as exc:
+                if not first_event_seen and self._abort_event.is_set():
+                    yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                    return
+                if not first_event_seen and attempt < len(_RETRY_BACKOFFS):
+                    retry_delay = _RETRY_BACKOFFS[attempt]
+                elif isinstance(exc, httpx.ConnectError):
+                    yield {
+                        "type": "error",
+                        "kind": "unreachable",
+                        "retryable": True,
+                        "message": self._scrub(f"Gateway unreachable: {exc}"),
+                    }
+                    return
+                else:
+                    yield {
+                        "type": "error",
+                        "kind": "timeout",
+                        "retryable": True,
+                        "message": self._scrub(f"Gateway timed out: {exc}"),
+                    }
+                    return
+            except httpx.TimeoutException as exc:
+                yield {"type": "error", "kind": "timeout", "retryable": True, "message": self._scrub(f"Gateway timed out: {exc}")}
+                return
+            except (httpx.RemoteProtocolError, httpx.StreamError, httpx.ReadError) as exc:
+                if self._abort_event.is_set():
+                    yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                else:
+                    yield {
+                        "type": "error",
+                        "kind": "stream_interrupted",
+                        "retryable": True,
+                        "message": self._scrub(f"Stream interrupted: {exc}"),
+                    }
+                return
+            except httpx.HTTPError as exc:
+                yield {"type": "error", "kind": "unreachable", "retryable": True, "message": self._scrub(f"Transport error: {exc}")}
+                return
+            finally:
+                self._active_response = None
+
+            if retry_delay is not None:
+                if await self._sleep_backoff(retry_delay, self._abort_event):
+                    continue
+                yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                return
+            break
 
         for idx in sorted(tool_acc):
             entry = tool_acc[idx]

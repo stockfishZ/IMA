@@ -1,27 +1,36 @@
-"""Ask-Every-Time Apple Liquid Glass Safety Gate approval card."""
+"""Ask-Every-Time Tactile Studio Safety Gate approval card."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRectF, Qt, Signal
-from PySide6.QtGui import QFont, QIcon, QKeyEvent, QPainter
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QFont, QIcon, QKeyEvent, QMouseEvent, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
 
-from ima.models import ActionProposal, GlassTheme
+from ima.models import ActionProposal, GlassTheme, MascotExpression
 from ima.ui.mascot_assets import (
-    MASCOT_PURPLE,
+    CORAL_PUNCH,
     SUNSHINE_GOLD,
     anchor_point_near_orb,
+    danger_btn_qss,
     detect_windows_accessibility,
     get_palette,
-    paint_liquid_glass_panel,
+    ghost_btn_qss,
+    mono_font,
+    paint_studio_card,
+    primary_btn_qss,
+    render_mascot_pixmap,
     render_svg_icon,
+    scrollbar_qss,
+    ui_font,
 )
 
 _ICON_SHIELD = (
@@ -46,7 +55,7 @@ class SafetySheet(QWidget):
     kill_requested = Signal()
 
     SHADOW_INSET = 10
-    PANEL_RADIUS = 20.0
+    PANEL_RADIUS = 12.0
 
     def __init__(self, theme: GlassTheme = GlassTheme.DARK, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -57,6 +66,7 @@ class SafetySheet(QWidget):
         self._proposal: ActionProposal | None = None
         self._resolved = True
         self._privacy_enabled = False
+        self._drag_offset: QPointF | None = None
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -65,75 +75,98 @@ class SafetySheet(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
-        self.setFixedWidth(376)
+        self.setFixedWidth(400)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(
-            self.SHADOW_INSET + 18,
+            self.SHADOW_INSET + 20,
+            self.SHADOW_INSET + 20,
+            self.SHADOW_INSET + 20,
             self.SHADOW_INSET + 16,
-            self.SHADOW_INSET + 18,
-            self.SHADOW_INSET + 14,
         )
-        root.setSpacing(12)
+        root.setSpacing(14)
 
-        # Header: Sunshine Gold shield badge + Title + Target Window subtitle
+        # Header: Worried Mascot in Gold badge + Action Pill / Title / Target Pill + Shield badge
         head = QHBoxLayout()
-        head.setSpacing(10)
+        head.setSpacing(12)
 
-        self.shield_badge = QLabel(self)
-        self.shield_badge.setFixedSize(36, 36)
-        self.shield_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        head.addWidget(self.shield_badge)
+        self.mascot_badge = QLabel(self)
+        self.mascot_badge.setFixedSize(40, 40)
+        self.mascot_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        head.addWidget(self.mascot_badge, 0, Qt.AlignmentFlag.AlignTop)
 
         title_col = QVBoxLayout()
-        title_col.setSpacing(2)
+        title_col.setSpacing(5)
+
+        self.action_badge_label = QLabel("", self)
+        self.action_badge_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.action_badge_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
+        self.action_badge_label.setContentsMargins(8, 2, 8, 2)
+        self.action_badge_label.setFont(ui_font(8, QFont.Weight.Bold))
+
         self.title_label = QLabel("Approve action?", self)
-        title_font = QFont("Segoe UI Variable", 12, QFont.Weight.Bold)
-        self.title_label.setFont(title_font)
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.title_label.setWordWrap(True)
+        self.title_label.setFont(ui_font(13, QFont.Weight.Bold))
 
         self.target_label = QLabel("", self)
-        sub_font = QFont("Segoe UI Variable", 9)
-        self.target_label.setFont(sub_font)
+        self.target_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.target_label.setContentsMargins(9, 4, 9, 4)
+        self.target_label.setFont(ui_font(9, QFont.Weight.Medium))
         self.target_label.setWordWrap(True)
 
+        title_col.addWidget(self.action_badge_label)
         title_col.addWidget(self.title_label)
         title_col.addWidget(self.target_label)
         head.addLayout(title_col, 1)
+
+        self.shield_badge = QLabel(self)
+        self.shield_badge.setFixedSize(34, 34)
+        self.shield_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        head.addWidget(self.shield_badge, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(head)
 
-        # Payload well
+        # Solid high-contrast payload well (bounded height prevents pushing buttons off-screen)
         self.payload_well = QFrame(self)
         self.payload_well.setObjectName("payloadWell")
         well_layout = QVBoxLayout(self.payload_well)
-        well_layout.setContentsMargins(12, 10, 12, 10)
-        self.payload_label = QLabel("", self.payload_well)
+        well_layout.setContentsMargins(14, 10, 10, 10)
+        self._payload_scroll = QScrollArea(self.payload_well)
+        self._payload_scroll.setWidgetResizable(True)
+        self._payload_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._payload_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._payload_scroll.setMaximumHeight(210)
+
+        self.payload_label = QLabel("", self._payload_scroll)
+        self.payload_label.setTextFormat(Qt.TextFormat.PlainText)
         self.payload_label.setWordWrap(True)
         self.payload_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        mono_font = QFont("Cascadia Code", 10, QFont.Weight.DemiBold)
-        mono_font.setStyleHint(QFont.StyleHint.Monospace)
-        self.payload_label.setFont(mono_font)
+        self.payload_label.setFont(mono_font(10, QFont.Weight.DemiBold))
         self.payload_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        well_layout.addWidget(self.payload_label)
+        self._payload_scroll.setWidget(self.payload_label)
+        well_layout.addWidget(self._payload_scroll)
         root.addWidget(self.payload_well)
 
-        # Action buttons row: Approve [Enter] | Cancel [Esc]
+        # Tactile decision buttons: Approve [Enter] | Cancel [Esc]
         btn_row = QHBoxLayout()
         btn_row.setSpacing(10)
 
-        self.approve_btn = QPushButton("Approve   ↵", self)
-        self.approve_btn.setMinimumHeight(36)
+        self.approve_btn = QPushButton("Approve  ↵", self)
+        self.approve_btn.setMinimumHeight(40)
+        self.approve_btn.setFont(ui_font(10, QFont.Weight.DemiBold))
         self.approve_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.approve_btn.clicked.connect(self.approve)
         btn_row.addWidget(self.approve_btn, 1)
 
-        self.cancel_btn = QPushButton("Cancel   Esc", self)
-        self.cancel_btn.setMinimumHeight(36)
+        self.cancel_btn = QPushButton("Cancel  Esc", self)
+        self.cancel_btn.setMinimumHeight(40)
+        self.cancel_btn.setFont(ui_font(10, QFont.Weight.DemiBold))
         self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_btn.clicked.connect(self.cancel)
         btn_row.addWidget(self.cancel_btn, 1)
         root.addLayout(btn_row)
 
-        # Hairline divider + subtle footer links
+        # Hairline divider + clean footer bar
         self._divider = QFrame(self)
         self._divider.setFixedHeight(1)
         root.addWidget(self._divider)
@@ -142,6 +175,7 @@ class SafetySheet(QWidget):
         foot.setContentsMargins(0, 0, 0, 0)
         self.privacy_btn = QPushButton("Privacy Shield", self)
         self.privacy_btn.setCheckable(True)
+        self.privacy_btn.setFont(ui_font(9, QFont.Weight.DemiBold))
         self.privacy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.privacy_btn.clicked.connect(self._on_privacy_clicked)
         foot.addWidget(self.privacy_btn)
@@ -149,6 +183,7 @@ class SafetySheet(QWidget):
         foot.addStretch(1)
 
         self.kill_btn = QPushButton("F12 Kill", self)
+        self.kill_btn.setFont(ui_font(9, QFont.Weight.DemiBold))
         self.kill_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.kill_btn.clicked.connect(self.kill_requested.emit)
         foot.addWidget(self.kill_btn)
@@ -165,6 +200,39 @@ class SafetySheet(QWidget):
         self._refresh_styles()
         self.update()
 
+    def showEvent(self, event) -> None:  # noqa: ANN001
+        super().showEvent(event)
+
+    def closeEvent(self, event) -> None:  # noqa: ANN001
+        if not self._resolved and self._proposal is not None:
+            self.cancel()
+        super().closeEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition() - QPointF(self.pos())
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            target = event.globalPosition() - self._drag_offset
+            self.move(int(round(target.x())), int(round(target.y())))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    def clear_proposal(self) -> None:
+        self._proposal = None
+        self._resolved = True
+        self.hide()
+
     def prompt_proposal(
         self,
         proposal: ActionProposal,
@@ -174,6 +242,7 @@ class SafetySheet(QWidget):
         self._proposal = proposal
         self._resolved = False
 
+        self.action_badge_label.setText(proposal.action_type.value.replace("_", " ").upper())
         label = proposal.label.strip()
         self.title_label.setText(label if label.endswith("?") else f"{label}?")
 
@@ -187,6 +256,14 @@ class SafetySheet(QWidget):
         self.target_label.setText(subtitle)
 
         self.payload_label.setText(proposal.payload)
+        is_multiline = "\n" in proposal.payload or len(proposal.payload) > 56
+        self.payload_label.setAlignment(
+            (Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            if is_multiline
+            else Qt.AlignmentFlag.AlignCenter
+        )
+        hint_h = min(210, max(36, self.payload_label.sizeHint().height() + 8))
+        self._payload_scroll.setMinimumHeight(hint_h)
         self.adjustSize()
 
         if anchor_center is not None:
@@ -217,12 +294,22 @@ class SafetySheet(QWidget):
 
     def _on_privacy_clicked(self) -> None:
         self._privacy_enabled = self.privacy_btn.isChecked()
+        self._refresh_privacy_style()
         self.privacy_toggled.emit(self._privacy_enabled)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             event.accept()
-            self.approve()
+            focused = self.focusWidget()
+            if focused is self.cancel_btn:
+                self.cancel()
+            elif focused is self.kill_btn:
+                self.kill_requested.emit()
+            elif focused is self.privacy_btn:
+                self.privacy_btn.toggle()
+                self._on_privacy_clicked()
+            else:
+                self.approve()
             return
         if event.key() == Qt.Key.Key_Escape:
             event.accept()
@@ -230,70 +317,85 @@ class SafetySheet(QWidget):
             return
         super().keyPressEvent(event)
 
+    def _refresh_privacy_style(self) -> None:
+        pal = get_palette(self._theme, self._reduce_transparency)
+        dark = self._theme == GlassTheme.DARK
+        gold_bg = "#241F14" if dark else "#FFFBEB"
+        active = self.privacy_btn.isChecked()
+        icon_col = pal.gold_ink if active else pal.ink_2
+        self.privacy_btn.setIcon(QIcon(render_svg_icon(_ICON_PRIVACY, icon_col, size=13)))
+        self.privacy_btn.setStyleSheet(
+            ghost_btn_qss(
+                pal,
+                radius=8,
+                padding="5px 10px",
+                checked_bg=gold_bg,
+                checked_color=pal.gold_ink,
+            )
+        )
+
     def _refresh_styles(self) -> None:
         pal = get_palette(self._theme, self._reduce_transparency)
+        dpr = self.devicePixelRatioF() or 1.0
+        dark = self._theme == GlassTheme.DARK
+        gold_bg = "#241F14" if dark else "#FFFBEB"
+        gold_border = "#5C4A1E" if dark else "#FCD34D"
+
+        self.mascot_badge.setPixmap(
+            render_mascot_pixmap(MascotExpression.WORRIED, size=28, device_pixel_ratio=dpr)
+        )
+        self.mascot_badge.setStyleSheet(
+            f"background: {gold_bg}; border: 1px solid {gold_border}; border-radius: 8px;"
+        )
 
         self.shield_badge.setPixmap(
-            render_svg_icon(_ICON_SHIELD, pal.gold_ink, size=18, viewbox="0 0 18 18")
+            render_svg_icon(_ICON_SHIELD, pal.gold_ink, size=17, viewbox="0 0 18 18")
         )
         self.shield_badge.setStyleSheet(
-            "background: rgba(255, 200, 44, 0.15);"
-            "border: 1px solid rgba(255, 200, 44, 0.35);"
-            "border-radius: 10px;"
+            f"background: {gold_bg}; border: 1px solid {gold_border}; border-radius: 8px;"
         )
 
-        self.title_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
-        self.target_label.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
-        self.payload_well.setStyleSheet(
-            f"#payloadWell {{ background: {pal.well_bg}; border: 1px solid {pal.well_rim}; border-radius: 12px; }}"
+        self.action_badge_label.setStyleSheet(
+            f"color: {pal.gold_ink}; background: {gold_bg}; "
+            f"border: 1px solid {gold_border}; border-radius: 6px;"
         )
+        self.title_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
+        self.target_label.setStyleSheet(
+            f"color: {pal.ink_2}; background: {pal.raised_bg}; "
+            f"border: 1px solid {pal.well_rim}; border-radius: 6px;"
+        )
+
+        self.payload_well.setStyleSheet(
+            f"#payloadWell {{ background: {pal.well_bg}; border: 1px solid {pal.well_rim}; border-radius: 10px; }}"
+        )
+        self._payload_scroll.setStyleSheet(scrollbar_qss(pal))
         self.payload_label.setStyleSheet(f"color: {pal.cyan_ink}; background: transparent;")
 
-        self.approve_btn.setStyleSheet(
-            "QPushButton {"
-            f"  background-color: {MASCOT_PURPLE};"
-            "  color: #FFFFFF;"
-            "  border: none;"
-            "  border-radius: 12px;"
-            "  font-weight: 600;"
-            "  font-size: 12px;"
-            "}"
-            "QPushButton:hover { background-color: #9A52FA; }"
-        )
-        self.cancel_btn.setStyleSheet(
-            "QPushButton {"
-            "  background-color: rgba(255, 94, 126, 0.12);"
-            f"  color: {pal.coral_ink};"
-            "  border: 1px solid rgba(255, 94, 126, 0.34);"
-            "  border-radius: 12px;"
-            "  font-weight: 600;"
-            "  font-size: 12px;"
-            "}"
-            "QPushButton:hover { background-color: rgba(255, 94, 126, 0.22); }"
-        )
+        self.approve_btn.setStyleSheet(primary_btn_qss(pal, radius=8, padding="9px 16px"))
+        self.cancel_btn.setStyleSheet(danger_btn_qss(pal, radius=8, padding="9px 16px"))
         self._divider.setStyleSheet(f"background: {pal.hairline}; border: none;")
 
-        self.privacy_btn.setIcon(QIcon(render_svg_icon(_ICON_PRIVACY, pal.ink_2, size=13)))
-        self.privacy_btn.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; color: {pal.ink_2}; font-size: 11px; padding: 3px 6px; border-radius: 6px; }}"
-            f"QPushButton:hover {{ background: {pal.well_bg}; color: {pal.ink}; }}"
-            f"QPushButton:checked {{ color: {SUNSHINE_GOLD}; }}"
-        )
+        self._refresh_privacy_style()
 
+        coral_hover = "#29171A" if dark else "#FEF2F2"
         self.kill_btn.setIcon(QIcon(render_svg_icon(_ICON_POWER, pal.coral_ink, size=13)))
         self.kill_btn.setStyleSheet(
-            f"QPushButton {{ background: transparent; border: none; color: {pal.ink_3}; font-size: 11px; padding: 3px 6px; border-radius: 6px; }}"
-            f"QPushButton:hover {{ background: {pal.well_bg}; color: {pal.coral_ink}; }}"
+            f"QPushButton {{ background: transparent; border: none; color: {pal.ink_3}; "
+            "font-size: 11px; font-weight: 600; padding: 5px 10px; border-radius: 8px; }}"
+            f"QPushButton:hover {{ background: {coral_hover}; color: {pal.coral_ink}; }}"
+            f"QPushButton:focus {{ outline: none; border: 1.5px solid {CORAL_PUNCH}; }}"
         )
 
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
         pal = get_palette(self._theme, self._reduce_transparency)
-        paint_liquid_glass_panel(
+        paint_studio_card(
             painter,
             QRectF(self.rect()),
             pal,
             radius=self.PANEL_RADIUS,
             shadow_inset=float(self.SHADOW_INSET),
+            accent_color=SUNSHINE_GOLD,
+            accent_height=2.0,
         )
         painter.end()

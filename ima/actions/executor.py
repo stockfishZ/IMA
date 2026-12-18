@@ -8,24 +8,48 @@
 from __future__ import annotations
 
 import ctypes
+import fnmatch
+import functools
 import ntpath
 import os
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
 from collections.abc import Callable
+from ctypes import wintypes
+from pathlib import Path
 from typing import Any, Protocol
 
 from ima.actions.audit import AuditLogger
-from ima.actions.policy import ActionPolicy
+from ima.actions.policy import ActionPolicy, _is_sensitive_file_path, _is_terminal_window
 from ima.models import ActionProposal, ActionResult, ActionType, PermissionTier, WindowInfo
 from ima.vision.capture import window_info_from_hwnd
 
 DEFAULT_SHELL_TIMEOUT_SECONDS = 15
 DEFAULT_SHELL_OUTPUT_CAP_BYTES = 8 * 1024
+DEFAULT_FILE_READ_CAP_BYTES = 16 * 1024
+_MAX_DIR_ENTRIES = 120
+_MAX_SEARCH_HITS = 60
 _CLIPBOARD_RESTORE_DELAY_SECONDS = 0.15
+_SKIP_SEARCH_DIRS = frozenset({".git", "node_modules", ".venv", "__pycache__", "AppData", "$RECYCLE.BIN"})
+_APP_ALIASES: dict[str, str] = {
+    "notepad": "notepad.exe",
+    "calc": "calc.exe",
+    "calculator": "calc.exe",
+    "explorer": "explorer.exe",
+    "mspaint": "mspaint.exe",
+    "paint": "mspaint.exe",
+    "code": "code",
+    "vscode": "code",
+    "ltspice": "XVIIx64.exe",
+}
+
+
+class ClipboardBusyError(RuntimeError):
+    """Raised when the Windows clipboard remains locked after retries."""
 
 
 class ClipboardBackend(Protocol):
@@ -41,15 +65,27 @@ class KeyboardBackend(Protocol):
 class _Win32Clipboard:
     """Best-effort Win32 text clipboard snapshot/restore."""
 
+    @staticmethod
+    def _open_with_retry(win32clipboard: Any, *, raise_on_fail: bool) -> bool:
+        for attempt in range(5):
+            try:
+                win32clipboard.OpenClipboard()
+                return True
+            except Exception as exc:
+                if attempt == 4:
+                    if raise_on_fail:
+                        raise ClipboardBusyError(f"Clipboard is busy: {exc}") from exc
+                    return False
+                time.sleep(0.02)
+        return False
+
     def snapshot(self) -> str | None:
         if sys.platform != "win32":
             return None
         import win32clipboard
         import win32con
 
-        try:
-            win32clipboard.OpenClipboard()
-        except Exception:
+        if not self._open_with_retry(win32clipboard, raise_on_fail=False):
             return None
         try:
             if win32clipboard.IsClipboardFormatAvailable(win32con.CF_UNICODETEXT):
@@ -67,12 +103,15 @@ class _Win32Clipboard:
         import win32clipboard
         import win32con
 
-        win32clipboard.OpenClipboard()
+        self._open_with_retry(win32clipboard, raise_on_fail=True)
         try:
             win32clipboard.EmptyClipboard()
             win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, text)
         finally:
-            win32clipboard.CloseClipboard()
+            try:
+                win32clipboard.CloseClipboard()
+            except Exception:
+                pass
 
     def restore(self, snap: Any) -> None:
         if sys.platform != "win32":
@@ -80,9 +119,7 @@ class _Win32Clipboard:
         import win32clipboard
         import win32con
 
-        try:
-            win32clipboard.OpenClipboard()
-        except Exception:
+        if not self._open_with_retry(win32clipboard, raise_on_fail=False):
             return
         try:
             win32clipboard.EmptyClipboard()
@@ -95,27 +132,63 @@ class _Win32Clipboard:
                 pass
 
 
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [
+        ("wVk", wintypes.WORD),
+        ("wScan", wintypes.WORD),
+        ("dwFlags", wintypes.DWORD),
+        ("time", wintypes.DWORD),
+        ("dwExtraInfo", ctypes.c_size_t),
+    ]
+
+
+class _INPUT_UNION(ctypes.Union):
+    _fields_ = [("ki", _KEYBDINPUT), ("padding", ctypes.c_ubyte * 32)]
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = [("type", wintypes.DWORD), ("union", _INPUT_UNION)]
+
+
+@functools.lru_cache(maxsize=1)
+def _user32_exec() -> ctypes.WinDLL:
+    lib = ctypes.WinDLL("user32", use_last_error=True)
+    lib.SendInput.restype = wintypes.UINT
+    lib.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int]
+    return lib
+
+
+@functools.lru_cache(maxsize=1)
+def _shell32() -> ctypes.WinDLL:
+    lib = ctypes.WinDLL("shell32")
+    lib.IsUserAnAdmin.restype = wintypes.BOOL
+    return lib
+
+
 class _Win32Keyboard:
     """Synthesizes Ctrl+V via Win32 SendInput."""
 
     def send_ctrl_v(self) -> None:
         if sys.platform != "win32":
             return
-        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        INPUT_KEYBOARD = 1
         VK_CONTROL = 0x11
         VK_V = 0x56
         KEYEVENTF_KEYUP = 0x0002
-        user32.keybd_event(VK_CONTROL, 0, 0, 0)
-        user32.keybd_event(VK_V, 0, 0, 0)
-        user32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
-        user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+        events = (_INPUT * 4)(
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_CONTROL))),
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_V))),
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_V, dwFlags=KEYEVENTF_KEYUP))),
+            _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_CONTROL, dwFlags=KEYEVENTF_KEYUP))),
+        )
+        _user32_exec().SendInput(4, events, ctypes.sizeof(_INPUT))
 
 
 def _default_is_elevated() -> bool:
     if sys.platform != "win32":
         return os.geteuid() == 0 if hasattr(os, "geteuid") else False
     try:
-        return bool(ctypes.WinDLL("shell32").IsUserAnAdmin())
+        return bool(_shell32().IsUserAnAdmin())
     except Exception:
         return False
 
@@ -137,7 +210,11 @@ def _default_verify_foreground(target: WindowInfo) -> WindowInfo | None:
             win32gui.SetForegroundWindow(target.hwnd)
         except Exception:
             pass
-        fg_hwnd = win32gui.GetForegroundWindow()
+        for _ in range(10):
+            fg_hwnd = win32gui.GetForegroundWindow()
+            if fg_hwnd == target.hwnd:
+                break
+            time.sleep(0.015)
         return window_info_from_hwnd(fg_hwnd)
     return window_info_from_hwnd(fg_hwnd)
 
@@ -160,6 +237,7 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
                 capture_output=True,
                 timeout=3,
                 check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except Exception:
             pass
@@ -172,9 +250,60 @@ def _kill_process_tree(proc: subprocess.Popen[bytes]) -> None:
 def _cap_bytes(data: bytes, cap: int) -> str:
     if len(data) <= cap:
         return data.decode("utf-8", errors="replace")
-    marker = "\n...[truncated at 8KB]"
+    label = f"{cap // 1024}KB" if cap % 1024 == 0 else f"{cap}B"
+    marker = f"\n...[truncated at {label}]"
     head = data[: max(0, cap - len(marker.encode("utf-8")))]
     return head.decode("utf-8", errors="replace") + marker
+
+
+def _read_bounded_stream(stream: Any, limit: int) -> bytes:
+    """Read up to ``limit`` bytes from ``stream``, draining any remainder to prevent pipe deadlock."""
+    if stream is None:
+        return b""
+    buf = bytearray()
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            remaining = limit - len(buf)
+            if remaining > 0:
+                buf.extend(chunk[:remaining])
+    except Exception:
+        pass
+    return bytes(buf)
+
+
+def _default_open_app(target: str) -> bool:
+    """Safely launch a known desktop app or file without shell interpolation."""
+    clean = (target or "").strip().strip("\"'")
+    if not clean:
+        return False
+    low = clean.lower()
+    mapped = _APP_ALIASES.get(low[:-4] if low.endswith(".exe") else low)
+    if mapped:
+        exe = shutil.which(mapped) or mapped
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            subprocess.Popen([exe], stdin=subprocess.DEVNULL, creationflags=creationflags)
+            return True
+        except OSError:
+            pass
+    p = Path(clean)
+    if p.exists() and sys.platform == "win32" and hasattr(os, "startfile"):
+        try:
+            os.startfile(str(p))  # type: ignore[attr-defined]
+            return True
+        except OSError:
+            return False
+    found = shutil.which(clean)
+    if found:
+        try:
+            subprocess.Popen([found], stdin=subprocess.DEVNULL)
+            return True
+        except OSError:
+            return False
+    return False
 
 
 class ActionExecutor:
@@ -191,6 +320,7 @@ class ActionExecutor:
         sleep_fn: Callable[[float], None] | None = None,
         is_elevated_fn: Callable[[], bool] | None = None,
         open_url_fn: Callable[[str], bool] | None = None,
+        open_app_fn: Callable[[str], bool] | None = None,
         shell_timeout_seconds: float = DEFAULT_SHELL_TIMEOUT_SECONDS,
         shell_output_cap_bytes: int = DEFAULT_SHELL_OUTPUT_CAP_BYTES,
     ) -> None:
@@ -202,6 +332,7 @@ class ActionExecutor:
         self._sleep = sleep_fn or time.sleep
         self._is_elevated = is_elevated_fn or _default_is_elevated
         self._open_url = open_url_fn or webbrowser.open
+        self._open_app = open_app_fn or _default_open_app
         self.shell_timeout_seconds = shell_timeout_seconds
         self.shell_output_cap_bytes = shell_output_cap_bytes
         self._proc_lock = threading.Lock()
@@ -261,16 +392,37 @@ class ActionExecutor:
             return ActionResult(ok=False, decision="cancelled")
 
         action = proposal.action_type
+        if action == ActionType.READ_FILE:
+            return self._execute_read_file(proposal, decision.tier, session_id)
+        if action == ActionType.LIST_DIRECTORY:
+            return self._execute_list_directory(proposal, decision.tier, session_id)
+        if action == ActionType.SEARCH_FILES:
+            return self._execute_search_files(proposal, decision.tier, session_id)
+        if action == ActionType.WRITE_FILE:
+            return self._execute_write_file(proposal, decision.tier, session_id)
+        if action == ActionType.OPEN_APP:
+            return self._execute_open_app(proposal, decision.tier, session_id)
         if action == ActionType.PASTE_TO_ACTIVE_WINDOW:
             return self._execute_paste(proposal, decision.tier, session_id)
         if action == ActionType.COPY_TO_CLIPBOARD:
-            self._clipboard.set_text(proposal.payload)
+            try:
+                self._clipboard.set_text(proposal.payload)
+            except ClipboardBusyError as exc:
+                self._audit_entry(
+                    proposal, session_id=session_id, tier=decision.tier, decision="cancelled", result_status="clipboard_busy"
+                )
+                return ActionResult(ok=False, decision="cancelled", error=str(exc))
             self._audit_entry(
                 proposal, session_id=session_id, tier=decision.tier, decision="approved", result_status="ok"
             )
             return ActionResult(ok=True, decision="approved", output="Copied to clipboard")
         if action == ActionType.OPEN_URL:
-            opened = bool(self._open_url(proposal.payload))
+            try:
+                opened = bool(self._open_url(proposal.payload))
+                err_msg = None if opened else "Failed to open URL"
+            except Exception as exc:
+                opened = False
+                err_msg = f"Failed to open URL: {exc}"
             status = "ok" if opened else "open_failed"
             self._audit_entry(
                 proposal, session_id=session_id, tier=decision.tier, decision="approved", result_status=status
@@ -279,17 +431,18 @@ class ActionExecutor:
                 ok=opened,
                 decision="approved",
                 output=proposal.payload if opened else "",
-                error=None if opened else "Failed to open URL",
+                error=err_msg,
             )
         if action == ActionType.RUN_SHELL_COMMAND:
             return self._execute_shell(proposal, decision.tier, session_id)
 
         return ActionResult(ok=False, decision="blocked_policy", error=f"Unknown action: {action}")
 
-    def _execute_paste(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+    def _verify_safe_actual_window(
+        self, proposal: ActionProposal, actual: WindowInfo | None, tier: PermissionTier, session_id: str
+    ) -> ActionResult | None:
         target = proposal.target_window
         assert target is not None
-        actual = self._verify_fg(target)
         if not _matches_target(actual, target):
             self._audit_entry(
                 proposal,
@@ -303,27 +456,61 @@ class ActionExecutor:
                 decision="hwnd_mismatch",
                 error=f"Target window changed or closed (expected hwnd={target.hwnd}, {target.process_name})",
             )
+        assert actual is not None
+        blocked, privacy_reason = self._policy._privacy.check_window(actual)
+        if blocked:
+            self._audit_entry(
+                proposal,
+                session_id=session_id,
+                tier=PermissionTier.HARD_BLOCKED,
+                decision="blocked_privacy",
+                result_status=privacy_reason or "privacy_blocked",
+            )
+            return ActionResult(
+                ok=False,
+                decision="blocked_privacy",
+                error=privacy_reason or "Target window switched to privacy-blocked view",
+            )
+        if _is_terminal_window(actual):
+            tier3_reason = self._policy._check_shell_tier3(proposal.payload, proposal.working_dir)
+            if tier3_reason:
+                self._audit_entry(
+                    proposal,
+                    session_id=session_id,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    decision="blocked_policy",
+                    result_status=tier3_reason,
+                )
+                return ActionResult(
+                    ok=False,
+                    decision="blocked_policy",
+                    error=f"Terminal paste blocked: {tier3_reason}",
+                )
+        return None
+
+    def _execute_paste(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        target = proposal.target_window
+        assert target is not None
+        actual = self._verify_fg(target)
+        err = self._verify_safe_actual_window(proposal, actual, tier, session_id)
+        if err is not None:
+            return err
 
         prior_clip = self._clipboard.snapshot()
         try:
             self._clipboard.set_text(proposal.payload)
             # Re-verify foreground window immediately before synthesizing Ctrl+V
             actual_before_key = self._verify_fg(target)
-            if not _matches_target(actual_before_key, target):
-                self._audit_entry(
-                    proposal,
-                    session_id=session_id,
-                    tier=tier,
-                    decision="cancelled",
-                    result_status="hwnd_mismatch",
-                )
-                return ActionResult(
-                    ok=False,
-                    decision="hwnd_mismatch",
-                    error="Target window changed before keypress synthesis",
-                )
+            err = self._verify_safe_actual_window(proposal, actual_before_key, tier, session_id)
+            if err is not None:
+                return err
             self._keyboard.send_ctrl_v()
             self._sleep(_CLIPBOARD_RESTORE_DELAY_SECONDS)
+        except ClipboardBusyError as exc:
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="cancelled", result_status="clipboard_busy"
+            )
+            return ActionResult(ok=False, decision="cancelled", error=str(exc))
         finally:
             self._clipboard.restore(prior_clip)
 
@@ -345,28 +532,46 @@ class ActionExecutor:
         self._killed_event.clear()
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", proposal.payload]
-        proc = subprocess.Popen(
-            cmd,
-            cwd=proposal.working_dir,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            shell=False,
-            creationflags=creationflags,
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=proposal.working_dir,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                shell=False,
+                creationflags=creationflags,
+            )
+        except OSError as exc:
+            err = f"Failed to start shell command: {exc}"
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="approved", result_status="spawn_failed"
+            )
+            return ActionResult(ok=False, decision="approved", error=err)
+
+        out_box: list[bytes] = [b""]
+        reader = threading.Thread(
+            target=lambda: out_box.__setitem__(0, _read_bounded_stream(proc.stdout, self.shell_output_cap_bytes + 1)),
+            daemon=True,
         )
+        reader.start()
+
         with self._proc_lock:
             self._active_proc = proc
+            if self._killed_event.is_set():
+                _kill_process_tree(proc)
 
         try:
             try:
-                raw_out, _ = proc.communicate(timeout=self.shell_timeout_seconds)
+                proc.wait(timeout=self.shell_timeout_seconds)
             except subprocess.TimeoutExpired:
                 _kill_process_tree(proc)
                 try:
-                    raw_out, _ = proc.communicate(timeout=2)
+                    proc.wait(timeout=2)
                 except Exception:
-                    raw_out = b""
-                capped = _cap_bytes(raw_out or b"", self.shell_output_cap_bytes)
+                    pass
+                reader.join(timeout=1.0)
+                capped = _cap_bytes(out_box[0], self.shell_output_cap_bytes)
                 self._audit_entry(
                     proposal, session_id=session_id, tier=tier, decision="approved", result_status="timeout"
                 )
@@ -376,10 +581,18 @@ class ActionExecutor:
                     output=capped,
                     error=f"Command timed out after {self.shell_timeout_seconds}s",
                 )
+            reader.join(timeout=2.0)
         finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
             with self._proc_lock:
                 if self._active_proc is proc:
                     self._active_proc = None
+
+        raw_out = out_box[0]
 
         capped = _cap_bytes(raw_out or b"", self.shell_output_cap_bytes)
         if self._killed_event.is_set():
@@ -401,4 +614,143 @@ class ActionExecutor:
             decision="approved",
             output=capped,
             error=None if ok else f"Command exited with status {proc.returncode}",
+        )
+
+    def _execute_read_file(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        target = Path(proposal.payload.strip().strip("\"'")).resolve(strict=False)
+        if not target.is_file():
+            err = f"File not found: {target}"
+            self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="not_found")
+            return ActionResult(ok=False, decision="auto_read", error=err)
+        try:
+            with target.open("rb") as f:
+                sample = f.read(4096)
+            if b"\x00" in sample:
+                err = f"Binary file cannot be displayed as text: {target.name}"
+                self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="binary_skipped")
+                return ActionResult(ok=False, decision="auto_read", error=err)
+            raw_text = target.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            err = f"Failed to read {target}: {exc}"
+            self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="read_error")
+            return ActionResult(ok=False, decision="auto_read", error=err)
+
+        line_range = (proposal.working_dir or "").strip()
+        if line_range and ":" in line_range:
+            left, _, right = line_range.partition(":")
+            try:
+                lines = raw_text.splitlines()
+                start = max(1, int(left)) if left.strip() else 1
+                end = min(len(lines), int(right)) if right.strip() else len(lines)
+                sliced = [f"{i}: {lines[i - 1]}" for i in range(start, end + 1)]
+                out_text = "\n".join(sliced)
+            except ValueError:
+                out_text = raw_text
+        else:
+            out_text = raw_text
+
+        capped = _cap_bytes(out_text.encode("utf-8"), DEFAULT_FILE_READ_CAP_BYTES)
+        self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="ok")
+        return ActionResult(ok=True, decision="auto_read", output=capped)
+
+    def _execute_list_directory(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        target = Path(proposal.payload.strip().strip("\"'")).resolve(strict=False)
+        if not target.is_dir():
+            err = f"Directory not found: {target}"
+            self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="not_found")
+            return ActionResult(ok=False, decision="auto_read", error=err)
+        try:
+            items = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except OSError as exc:
+            err = f"Failed to list {target}: {exc}"
+            self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="list_error")
+            return ActionResult(ok=False, decision="auto_read", error=err)
+
+        lines: list[str] = []
+        for entry in items:
+            low = entry.name.lower()
+            if low == ".ssh" or low == ".env" or low.startswith(".env.") or _is_sensitive_file_path(entry):
+                continue
+            if entry.is_dir():
+                lines.append(f"{entry.name}/")
+            else:
+                try:
+                    sz = entry.stat().st_size
+                    lines.append(f"{entry.name} ({sz} B)")
+                except OSError:
+                    lines.append(entry.name)
+            if len(lines) >= _MAX_DIR_ENTRIES:
+                lines.append(f"...(showing first {_MAX_DIR_ENTRIES} entries)")
+                break
+
+        out = "\n".join(lines) if lines else "(empty directory)"
+        self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="ok")
+        return ActionResult(ok=True, decision="auto_read", output=out)
+
+    def _execute_search_files(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        root = Path((proposal.working_dir or "").strip().strip("\"'")).resolve(strict=False)
+        if not root.is_dir():
+            err = f"Search root not found: {root}"
+            self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="not_found")
+            return ActionResult(ok=False, decision="auto_read", error=err)
+
+        pattern = (proposal.payload or "*").strip()
+        pat_low = pattern.lower()
+        is_glob = any(ch in pattern for ch in "*?[]")
+        hits: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _SKIP_SEARCH_DIRS and not _is_sensitive_file_path(Path(dirpath) / d)
+            )
+            for fname in sorted(filenames):
+                cand = Path(dirpath) / fname
+                if _is_sensitive_file_path(cand):
+                    continue
+                rel = os.path.relpath(cand, root)
+                if is_glob:
+                    matched = fnmatch.fnmatch(fname.lower(), pat_low) or fnmatch.fnmatch(rel.lower(), pat_low)
+                else:
+                    matched = pat_low in rel.lower()
+                if matched:
+                    hits.append(str(cand))
+                    if len(hits) >= _MAX_SEARCH_HITS:
+                        break
+            if len(hits) >= _MAX_SEARCH_HITS:
+                break
+
+        out = "\n".join(hits) if hits else f"No files matching {pattern!r} under {root}"
+        self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="ok")
+        return ActionResult(ok=True, decision="auto_read", output=out)
+
+    def _execute_write_file(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        target = Path((proposal.working_dir or "").strip().strip("\"'")).resolve(strict=False)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = (proposal.payload or "").encode("utf-8")
+            tmp = target.with_name(f".{target.name}.ima.tmp.{os.getpid()}")
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        except OSError as exc:
+            err = f"Failed to write {target}: {exc}"
+            self._audit_entry(proposal, session_id=session_id, tier=tier, decision="approved", result_status="write_error")
+            return ActionResult(ok=False, decision="approved", error=err)
+        self._audit_entry(proposal, session_id=session_id, tier=tier, decision="approved", result_status="ok")
+        return ActionResult(ok=True, decision="approved", output=f"Wrote {len(data)} bytes to {target}")
+
+    def _execute_open_app(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        target = (proposal.payload or "").strip()
+        try:
+            opened = bool(self._open_app(target))
+            err_msg = None if opened else f"Could not find or launch {target!r}"
+        except Exception as exc:
+            opened = False
+            err_msg = f"Failed to launch {target!r}: {exc}"
+        status = "ok" if opened else "open_failed"
+        self._audit_entry(proposal, session_id=session_id, tier=tier, decision="approved", result_status=status)
+        return ActionResult(
+            ok=opened,
+            decision="approved",
+            output=f"Opened {target}" if opened else "",
+            error=err_msg,
         )

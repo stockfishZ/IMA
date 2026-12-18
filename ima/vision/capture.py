@@ -8,8 +8,10 @@ pixels) is never invoked when the window is blocked.
 from __future__ import annotations
 
 import ctypes
+import functools
 import io
 import ntpath
+import os
 import sys
 import time
 from collections.abc import Callable
@@ -21,19 +23,57 @@ from PIL import Image
 from ima.config import ImaSettings
 from ima.models import CaptureResult, WindowInfo
 from ima.vision.privacy_guard import PrivacyBlockedError, PrivacyGuard
+from ima.vision.ui_elements import extract_ui_elements
 
 __all__ = [
     "CaptureError",
     "PrivacyBlockedError",
     "ScreenCapturer",
+    "exclude_window_from_capture",
     "get_foreground_window",
+    "screenshot_path_for",
     "window_info_from_hwnd",
     "MAX_EDGE",
+    "WEBP_QUALITY",
 ]
 
 MAX_EDGE = 1440
+WEBP_QUALITY = 85
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 _DWMWA_EXTENDED_FRAME_BOUNDS = 9
+_DWMWA_CLOAKED = 14
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_APPWINDOW = 0x00040000
+_WS_EX_NOACTIVATE = 0x08000000
+_WDA_NONE = 0x00000000
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_GW_HWNDNEXT = 2
+_MIN_CAPTURE_WIDTH = 120
+_MIN_CAPTURE_HEIGHT = 80
+_IGNORED_WINDOW_CLASSES = frozenset(
+    {
+        "shell_traywnd",
+        "shell_secondarytraywnd",
+        "notifyiconoverflowwindow",
+        "toplevelwindowforoverflowxamlisland",
+        "progman",
+        "workerw",
+        "tasklistthumbnailwnd",
+        "shell_inputswitchtopwindow",
+        "xaml_windowedpopupclass",
+    }
+)
+_IGNORED_SHELL_PROCESSES = frozenset(
+    {
+        "textinputhost.exe",
+        "shellexperiencehost.exe",
+        "startmenuexperiencehost.exe",
+        "searchhost.exe",
+        "searchapp.exe",
+        "systemsettingsbroker.exe",
+    }
+)
 
 
 class CaptureError(RuntimeError):
@@ -43,27 +83,90 @@ class CaptureError(RuntimeError):
 # ------------------------------------------------------------------ Win32 ---
 
 
+@functools.lru_cache(maxsize=1)
+def _kernel32() -> ctypes.WinDLL:
+    lib = ctypes.WinDLL("kernel32", use_last_error=True)
+    lib.OpenProcess.restype = wintypes.HANDLE
+    lib.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    lib.CloseHandle.restype = wintypes.BOOL
+    lib.CloseHandle.argtypes = [wintypes.HANDLE]
+    lib.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    lib.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    return lib
+
+
+@functools.lru_cache(maxsize=1)
+def _dwmapi() -> ctypes.WinDLL:
+    lib = ctypes.WinDLL("dwmapi")
+    lib.DwmGetWindowAttribute.restype = ctypes.c_long
+    lib.DwmGetWindowAttribute.argtypes = [
+        wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    return lib
+
+
+@functools.lru_cache(maxsize=1)
+def _user32_capture() -> ctypes.WinDLL:
+    lib = ctypes.WinDLL("user32", use_last_error=True)
+    lib.SetWindowDisplayAffinity.restype = wintypes.BOOL
+    lib.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    return lib
+
+
+def exclude_window_from_capture(hwnd: int, excluded: bool = True) -> bool:
+    """Include or exclude ``hwnd`` from desktop capture (Windows 10 2004+ WDA_EXCLUDEFROMCAPTURE)."""
+    if sys.platform != "win32" or not hwnd:
+        return False
+    affinity = _WDA_EXCLUDEFROMCAPTURE if excluded else _WDA_NONE
+    try:
+        return bool(_user32_capture().SetWindowDisplayAffinity(wintypes.HWND(int(hwnd)), wintypes.DWORD(affinity)))
+    except Exception:
+        return False
+
+
 def _process_name_for_pid(pid: int) -> str:
     if sys.platform != "win32" or pid <= 0:
         return ""
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32 = _kernel32()
     handle = kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return ""
     try:
         size = wintypes.DWORD(1024)
         buf = ctypes.create_unicode_buffer(size.value)
-        kernel32.QueryFullProcessImageNameW.argtypes = [
-            wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
-        ]
         if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
             return ntpath.basename(buf.value)
         return ""
     finally:
         kernel32.CloseHandle(handle)
+
+
+def _resolve_uwp_process(hwnd: int, host_pid: int) -> str:
+    """Resolve the real UWP executable behind ``ApplicationFrameHost.exe``."""
+    import win32gui
+    import win32process
+
+    found: list[str] = []
+
+    def _cb(child_hwnd: int, _param: object) -> bool:
+        try:
+            _, child_pid = win32process.GetWindowThreadProcessId(child_hwnd)
+            if child_pid and child_pid != host_pid:
+                name = _process_name_for_pid(child_pid)
+                if name:
+                    found.append(name)
+                    return False
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumChildWindows(hwnd, _cb, None)
+    except Exception:
+        pass
+    return found[0] if found else ""
 
 
 def window_info_from_hwnd(hwnd: int) -> WindowInfo | None:
@@ -80,16 +183,33 @@ def window_info_from_hwnd(hwnd: int) -> WindowInfo | None:
         _, pid = win32process.GetWindowThreadProcessId(hwnd)
     except Exception:  # window vanished between calls
         return None
+    proc_name = _process_name_for_pid(pid)
+    if proc_name.lower() == "applicationframehost.exe":
+        proc_name = _resolve_uwp_process(hwnd, pid) or proc_name
     rect = _window_rect(hwnd)
-    return WindowInfo(hwnd=int(hwnd), process_name=_process_name_for_pid(pid) or "unknown.exe", title=title, rect=rect)
+    return WindowInfo(hwnd=int(hwnd), process_name=proc_name or "unknown.exe", title=title, rect=rect)
+
+
+def _dpi_scale_for_hwnd(hwnd: int) -> float:
+    """Return display DPI scale factor for ``hwnd`` (thread-safe Win32 query with 1.0 fallback)."""
+    if sys.platform != "win32" or not hwnd:
+        return 1.0
+    try:
+        fn = getattr(ctypes.windll.user32, "GetDpiForWindow", None)
+        if fn is not None:
+            dpi = int(fn(wintypes.HWND(int(hwnd))))
+            if dpi > 0:
+                return max(0.25, dpi / 96.0)
+    except Exception:
+        pass
+    return 1.0
 
 
 def _window_rect(hwnd: int) -> tuple[int, int, int, int]:
     """Physical-pixel rect, preferring DWM extended frame bounds (excludes invisible Win11 borders)."""
     rect = wintypes.RECT()
     try:
-        dwmapi = ctypes.WinDLL("dwmapi")
-        hr = dwmapi.DwmGetWindowAttribute(
+        hr = _dwmapi().DwmGetWindowAttribute(
             wintypes.HWND(hwnd), wintypes.DWORD(_DWMWA_EXTENDED_FRAME_BOUNDS), ctypes.byref(rect), ctypes.sizeof(rect)
         )
         if hr == 0:
@@ -102,26 +222,162 @@ def _window_rect(hwnd: int) -> tuple[int, int, int, int]:
     return (left, top, right, bottom)
 
 
+def _is_window_cloaked(hwnd: int) -> bool:
+    """Return True if DWM cloaks ``hwnd`` (e.g. hidden Windows 11 UWP or virtual-desktop windows)."""
+    cloaked = wintypes.DWORD(0)
+    try:
+        hr = _dwmapi().DwmGetWindowAttribute(
+            wintypes.HWND(hwnd),
+            wintypes.DWORD(_DWMWA_CLOAKED),
+            ctypes.byref(cloaked),
+            ctypes.sizeof(cloaked),
+        )
+        return hr == 0 and cloaked.value != 0
+    except Exception:
+        return False
+
+
+def _is_capturable_window_meta(
+    class_name: str,
+    process_name: str,
+    title: str,
+    rect: tuple[int, int, int, int],
+    *,
+    ex_style: int = 0,
+    cloaked: bool = False,
+) -> bool:
+    """Filter out taskbar/tray/shell chrome and cloaked overlays while keeping real & sensitive windows."""
+    if cloaked:
+        return False
+    if class_name.strip().lower() in _IGNORED_WINDOW_CLASSES:
+        return False
+    proc_low = ntpath.basename((process_name or "").replace("/", "\\")).lower()
+    if proc_low in _IGNORED_SHELL_PROCESSES:
+        return False
+    if proc_low == "explorer.exe" and not (title or "").strip():
+        return False
+    if bool(ex_style & (_WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE)) and not bool(ex_style & _WS_EX_APPWINDOW):
+        return False
+    left, top, right, bottom = rect
+    if left <= -30000 or top <= -30000:
+        return False
+    if (right - left) < _MIN_CAPTURE_WIDTH or (bottom - top) < _MIN_CAPTURE_HEIGHT:
+        return False
+    return True
+
+
+def _desktop_fallback_window() -> WindowInfo | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        w = int(user32.GetSystemMetrics(0))
+        h = int(user32.GetSystemMetrics(1))
+    except Exception:
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return WindowInfo(hwnd=0, process_name="Desktop", title="Desktop", rect=(0, 0, w, h))
+
+
+def _candidate_if_capturable(hwnd: int, own_pid: int) -> WindowInfo | None:
+    if not hwnd:
+        return None
+    import win32gui
+    import win32process
+
+    try:
+        _, pid = win32process.GetWindowThreadProcessId(hwnd)
+    except Exception:
+        return None
+    if not pid or pid == own_pid:
+        return None
+    try:
+        if not win32gui.IsWindowVisible(hwnd) or win32gui.IsIconic(hwnd):
+            return None
+        if _is_window_cloaked(hwnd):
+            return None
+        class_name = win32gui.GetClassName(hwnd)
+        ex_style = int(win32gui.GetWindowLong(hwnd, _GWL_EXSTYLE))
+    except Exception:
+        return None
+    info = window_info_from_hwnd(hwnd)
+    if info is None:
+        return None
+    if not _is_capturable_window_meta(
+        class_name,
+        info.process_name,
+        info.title,
+        info.rect,
+        ex_style=ex_style,
+        cloaked=False,
+    ):
+        return None
+    return info
+
+
 def get_foreground_window() -> WindowInfo:
-    """Return the current foreground window or raise :class:`CaptureError`."""
+    """Return the active desktop application window (skipping IMA & Windows shell chrome)."""
     if sys.platform != "win32":
         raise CaptureError("Foreground window capture requires Windows")
     import win32gui
 
-    hwnd = win32gui.GetForegroundWindow()
-    info = window_info_from_hwnd(hwnd)
+    own_pid = os.getpid()
+    fg = win32gui.GetForegroundWindow()
+    fg_info = _candidate_if_capturable(fg, own_pid)
+    if fg_info is not None:
+        return fg_info
+
+    hwnd = win32gui.GetTopWindow(0)
+    seen: set[int] = set()
+    while hwnd and hwnd not in seen:
+        seen.add(hwnd)
+        candidate = _candidate_if_capturable(hwnd, own_pid)
+        if candidate is not None:
+            return candidate
+        hwnd = win32gui.GetWindow(hwnd, _GW_HWNDNEXT)
+
+    desktop = _desktop_fallback_window()
+    if desktop is not None:
+        return desktop
+
+    info = window_info_from_hwnd(fg)
     if info is None:
         raise CaptureError("No foreground window")
     return info
 
 
-def _mss_grab(rect: tuple[int, int, int, int]) -> Image.Image:
+def _mss_grab_with_rect(rect: tuple[int, int, int, int]) -> tuple[Image.Image, tuple[int, int, int, int]]:
     import mss
 
     left, top, right, bottom = rect
-    with mss.mss() as sct:  # mss handles are thread-affine: open per call
-        shot = sct.grab({"left": left, "top": top, "width": right - left, "height": bottom - top})
-    return Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
+    try:
+        with mss.mss() as sct:  # mss handles are thread-affine: open per call
+            vdesk = sct.monitors[0]
+            v_left = int(vdesk["left"])
+            v_top = int(vdesk["top"])
+            v_right = v_left + int(vdesk["width"])
+            v_bottom = v_top + int(vdesk["height"])
+            c_left = max(left, v_left)
+            c_top = max(top, v_top)
+            c_right = min(right, v_right)
+            c_bottom = min(bottom, v_bottom)
+            if c_right - c_left <= 0 or c_bottom - c_top <= 0:
+                raise CaptureError("Window lies completely outside desktop capture bounds")
+            cw = c_right - c_left
+            ch = c_bottom - c_top
+            shot = sct.grab({"left": c_left, "top": c_top, "width": cw, "height": ch})
+        img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
+        return img, (c_left, c_top, cw, ch)
+    except CaptureError:
+        raise
+    except Exception as exc:
+        raise CaptureError(f"Screen grab failed: {exc}") from exc
+
+
+def _mss_grab(rect: tuple[int, int, int, int]) -> Image.Image:
+    image, _ = _mss_grab_with_rect(rect)
+    return image
 
 
 # ---------------------------------------------------------------- capturer ---
@@ -137,11 +393,24 @@ class ScreenCapturer:
         *,
         window_provider: Callable[[], WindowInfo] | None = None,
         grab_fn: Callable[[tuple[int, int, int, int]], Image.Image] | None = None,
+        max_edge: int = MAX_EDGE,
+        webp_quality: int = WEBP_QUALITY,
     ) -> None:
         self._settings = settings
         self._guard = privacy_guard
         self._window_provider = window_provider or get_foreground_window
         self._grab = grab_fn or _mss_grab
+        self._max_edge = MAX_EDGE
+        self._webp_quality = WEBP_QUALITY
+        self.set_capture_profile(max_edge, webp_quality)
+
+    def set_capture_profile(self, max_edge: int, webp_quality: int | None = None) -> None:
+        """Update longest-edge resize target and optionally WebP encoding quality."""
+        if int(max_edge) <= 0:
+            raise ValueError(f"max_edge must be > 0, got {max_edge!r}")
+        self._max_edge = int(max_edge)
+        if webp_quality is not None:
+            self._webp_quality = max(1, min(100, int(webp_quality)))
 
     def get_foreground_window(self) -> WindowInfo:
         return self._window_provider()
@@ -153,10 +422,34 @@ class ScreenCapturer:
             raise PrivacyBlockedError(reason or "Privacy Shield blocked capture", window)
 
         left, top, right, bottom = window.rect
-        if right - left <= 0 or bottom - top <= 0 or left <= -30000:  # minimized windows park at -32000
+        if right - left <= 0 or bottom - top <= 0 or left <= -30000 or top <= -30000:  # minimized windows park at -32000
             raise CaptureError(f"Window {window.process_name} has no visible area to capture")
 
-        image = self._grab(window.rect).convert("RGB")
+        if self._grab is _mss_grab:
+            image, window_rect = _mss_grab_with_rect(window.rect)
+        else:
+            image = self._grab(window.rect)
+            window_rect = (
+                int(left),
+                int(top),
+                max(1, int(right) - int(left)),
+                max(1, int(bottom) - int(top)),
+            )
+        if self._window_provider is get_foreground_window:
+            try:
+                post_window = get_foreground_window()
+            except CaptureError:
+                post_window = None
+            if post_window is not None:
+                post_blocked, post_reason = self._guard.check_window(post_window)
+                if post_blocked:
+                    raise PrivacyBlockedError(post_reason or "Privacy Shield blocked capture", post_window)
+                if post_window.hwnd != window.hwnd:
+                    raise CaptureError("Foreground window changed during capture")
+
+        if image.mode != "RGB":
+            image = image.convert("RGB")
+        native_image = image.copy()
         image = self._resize(image)
         data, mime = self._encode(image)
 
@@ -168,6 +461,14 @@ class ScreenCapturer:
             path.write_bytes(data)
             saved_path = str(path)
 
+        dpi_scale = _dpi_scale_for_hwnd(window.hwnd)
+        ui_elements = None
+        if self._window_provider is get_foreground_window:
+            try:
+                ui_elements = extract_ui_elements(window.hwnd, window_rect=window_rect)
+            except Exception:
+                ui_elements = None
+
         return CaptureResult(
             window=window,
             image_bytes=data,
@@ -175,22 +476,24 @@ class ScreenCapturer:
             width=image.width,
             height=image.height,
             saved_path=saved_path,
+            window_rect=window_rect,
+            dpi_scale=dpi_scale,
+            ui_elements=ui_elements,
+            native_image=native_image,
         )
 
-    @staticmethod
-    def _resize(image: Image.Image) -> Image.Image:
+    def _resize(self, image: Image.Image) -> Image.Image:
         longest = max(image.size)
-        if longest <= MAX_EDGE:
+        if longest <= self._max_edge:
             return image
-        scale = MAX_EDGE / longest
+        scale = self._max_edge / longest
         size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
         return image.resize(size, Image.Resampling.LANCZOS)
 
-    @staticmethod
-    def _encode(image: Image.Image) -> tuple[bytes, str]:
+    def _encode(self, image: Image.Image) -> tuple[bytes, str]:
         buf = io.BytesIO()
         try:
-            image.save(buf, "WEBP", quality=85, method=4)
+            image.save(buf, "WEBP", quality=self._webp_quality, method=1)
             return buf.getvalue(), "image/webp"
         except (OSError, KeyError, ValueError):  # Pillow built without WebP
             buf = io.BytesIO()
@@ -200,4 +503,7 @@ class ScreenCapturer:
 
 def screenshot_path_for(settings: ImaSettings, name: str) -> Path:
     """Helper for other modules that need a path inside the screenshots dir."""
-    return settings.screenshots_dir / name
+    clean = Path(name).name
+    if not clean or clean in (".", "..") or clean != name:
+        raise ValueError(f"Invalid screenshot filename: {name!r}")
+    return settings.screenshots_dir / clean

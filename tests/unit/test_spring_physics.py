@@ -144,3 +144,22 @@ def test_taskbar_clamp_and_momentum_edge_snap() -> None:
     assert gentle_x == pytest.approx(16.0)
     assert 16.0 <= gentle_y <= 1032 - 96 - 16
     assert gentle_damping == pytest.approx(1.0)
+
+
+def test_unit_scale_spring_animates_smoothly_before_settling() -> None:
+    spr = Spring1D(
+        value=1.0,
+        target=0.94,
+        damping=1.0,
+        response=0.22,
+        position_epsilon=0.002,
+        velocity_epsilon=0.01,
+    )
+    assert not spr.is_settled
+    assert spr.step(1.0 / 60.0) is True
+    assert 0.94 < spr.value < 1.0
+    for _ in range(120):
+        if not spr.step(1.0 / 60.0):
+            break
+    assert spr.is_settled
+    assert spr.value == pytest.approx(0.94, abs=1e-3)

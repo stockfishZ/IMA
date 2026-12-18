@@ -57,13 +57,13 @@ def test_mascot_defs_loads_all_12_expressions_and_renders_flat_purple(qtbot) -> 
     assert not pix.isNull()
     assert pix.width() == 96
     img = pix.toImage()
-    # Flat #8C3BF7 purple body fill present on head/cheek area away from white eyes
+    # Flat Antigravity Cobalt (#2563EB) body fill present on head/cheek area away from white eyes
     sample = img.pixelColor(52, 56)
     assert sample.alpha() > 200
-    assert sample == QColor("#8C3BF7") or (
-        abs(sample.red() - 0x8C) <= 6
-        and abs(sample.green() - 0x3B) <= 6
-        and abs(sample.blue() - 0xF7) <= 6
+    assert sample == QColor("#2563EB") or (
+        abs(sample.red() - 0x25) <= 6
+        and abs(sample.green() - 0x63) <= 6
+        and abs(sample.blue() - 0xEB) <= 6
     )
 
 
@@ -112,6 +112,8 @@ def test_orb_window_click_and_spring_clamp(qtbot) -> None:
         qtbot.mouseClick(orb, Qt.MouseButton.LeftButton)
 
     work_area = screen_work_area(orb.center_point())
+    orb._pos_spring.set_value(work_area[2] + 300.0, work_area[3] + 300.0, snap_target=True)
+    orb.move(int(work_area[2] + 300), int(work_area[3] + 300))
     orb.move_with_spring(work_area[2] + 500.0, work_area[3] + 500.0)
     qtbot.waitUntil(lambda: orb.y() + orb.height() <= work_area[3], timeout=1500)
     assert orb.x() + orb.width() <= work_area[2]
@@ -193,12 +195,17 @@ def test_hud_window_minimal_3_layer_qa_bubble_and_signals(qtbot) -> None:
         qtbot.mouseClick(hud.pin_btn, Qt.MouseButton.LeftButton)
     assert pin_sig.args == [True]
 
-    with qtbot.waitSignal(hud.copy_clicked, timeout=1000) as copy_sig:
-        qtbot.mouseClick(hud.copy_btn, Qt.MouseButton.LeftButton)
-    assert copy_sig.args == [".param R2=47k"]
     cb = QGuiApplication.clipboard()
-    if cb is not None:
-        assert cb.text() == ".param R2=47k"
+    prior_clip = cb.text() if cb is not None else None
+    try:
+        with qtbot.waitSignal(hud.copy_clicked, timeout=1000) as copy_sig:
+            qtbot.mouseClick(hud.copy_btn, Qt.MouseButton.LeftButton)
+        assert copy_sig.args == [".param R2=47k"]
+        if cb is not None:
+            assert cb.text() == ".param R2=47k"
+    finally:
+        if cb is not None and prior_clip is not None:
+            cb.setText(prior_clip)
 
     with qtbot.waitSignal(hud.action_requested, timeout=1000) as act_sig:
         qtbot.mouseClick(hud.action_btn, Qt.MouseButton.LeftButton)
@@ -267,17 +274,334 @@ def test_history_drawer_and_tray_controller(qtbot) -> None:
 
     tray = TrayController(settings=ImaSettings())
     qtbot.addWidget(tray.settings_dialog)
+    try:
+        with qtbot.waitSignal(tray.theme_changed, timeout=1000) as theme_sig:
+            tray.toggle_theme()
+        assert theme_sig.args == [GlassTheme.LIGHT]
 
-    with qtbot.waitSignal(tray.theme_changed, timeout=1000) as theme_sig:
+        dlg = tray.open_settings_dialog()
+        dlg.url_input.setText("https://ima-gpu.trycloudflare.com")
+        dlg.token_input.setText("secret-token-256")
+        tray.update_uptime(3720)
+        assert "01:02" in dlg.ccu_label.text()
+
+        with qtbot.waitSignal(tray.gateway_updated, timeout=1000) as gw_sig:
+            qtbot.mouseClick(dlg.save_btn, Qt.MouseButton.LeftButton)
+        assert gw_sig.args == ["https://ima-gpu.trycloudflare.com", "secret-token-256"]
+    finally:
+        tray.cleanup()
+
+
+def test_orb_does_not_accept_focus_and_hud_scrolls_long_replies(qtbot) -> None:
+    orb = OrbWindow(settings=ImaSettings(gateway_url="https://example.trycloudflare.com"))
+    qtbot.addWidget(orb)
+    assert bool(orb.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+    assert orb.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+    hud = HudWindow(theme=GlassTheme.DARK)
+    qtbot.addWidget(hud)
+    long_text = " ".join(f"word{i}" for i in range(400))
+    hud.show_reply(AssistantReply(text=long_text, spoken_text=""), anchor_center=QPoint(800, 500))
+    assert hud.height() <= 520
+    work_area = screen_work_area(QPoint(800, 500))
+    assert hud.y() + hud.height() <= work_area[3]
+
+
+def test_settings_dialog_preserves_connected_status_on_theme_toggle(qtbot) -> None:
+    tray = TrayController(settings=ImaSettings())
+    qtbot.addWidget(tray.settings_dialog)
+    try:
+        tray.set_connected(True, "NVIDIA L4")
+        assert "Connected" in tray.settings_dialog.status_label.text()
         tray.toggle_theme()
-    assert theme_sig.args == [GlassTheme.LIGHT]
+        assert "Connected" in tray.settings_dialog.status_label.text()
+        ss = tray.settings_dialog.status_label.styleSheet().upper()
+        assert any(c in ss for c in ("38BDF8", "0284C7", "2563EB"))
+    finally:
+        tray.cleanup()
 
-    dlg = tray.open_settings_dialog()
-    dlg.url_input.setText("https://ima-gpu.trycloudflare.com")
-    dlg.token_input.setText("secret-token-256")
-    tray.update_uptime(3720)
-    assert "01:02" in dlg.ccu_label.text()
 
-    with qtbot.waitSignal(tray.gateway_updated, timeout=1000) as gw_sig:
-        qtbot.mouseClick(dlg.save_btn, Qt.MouseButton.LeftButton)
-    assert gw_sig.args == ["https://ima-gpu.trycloudflare.com", "secret-token-256"]
+def test_settings_dialog_voice_picker_and_tray_settings_label(qtbot) -> None:
+    settings = ImaSettings()
+    tray = TrayController(settings=settings)
+    qtbot.addWidget(tray.settings_dialog)
+    try:
+        if tray._menu is not None:
+            action_texts = [a.text() for a in tray._menu.actions()]
+            assert "Settings…" in action_texts
+            assert "Connect Colab / Settings…" not in action_texts
+
+        dlg = tray.open_settings_dialog()
+        assert dlg.tts_provider_combo.count() >= 5
+        assert not dlg.pocket_voice_combo.isEditable()
+        assert dlg.pocket_voice_combo.findData("javert") >= 0
+        assert dlg.preview_voice_btn.text() == "Preview"
+
+        p_idx = dlg.tts_provider_combo.findData("pocket")
+        assert p_idx >= 0
+        dlg.tts_provider_combo.setCurrentIndex(p_idx)
+        v_idx = dlg.pocket_voice_combo.findData("javert")
+        assert v_idx >= 0
+        dlg.pocket_voice_combo.setCurrentIndex(v_idx)
+
+        with qtbot.waitSignal(tray.voice_preview_requested, timeout=1000) as preview_sig:
+            qtbot.mouseClick(dlg.preview_voice_btn, Qt.MouseButton.LeftButton)
+        assert preview_sig.args == ["pocket", "javert"]
+
+        with qtbot.waitSignal(tray.settings_updated, timeout=1000):
+            qtbot.mouseClick(dlg.save_btn, Qt.MouseButton.LeftButton)
+        assert settings.tts_provider == "pocket"
+        assert settings.pocket_tts_voice == "javert"
+    finally:
+        tray.cleanup()
+
+
+def test_hud_renders_fenced_code_inline_code_and_followup_prompt(qtbot) -> None:
+    hud = HudWindow(theme=GlassTheme.DARK)
+    qtbot.addWidget(hud)
+    assert hud.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+
+    reply = AssistantReply(
+        text="Set `R2` to **47k**:\n\n```spice\n.param R2=47k\n.ac dec 20 1 100k\n```",
+        spoken_text="Set R2 to 47k.",
+        snippet=".param R2=47k",
+    )
+    hud.show_reply(reply, anchor_center=QPoint(1200, 600))
+
+    rendered = hud.answer_label.text()
+    assert "```" not in rendered
+    assert "`" not in rendered
+    assert ".param R2=47k" in rendered
+    assert 360 <= hud.width() <= 520
+
+    submitted: list[str] = []
+    hud.prompt_submitted.connect(submitted.append)
+    hud.followup_input.setText("What about C1=220nF?")
+    with qtbot.waitSignal(hud.prompt_submitted, timeout=1000) as sig:
+        qtbot.mouseClick(hud.followup_send_btn, Qt.MouseButton.LeftButton)
+    assert sig.args == ["What about C1=220nF?"]
+    assert submitted == ["What about C1=220nF?"]
+    assert hud.followup_input.text() == ""
+
+
+def test_history_drawer_filter_pills_and_escape_close(qtbot) -> None:
+    drawer = HistoryDrawer(theme=GlassTheme.DARK)
+    qtbot.addWidget(drawer)
+
+    pin = PinRecord(
+        id="pin-1",
+        session_id="s-1",
+        visual_note_id="vn-1",
+        label="LTspice · RC_Filter.asc",
+        active=True,
+        created_at=1000,
+    )
+    drawer.set_items(
+        messages=[{"id": "m-1", "role": "assistant", "app_name": "LTspice", "content": "Cutoff 33.9 Hz"}],
+        pins=[pin],
+        notes={},
+    )
+    drawer.show()
+
+    # All mode shows both pin card and message card
+    assert drawer._list_layout.count() == 3  # 2 cards + 1 trailing stretch
+
+    qtbot.mouseClick(drawer.filter_pinned_btn, Qt.MouseButton.LeftButton)
+    assert drawer._filter_mode == "pinned"
+    assert drawer._list_layout.count() == 2  # 1 pin card + 1 trailing stretch
+
+    qtbot.mouseClick(drawer.filter_all_btn, Qt.MouseButton.LeftButton)
+    assert drawer._filter_mode == "all"
+    assert drawer._list_layout.count() == 3
+
+    with qtbot.waitSignal(drawer.closed, timeout=1000):
+        qtbot.keyClick(drawer, Qt.Key.Key_Escape)
+    assert not drawer.isVisible()
+
+
+def test_orb_hover_lift_and_state_aware_halos(qtbot) -> None:
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QEnterEvent
+    from ima.ui.mascot_assets import CORAL_PUNCH, ELECTRIC_CYAN, SUNSHINE_GOLD
+
+    orb = OrbWindow(settings=ImaSettings(gateway_url="https://example.trycloudflare.com"))
+    qtbot.addWidget(orb)
+
+    orb.enterEvent(QEnterEvent(QPointF(68.0, 68.0), QPointF(68.0, 68.0), QPointF(68.0, 68.0)))
+    assert orb._hovered is True
+    assert orb._scale_spring.target > 1.0
+
+    orb.leaveEvent(QEvent(QEvent.Type.Leave))
+    assert orb._hovered is False
+    assert orb._scale_spring.target == 1.0
+
+    orb.set_state(ImaState.LISTENING)
+    assert orb._ring_color().rgb() & 0xFFFFFF == QColor(CORAL_PUNCH).rgb() & 0xFFFFFF
+
+    orb.set_state(ImaState.THINKING)
+    assert orb._ring_color().rgb() & 0xFFFFFF == QColor(ELECTRIC_CYAN).rgb() & 0xFFFFFF
+
+    orb.set_state(ImaState.SAFETY_GATE)
+    assert orb._ring_color().rgb() & 0xFFFFFF == QColor(SUNSHINE_GOLD).rgb() & 0xFFFFFF
+
+
+def test_refined_porcelain_and_obsidian_palettes(qtbot) -> None:
+    from ima.ui.mascot_assets import get_palette
+
+    light = get_palette(GlassTheme.LIGHT)
+    dark = get_palette(GlassTheme.DARK)
+
+    assert light.card_bg == QColor("#FFFFFF")
+    assert dark.card_bg == QColor("#18191C")
+    assert light.cyan_ink == "#0284C7"
+    assert dark.cyan_ink == "#38BDF8"
+
+
+def test_orb_fluid_animations_and_discoverability_tooltip(qtbot) -> None:
+    orb = OrbWindow(settings=ImaSettings(gateway_url="https://example.trycloudflare.com"))
+    qtbot.addWidget(orb)
+    orb.set_reduced_motion(False)
+
+    assert "Click to chat" in orb.toolTip()
+    assert "Double-click to talk" in orb.toolTip()
+    assert "Right-click" in orb.toolTip()
+
+    y0 = orb.y()
+    phase0 = orb._breath_phase
+    angle0 = orb._orbit_angle
+    orb._last_anim_tick -= 0.016
+    orb._on_breath_tick()
+    assert orb._breath_phase != phase0
+    assert orb._orbit_angle != angle0
+    assert orb.y() == y0  # Zero vertical bobbing
+
+    # Emotion transition cross-fades cleanly
+    orb.set_expression(MascotExpression.HAPPY)
+    assert orb._expr_blend == 0.0
+    assert orb._prev_pixmap is not None
+    orb._last_anim_tick -= 0.05
+    orb._on_breath_tick()
+    assert 0.0 < orb._expr_blend <= 1.0
+
+    # Periodic natural blink renders cleanly
+    orb._trigger_blink()
+    assert orb._is_blinking is True
+    assert not orb.grab().isNull()
+    orb._on_blink_end()
+    assert orb._is_blinking is False
+
+    for st in (
+        ImaState.IDLE,
+        ImaState.THINKING,
+        ImaState.ANSWERING,
+        ImaState.LISTENING,
+        ImaState.SAFETY_GATE,
+    ):
+        orb.set_state(st)
+        pix = orb.grab()
+        assert not pix.isNull()
+
+
+def test_orb_double_click_and_hud_open_chat_mic_button(qtbot) -> None:
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QMouseEvent
+
+    orb = OrbWindow(settings=ImaSettings(gateway_url="https://example.trycloudflare.com"))
+    qtbot.addWidget(orb)
+
+    single_clicks: list[int] = []
+    orb.clicked.connect(lambda: single_clicks.append(1))
+
+    local_pt = QPointF(68.0, 68.0)
+    with qtbot.waitSignal(orb.double_clicked, timeout=1000):
+        orb.mouseDoubleClickEvent(
+            QMouseEvent(
+                QMouseEvent.Type.MouseButtonDblClick,
+                local_pt,
+                local_pt,
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+        )
+    orb.mouseReleaseEvent(
+        QMouseEvent(
+            QMouseEvent.Type.MouseButtonRelease,
+            local_pt,
+            local_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+    )
+    assert single_clicks == []
+
+    hud = HudWindow(theme=GlassTheme.LIGHT)
+    qtbot.addWidget(hud)
+    hud.open_chat(anchor_center=QPoint(1000, 600))
+    assert hud.is_chat_mode()
+    assert hud.mic_btn.isVisible()
+
+    with qtbot.waitSignal(hud.voice_requested, timeout=1000):
+        qtbot.mouseClick(hud.mic_btn, Qt.MouseButton.LeftButton)
+
+    hud.show_listening("Listening…", anchor_center=QPoint(1000, 600))
+    assert not hud.is_chat_mode()
+    with qtbot.waitSignal(hud.chat_requested, timeout=1000):
+        qtbot.mouseClick(hud.switch_to_chat_btn, Qt.MouseButton.LeftButton)
+
+
+def test_hud_voice_button_clear_muted_state_and_reveal(qtbot) -> None:
+    hud = HudWindow(theme=GlassTheme.LIGHT)
+    qtbot.addWidget(hud)
+    hud.set_reduced_motion(False)
+
+    assert "Voice On" in hud.mute_btn.toolTip()
+    hud.mute_btn.set_muted(True)
+    assert "Voice Muted" in hud.mute_btn.toolTip()
+    assert not hud.mute_btn.grab().isNull()
+
+    hud.mute_btn.set_muted(False)
+    assert "Voice On" in hud.mute_btn.toolTip()
+    assert not hud.mute_btn.grab().isNull()
+
+    hud.show_reply(AssistantReply(text="Refined HUD preview.", spoken_text=""), anchor_center=QPoint(1000, 600))
+    assert hud.isVisible()
+    hud.hide_animated()
+    assert not hud.isVisible()
+
+
+def test_hud_distinguishes_listening_and_thinking_capsule_states(qtbot) -> None:
+    hud = HudWindow(theme=GlassTheme.DARK)
+    qtbot.addWidget(hud)
+
+    # Sound toggle lives in the top-left Q&A header; no mini mascot or "IMA" brand label
+    assert hud.mute_btn.parent() is hud._qa_page
+    assert not hasattr(hud, "_qa_mascot")
+    assert not hasattr(hud, "_brand_label")
+    assert not hasattr(hud, "_listen_mascot")
+
+    hud.show_listening("Listening…", anchor_center=QPoint(1000, 600))
+    assert hud.capsule_mode == "listening"
+    assert hud.status_badge.text() == "Listening"
+    assert hud.switch_to_chat_btn.isVisible()
+    assert hud.transcript_label.text() == "Speak now…"
+
+    hud.show_thinking("Thinking…", anchor_center=QPoint(1000, 600))
+    assert hud.capsule_mode == "thinking"
+    assert hud.status_badge.text() == "Thinking"
+    assert not hud.switch_to_chat_btn.isVisible()
+    assert hud.transcript_label.text() == ""
+
+    hud.show_thinking("Transcribing…", anchor_center=QPoint(1000, 600))
+    assert hud.capsule_mode == "thinking"
+    assert hud.status_badge.text() == "Thinking"
+    assert hud.transcript_label.text() == "Transcribing…"
+
+    hud.show_thinking("Thinking…", detail="Where is my R1 resistor?", anchor_center=QPoint(1000, 600))
+    assert hud.capsule_mode == "thinking"
+    assert hud.status_badge.text() == "Thinking"
+    assert "Where is my R1 resistor?" in hud.transcript_label.text()
+
+    hud.hide_animated()
+    assert not hud.isVisible()

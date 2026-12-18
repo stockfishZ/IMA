@@ -1,101 +1,112 @@
-# IMA — private, screen-aware desktop companion
+# IMA — Screen-Aware Voice Sidekick for Builders & Engineers
 
-IMA is a Windows 11 desktop AI companion for electrical-engineering and coding work. Summon it, and it looks at your **focused window** (LTspice, DigiKey, VS Code, a datasheet…), listens to your question, answers out loud with a short summary, and keeps the full Markdown answer in a floating glass HUD.
-
-All heavy lifting (vision-language model + speech-to-text) runs on **your Google AI Pro Colab GPU**; your laptop only runs the UI, wake word, privacy guard, memory and safety gate.
+**IMA** is a fast, privacy-first Windows 11 desktop AI companion built for engineering, hardware design, and coding workflows. Summon it with `"Hey IMA"` or `Alt+Space`, and it sees your **focused window** (LTspice, KiCad, VS Code, datasheets, terminals), points right to the exact button or schematic part on screen, thinks out loud in a calm conversational voice, and keeps code, netlists, and actions inside a crisp floating Antigravity-style HUD.
 
 ```text
-Windows laptop (PySide6 orb, memory, safety) ──HTTPS + Bearer──▶ Colab GPU (FastAPI ▸ vLLM + faster-whisper)
+Windows 11 Desktop (PySide6 Orb/HUD · Guide Overlay · Privacy Shield · 3-Layer Memory)
+   ├──▶ Voice In:  Sherpa-ONNX ("Hey IMA") / Alt+Space · VAD Noise Escape · Instant Local Commands (~1 ms)
+   ├──▶ Brain:     Gemini Cloud  |  OpenAI-Compatible (Groq / OpenRouter / Ollama)  |  Colab GPU Gateway
+   └──▶ Voice Out: Kyutai Pocket TTS (CPU) · Kokoro-82M (ONNX) · Edge TTS (Free Cloud) · Gemini TTS · SAPI
 ```
 
-Full design: [PSD.md](PSD.md) · Build plan: [docs/plans/2026-12-12-ima-v1-plan.md](docs/plans/2026-12-12-ima-v1-plan.md)
+---
 
-## Quickstart
+## Why IMA Feels Different
 
-### 1. Laptop (Windows 11, Python 3.11+)
+- **Pixel-Exact Guide Mode:** Ask *"Where is the component button?"* or *"Point out R1"* and IMA draws live screen callouts using Windows UIA/MSAA accessibility trees (`element_id`), tight normalized `box_2d` grounding, and 2× native `inspect_region` crop zoom.
+- **Zero-GPU, Human-Sounding Voice Stack:** Switch voice engines and audition voices live from **Tray → Settings… → Preview** without restarting:
+  - **Kyutai Pocket TTS (Default, CPU):** Streaming generative speech (~170–315 ms first-audio latency on CPU, 0% GPU, 0 API quota).
+  - **Kokoro-82M (CPU ONNX):** Pre-warmed at startup with per-sentence emotional voice blending and breath pacing.
+  - **Edge TTS (Free Cloud):** Unlimited free cloud neural voice when you want 0% local CPU/GPU load.
+  - **Gemini TTS (Opt-In):** Native expressive PCM audio when explicitly selected (`gemini` provider).
+  - **Instant `<20 ms` Barge-In:** Tap the orb, press `Esc`, or speak to cut audio mid-word.
+- **Fast Local Escape Hatches:** Say *"stop"*, *"shut up"*, *"mute"*, *"copy"*, or *"new chat"* and `InstantCommandRouter` handles it locally in ~1 ms without burning a single LLM token.
+- **Flexible AI Backends (Cloud, Local, or Colab GPU):** Run with a direct Gemini API key (`gemini-3.5-flash-lite`), any OpenAI-compatible server (Groq, OpenRouter, Ollama / `llama.cpp`), or your own Google Colab `L4`/`A100` gateway (`vLLM` + `faster-whisper`).
+- **3-Layer Local Memory (`SQLite` + `FTS5`):**
+  1. **Hot Window:** Last 8 text turns + raw images for only the latest 2 screenshots.
+  2. **Visual Notes:** Older captures compress into ~60-token structured summaries while raw images stay archived locally.
+  3. **Pinned Context + Full-Text Search:** Pin key schematics or docs across app switches and search prior sessions instantly.
+- **Ask-Every-Time Safety:** Captures happen only on summon. Pasting text, running shell commands, writing files, or opening URLs blocks behind a native approval sheet until you press `Enter`. Privacy Shield blocks password managers, incognito windows, `.env` titles, and fail-closed egress + secret redaction protect your credentials. Press `F12` anytime as an instant hardware kill switch.
+
+---
+
+## Quickstart (Windows 11)
+
+### 1. Install & Launch
 
 ```powershell
-cd D:\Project\IMA
+git clone https://github.com/stockfishZ/IMA.git
+cd IMA
 uv venv .venv --python 3.11
-uv pip install -e ".[dev]"          # add ".[voice]" for openWakeWord + Kokoro/Piper TTS
-.\.venv\Scripts\python.exe -m pytest   # optional: run the full test suite
+uv pip install -e ".[dev]"
+uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+uv pip install pocket-tts "tokenizers<1.0"
+.\.venv\Scripts\ima.exe
 ```
 
-Launch with `uv run ima` (or `.\.venv\Scripts\ima.exe`). Without the optional voice extras IMA falls back to the `Alt+Space` hotkey and Windows SAPI speech.
-
-### 2. Colab Pro GPU gateway
-
-1. Open [`colab/ima_colab_gateway.ipynb`](colab/ima_colab_gateway.ipynb) in Google Colab (upload it, or open it from your Drive/GitHub).
-2. **Runtime ▸ Change runtime type ▸ GPU** — pick **L4** (daily driver) or **A100** (max brainpower).
-3. **Runtime ▸ Run all.** The notebook auto-detects the GPU and installs/starts everything:
-
-   | GPU | Default model | Context |
-   | :--- | :--- | :--- |
-   | L4 24 GB | `Qwen/Qwen2.5-VL-7B-Instruct` | 24k |
-   | A100 40 GB | `Qwen/Qwen2.5-VL-32B-Instruct-AWQ` | 32k |
-   | A100 80 GB | `Qwen/Qwen2.5-VL-32B-Instruct` | 24k |
-
-   Want a different or abliterated checkpoint? Set the one-line `MODEL_ID = "user/some-vl-model"` in the Settings cell. Tunnel defaults to `cloudflared` (no account); switch to `ngrok` with your auth token if you prefer.
-4. The last cell prints a **Tunnel URL** and a fresh **256-bit Bearer Token**.
-
-### 3. Connect
-
-Tray icon ▸ **Connect Colab** ▸ paste the URL and token (or set `IMA_GATEWAY_URL` / `IMA_GATEWAY_TOKEN`). The orb's cyan pip turns on when `/health` succeeds. IMA polls every 30 s and reminds you to disconnect after 20 idle minutes so Compute Units are not burned overnight — run the notebook's **Shutdown** cell when you are done.
-
-## Using IMA
-
-| Key / action | What it does |
-| :--- | :--- |
-| `Alt+Space` (or say "Hey IMA") | Summon: capture the focused window (after the privacy check) and start listening |
-| Click / tap the orb | Same as summon; tap while it speaks to interrupt |
-| `Enter` / `Esc` on a safety sheet | Approve / cancel the proposed action |
-| `F12` | **Kill switch** — instantly cancels streaming, speech, running commands and pending approvals |
-| Pin icon | Keep the current screen as a pinned note across app switches |
-
-Ask things like *"What does bumping R2 to 47k do to the cutoff?"* in LTspice, then click **Paste into LTspice →** to drop the suggested `.param R2=47k` in.
-
-## 3-layer memory (local SQLite, `data/ima.db`)
-
-Long multi-app sessions stay within a ~3k–8k-token prompt instead of exhausting GPU VRAM:
-
-1. **Hot window** — the last 8 turns plus raw images for only the latest 2 screenshots.
-2. **Visual Notes** — older screenshots are compressed to ~60-token summaries (app, window, part values); the raw image stays archived on disk.
-3. **Pins + FTS5** — pinned screens are injected at the top of the prompt and survive restarts; full-text search covers the whole history.
-
-## Safety: Ask Every Time
-
-The model never executes anything. Every side effect goes through deterministic local Python, not model self-policing.
-
-- **Read on summon only.** Capture happens when you call IMA, never in the background.
-- **Every write/act asks first.** Pasting text, running a shell command, opening a URL or copying to the clipboard blocks behind a sheet showing the exact target window and payload until you press `Enter`. `Esc` cancels.
-- **Wrong-window protection.** Before a paste, IMA re-verifies the target window handle and process, aborts if it changed, and restores your previous clipboard.
-- **Hard blocks (cannot be approved).** Elevated shells, `C:\Windows\`, registry writes, disk tools, `.ssh`, browser credential stores, `.env`, recursive deletes outside allowlisted roots, and pipe-to-shell downloads.
-- **Privacy Shield.** Password managers, UAC prompts, private/incognito windows and titles like `.env` or `password` are never captured; nothing leaves your laptop.
-- **Audit log.** Every proposal, approval, block and result is written to SQLite and `data/logs/audit.jsonl`.
-- **Authenticated transport.** The gateway demands `Authorization: Bearer <token>` on every endpoint (constant-time comparison); the token is new each Colab session. Use HTTPS tunnels only (plain HTTP is accepted solely for `127.0.0.1` dev).
-
-## Gateway API
-
-| Endpoint | Purpose |
-| :--- | :--- |
-| `GET /health` | `{status, gpu, vram_free_mb, vlm_model, stt_model, context_limit}` |
-| `POST /v1/audio/transcriptions` | Multipart 16 kHz mono WAV (`file`, `language`, `prompt`) → `{text, duration_ms}` via `faster-whisper large-v3-turbo` |
-| `POST /v1/chat/completions` | OpenAI-compatible multimodal chat, streaming SSE or JSON, proxied to vLLM/Ollama |
-
-Smoke-test the gateway locally (no GPU needed):
+Run the test suite anytime:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pytest colab/test_gateway.py -v
+.\.venv\Scripts\python.exe -m pytest -q tests colab/test_gateway.py
 ```
 
-To point the gateway at Ollama instead of vLLM, start it with `--vlm-base-url http://127.0.0.1:11434/v1 --vlm-model <ollama-model>`.
+### 2. Configure Backend & Voice
 
-## Project layout
+Right-click the **IMA** icon in the Windows system tray and open **Settings…**:
+
+- **AI Backend:** Choose **Auto**, **Gemini Cloud**, **OpenAI-Compatible** (Groq, OpenRouter, local Ollama), or **Colab Gateway**.
+- **Voice Engine & Pocket Voice:** Pick `Auto (Pocket TTS → Kokoro)`, `Pocket TTS (CPU)`, `Kokoro (CPU)`, `Edge TTS (Free Cloud)`, `Gemini TTS`, or `Local Only`, pick a voice (`Alba`, `Marius`, `Javert`, `Jean`, `Fantine`, `Cosette`, `Eponine`, `Azelma`), and click **Preview** to hear it live.
+
+### 3. Optional: Colab Pro GPU Gateway
+
+If you prefer self-hosting a Vision-Language Model + `faster-whisper` on Colab instead of a cloud API key:
+
+1. Open [`colab/ima_colab_gateway.ipynb`](colab/ima_colab_gateway.ipynb) in Google Colab (**L4** or **A100** GPU).
+2. Run all cells — the gateway prints a Cloudflare/ngrok Tunnel URL and a fresh 256-bit Bearer token (plus optional Google Drive auto-sync).
+3. Paste them in **Settings…** or let IMA auto-sync from Google Drive.
+
+---
+
+## Controls & Shortcuts
+
+| Action / Shortcut | What it does |
+| :--- | :--- |
+| `"Hey IMA"` or `Alt+Space` | Summon IMA, capture the focused window (after Privacy Shield), and listen |
+| Click orb (idle / speaking) | Summon IMA, or immediately interrupt speech (`<20 ms` barge-in) |
+| `Enter` / `Esc` | Approve or cancel the active Safety Sheet action |
+| `F12` | Global Kill Switch — aborts speech, streaming generation, and pending actions |
+| Pin icon (HUD) | Pin the current screen note across app switches |
+| Tray → **Settings…** | Live backend, Drive sync, voice engine/voice preview, theme, and privacy controls |
+
+---
+
+## Roadmap
+
+- **DeepSeek API Compatibility:** First-class DeepSeek provider preset and routing cleanly integrated into **Settings…**.
+- **Optional Local GPU Presets:** One-click Ollama / `llama-server` presets (`Qwen3-VL-4B` / `Qwen2.5-VL-7B`) for running fully offline on 6 GB+ laptop GPUs.
+
+---
+
+## Acknowledgments & Open-Source Inspiration
+
+IMA builds upon and integrates several outstanding open-source projects — huge respect to their authors and maintainers:
+
+- **[walidboulanouar/freefall](https://github.com/walidboulanouar/freefall)** *(MIT License)* — Inspired and provided the foundation for IMA's Guide Mode screen annotation overlay & grammar, ~1 ms instant local command fast-path, VAD background-noise escape, secret redaction & fail-closed egress policy, single-instance lock, turn latency telemetry clock, and visual change gating.
+- **[kyutai-labs/pocket-tts](https://github.com/kyutai-labs/pocket-tts)** — Real-time, CPU-friendly generative streaming TTS behind IMA's default conversational voice.
+- **[hexgrad/kokoro](https://github.com/hexgrad/kokoro)** & **[thewh1teagle/kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx)** *(Apache 2.0 / MIT)* — Ultra-lightweight 82M local neural voice model powering IMA's offline ONNX fallback.
+- **[rany2/edge-tts](https://github.com/rany2/edge-tts)** — Zero-CPU free cloud neural voice option.
+- **[k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)** — Local offline keyword spotting for `"Hey IMA"` wake-word detection.
+- **[SYSTRAN/faster-whisper](https://github.com/SYSTRAN/faster-whisper)** & **[vllm-project/vllm](https://github.com/vllm-project/vllm)** — Fast speech-to-text and Vision-Language serving on the Colab GPU gateway.
+
+---
+
+## Project Layout
 
 ```text
-ima/        desktop client (ui, audio, vision, memory, actions, client)
-colab/      gateway_server.py, ima_colab_gateway.ipynb, test_gateway.py
-tests/      unit + UI tests
-design/     approved visual design assets
-data/       local runtime store (gitignored)
+ima/        Desktop app (ui, audio, vision, memory, actions, security, telemetry, client)
+colab/      FastAPI GPU gateway (gateway_server.py, ima_colab_gateway.ipynb, tests)
+tests/      Unit and PySide6 UI test suite
+design/     App icon and design assets
+docs/       Design specs and architecture notes
+data/       Local runtime store (SQLite, logs, models — gitignored)
 ```

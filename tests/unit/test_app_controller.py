@@ -723,3 +723,679 @@ async def test_offline_orb_click_opens_settings_and_wake_thread_marshals(qtbot, 
     finally:
         await controller.aclose()
 
+
+async def test_submit_prompt_stores_vlm_visual_note_and_offline_orb_opens_settings(qtbot, tmp_path: Path) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            sse = _sse_payload(
+                [{"choices": [{"delta": {"content": "R2=47k sets the RC pole with C1=100nF on LM2596."}}]}]
+            )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+        return httpx.Response(502)
+
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        reply = await controller.submit_prompt("Check this circuit", capture_screen=True)
+        assert reply is not None
+        assert controller._last_user_message_id is not None
+        note = controller.store.get_visual_note_for_message(controller._last_user_message_id)
+        assert note is not None
+        assert note.entities.get("R2") == "47k"
+        assert "LM2596" in note.entities.values()
+
+        # Simulate tunnel disconnect while gateway_client still exists -> orb click opens settings
+        controller._handle_gateway_disconnect("tunnel lost")
+        assert controller.gateway_client is not None
+        assert not controller.orb.gpu_connected
+        controller.orb.clicked.emit()
+        assert controller.tray.settings_dialog.isVisible()
+    finally:
+        await controller.aclose()
+        await controller.aclose()  # idempotent shutdown
+
+
+async def test_settings_env_precedence_and_corrupt_json_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ima.config import save_settings
+
+    cfg_path = tmp_path / "settings.json"
+    save_settings(ImaSettings(gateway_url="", gateway_token=""), cfg_path)
+    monkeypatch.setenv("IMA_GATEWAY_URL", "https://env-override.trycloudflare.com")
+    loaded = load_settings(cfg_path)
+    assert loaded.gateway_url == "https://env-override.trycloudflare.com"
+
+    cfg_path.write_text("{corrupt json", encoding="utf-8")
+    fallback = load_settings(cfg_path)
+    assert isinstance(fallback, ImaSettings)
+
+
+async def test_approved_shell_command_runs_async_and_displays_output(qtbot, tmp_path: Path) -> None:
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(lambda req: httpx.Response(200)),
+    )
+    try:
+        prop = ActionProposal(
+            id="sh-1",
+            action_type=ActionType.RUN_SHELL_COMMAND,
+            tier=PermissionTier.STATE_CHANGING,
+            payload="Write-Output ima-async-ok",
+            label="Echo ok",
+            working_dir=str(tmp_path),
+            requires_approval=True,
+        )
+        controller.handle_action_request(prop)
+        assert controller.safety_sheet.isVisible()
+        qtbot.keyClick(controller.safety_sheet, Qt.Key.Key_Return)
+        for _ in range(250):
+            if "ima-async-ok" in controller.hud.answer_label.text():
+                break
+            await asyncio.sleep(0.02)
+        assert "ima-async-ok" in controller.hud.answer_label.text()
+        assert controller.orb.expression == MascotExpression.WINK
+    finally:
+        await controller.aclose()
+
+
+async def test_gateway_sync_file_auto_connects_and_launch_colab_opens_url(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync_file = tmp_path / "gateway_endpoint.json"
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        gateway_url="",
+        token="",
+        transport=httpx.MockTransport(lambda req: httpx.Response(200)),
+    )
+    try:
+        controller.settings.gateway_sync_file = str(sync_file)
+        controller.settings.colab_notebook_url = "https://colab.research.google.com/drive/1XLUoNWwE3na4WVX6eUyjPgiu5LPenURA"
+        sync_file.write_text(
+            json.dumps(
+                {
+                    "gateway_url": "https://synced-host.ngrok-free.app",
+                    "gateway_token": "synced-token-256",
+                    "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct-AWQ",
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert controller.check_gateway_sync_file() is True
+        assert controller.settings.gateway_url == "https://synced-host.ngrok-free.app"
+        assert controller.settings.gateway_token == "synced-token-256"
+        assert controller.settings.vlm_model == "Qwen/Qwen2.5-VL-7B-Instruct-AWQ"
+        assert controller.gateway_client is not None
+        # Repeated check with unchanged mtime is a no-op
+        assert controller.check_gateway_sync_file() is False
+
+        opened: list[str] = []
+        monkeypatch.setattr("ima.main.webbrowser.open", lambda u: opened.append(u) or True)
+        controller.tray.colab_launch_requested.emit()
+        assert opened == ["https://colab.research.google.com/drive/1XLUoNWwE3na4WVX6eUyjPgiu5LPenURA"]
+    finally:
+        await controller.aclose()
+
+
+async def test_hud_prompt_submitted_captures_active_screen(qtbot, tmp_path: Path) -> None:
+    """Submitting a prompt in HUD quick-chat captures and attaches the active desktop screen."""
+    seen_has_image = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal seen_has_image
+        if request.url.path == "/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_has_image = any(
+                isinstance(m.get("content"), list)
+                and any(p.get("type") == "image_url" for p in m["content"])
+                for m in body["messages"]
+            )
+            sse = _sse_payload([{"choices": [{"delta": {"content": "I see LTspice open."}}]}])
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+        return httpx.Response(404)
+
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        controller.hud.prompt_submitted.emit("What is on my screen?")
+        task = controller._active_turn_task
+        assert task is not None
+        reply = await asyncio.wait_for(task, timeout=2.0)
+        assert reply is not None
+        assert seen_has_image is True
+        rows = _audit_rows(controller.store)
+        assert any(r["decision"] == "auto_read" and r["target_app"] == "XVIIx64.exe" for r in rows)
+    finally:
+        await controller.aclose()
+
+
+async def test_stt_http_500_does_not_mark_gateway_offline(qtbot, tmp_path: Path) -> None:
+    """Server-side HTTP 500 from /v1/audio/transcriptions keeps the tunnel connected and orb IDLE."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/audio/transcriptions":
+            return httpx.Response(
+                500,
+                json={"detail": "Transcription failed: Library libcublas.so.12 is not found or cannot be loaded"},
+            )
+        return httpx.Response(404)
+
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        reply = await controller.handle_voice_turn(source="orb")
+        assert reply is None
+        assert controller.orb.gpu_connected is True
+        assert controller.orb.state == ImaState.IDLE
+        assert controller.orb.expression == MascotExpression.CONFUSED
+        hud_text = controller.hud.answer_label.text()
+        assert "libcublas.so.12" in hud_text
+        assert "disconnected" not in hud_text.lower()
+    finally:
+        await controller.aclose()
+
+
+async def test_agentic_read_file_tool_loop_feeds_contents_back_to_vlm(qtbot, tmp_path: Path) -> None:
+    """Round-1 read_file tool call auto-executes locally and feeds real contents into Round-2 VLM answer."""
+    sample = tmp_path / "main.c"
+    sample.write_text("struct Node { int val; struct Node *next; };\n", encoding="utf-8")
+
+    rounds: list[list[dict[str, Any]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            rounds.append(body["messages"])
+            if len(rounds) == 1:
+                sse = _sse_payload(
+                    [
+                        {
+                            "choices": [
+                                {
+                                    "delta": {
+                                        "tool_calls": [
+                                            {
+                                                "index": 0,
+                                                "id": "call_read_1",
+                                                "function": {
+                                                    "name": "read_file",
+                                                    "arguments": json.dumps({"path": str(sample)}),
+                                                },
+                                            }
+                                        ]
+                                    },
+                                    "finish_reason": "tool_calls",
+                                }
+                            ]
+                        }
+                    ]
+                )
+            else:
+                sse = _sse_payload(
+                    [{"choices": [{"delta": {"content": "Your main.c defines a singly-linked struct Node!"}}]}]
+                )
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+        return httpx.Response(404)
+
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        reply = await controller.submit_prompt("Read my main.c and tell me the struct", capture_screen=False)
+        assert reply is not None
+        assert len(rounds) == 2
+        tool_msgs = [m for m in rounds[1] if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        assert "struct Node { int val;" in tool_msgs[0]["content"]
+        assert "struct Node" in controller.hud.answer_label.text()
+    finally:
+        await controller.aclose()
+
+
+async def test_drive_sync_recovers_from_partial_write_and_reconnects_offline_static_endpoint(
+    qtbot, tmp_path: Path
+) -> None:
+    """Partial/empty sync JSON does not poison mtime; valid sync updates UI; offline touch triggers poll."""
+    sync_file = tmp_path / "gateway_endpoint.json"
+    health_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal health_calls
+        if request.url.path == "/health":
+            health_calls += 1
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "gpu": "Tesla T4",
+                    "vram_free_mb": 12000,
+                    "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct-AWQ",
+                    "stt_model": "large-v3-turbo",
+                    "context_limit": 8192,
+                },
+            )
+        return httpx.Response(404)
+
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        gateway_url="",
+        token="",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        controller.settings.gateway_sync_file = str(sync_file)
+
+        # Partial/corrupt JSON written mid-sync must NOT cache mtime
+        sync_file.write_text('{"gateway_url": ""', encoding="utf-8")
+        assert controller.check_gateway_sync_file() is False
+        assert controller._sync_file_mtime_ns is None
+
+        # Valid write connects immediately and refreshes SettingsDialog fields
+        payload = {
+            "gateway_url": "https://synced-live.trycloudflare.com",
+            "gateway_token": "synced-tok-256",
+            "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct-AWQ",
+        }
+        sync_file.write_text(json.dumps(payload), encoding="utf-8")
+        assert controller.check_gateway_sync_file() is True
+        assert controller.settings.gateway_url == "https://synced-live.trycloudflare.com"
+        assert controller.tray.settings_dialog.url_input.text() == "https://synced-live.trycloudflare.com"
+        assert controller.tray.settings_dialog.token_input.text() == "synced-tok-256"
+
+        # Simulate offline state with unchanged static URL/token -> force check triggers poll_once
+        mock_gw = GatewayClient(controller.settings, transport=httpx.MockTransport(handler))
+        await controller.gateway_client.aclose()  # type: ignore[union-attr]
+        controller.gateway_client = mock_gw
+        controller.session_monitor.set_client(mock_gw)
+        controller.orb.set_gpu_connected(False)
+        before_polls = health_calls
+        assert controller.check_gateway_sync_file(force=True) is True
+        for _ in range(50):
+            if health_calls > before_polls:
+                break
+            await asyncio.sleep(0.01)
+        assert health_calls > before_polls
+        assert controller.orb.gpu_connected is True
+    finally:
+        await controller.aclose()
+
+
+def test_windows_autostart_helper_creates_and_removes_vbs_launcher(tmp_path: Path) -> None:
+    from ima.config import is_windows_autostart_enabled, set_windows_autostart
+
+    launcher = tmp_path / "Startup" / "IMA.vbs"
+    pyw = tmp_path / ".venv" / "Scripts" / "pythonw.exe"
+    pyw.parent.mkdir(parents=True)
+    pyw.write_bytes(b"")
+
+    assert is_windows_autostart_enabled(launcher_path=launcher) is False
+    assert set_windows_autostart(True, project_root=tmp_path, pythonw_exe=pyw, launcher_path=launcher) is True
+    assert is_windows_autostart_enabled(launcher_path=launcher) is True
+    vbs = launcher.read_text(encoding="utf-8")
+    assert "-m ima.main" in vbs
+    assert str(pyw) in vbs
+
+    assert set_windows_autostart(False, launcher_path=launcher) is False
+    assert is_windows_autostart_enabled(launcher_path=launcher) is False
+
+
+async def test_capture_screen_safe_temporarily_excludes_visible_ima_windows(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Visible IMA surfaces stay screenshot-able normally and are excluded only during IMA's own capture."""
+    calls: list[tuple[int, bool]] = []
+    monkeypatch.setattr("ima.main.exclude_window_from_capture", lambda hwnd, excluded=True: calls.append((hwnd, excluded)) or True)
+
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200)),
+    )
+    try:
+        assert controller.guide_overlay.exclude_from_capture_enabled is False
+        controller.orb.show()
+        controller.guide_overlay.show_annotations(
+            [{"kind": "point", "x": 500, "y": 500, "label": "Look"}],
+            target_rect=(100, 100, 800, 600),
+            dpi_scale=1.0,
+        )
+        QApplication.processEvents()
+        capture, blocked = await controller._capture_screen_safe()
+        assert capture is not None and blocked is False
+        orb_hwnd = int(controller.orb.winId())
+        guide_hwnd = int(controller.guide_overlay.winId())
+        assert (orb_hwnd, True) in calls
+        assert (orb_hwnd, False) in calls
+        assert calls.index((orb_hwnd, True)) < calls.index((orb_hwnd, False))
+        assert (guide_hwnd, True) in calls
+        assert (guide_hwnd, False) in calls
+        assert calls.index((guide_hwnd, True)) < calls.index((guide_hwnd, False))
+    finally:
+        await controller.aclose()
+
+
+def test_capture_foreground_clamps_maximized_window_rect(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+    from ima.config import ImaSettings
+    from ima.vision.capture import ScreenCapturer
+    from ima.vision.privacy_guard import PrivacyGuard
+
+    class _FakeShot:
+        size = (1920, 1020)
+        bgra = b"\x20\x30\x40\xff" * (1920 * 1020)
+
+    class _FakeMSS:
+        monitors = [{"left": 0, "top": 0, "width": 1920, "height": 1080}]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def grab(self, region):
+            assert region == {"left": 0, "top": 0, "width": 1920, "height": 1020}
+            return _FakeShot()
+
+    monkeypatch.setitem(sys.modules, "mss", types.SimpleNamespace(mss=lambda: _FakeMSS()))
+    settings = ImaSettings(project_root=tmp_path, data_dir=tmp_path / "data")
+    guard = PrivacyGuard(settings)
+    win = WindowInfo(hwnd=999, process_name="XVIIx64.exe", title="LTspice", rect=(-8, -8, 1928, 1020))
+    capturer = ScreenCapturer(settings, guard, window_provider=lambda: win)
+    res = capturer.capture_foreground(save=False)
+    assert res.window_rect == (0, 0, 1920, 1020)
+
+
+def test_should_attach_screen_skips_casual_chat_and_keeps_work_prompts() -> None:
+    from ima.main import _should_attach_screen
+
+    for casual in (
+        "Hello!",
+        "Hey IMA",
+        "Tell me a joke",
+        "On a scale of 1 to 10, how smart are you?",
+        "Nevermind",
+        "Thanks!",
+    ):
+        assert _should_attach_screen(casual) is False, casual
+
+    for work in (
+        "What am I looking at?",
+        "Check this circuit",
+        "Read my main.c",
+        "What happens if I bump R2 to 47k?",
+        "Explain this error in VS Code",
+    ):
+        assert _should_attach_screen(work) is True, work
+
+
+async def test_new_chat_session_isolates_history_and_casual_chat_omits_screenshots(
+    qtbot, tmp_path: Path
+) -> None:
+    """Casual chat omits screen/archive images; start_new_session clears old prompt bias."""
+    seen_payloads: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_payloads.append(body)
+            sse = _sse_payload([{"choices": [{"delta": {"content": "Hey! What're we tackling today?"}}]}])
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse)
+        return httpx.Response(404)
+
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        # Turn 1: screen-aware question
+        await controller.submit_prompt("What is on my screen?", capture_screen=True)
+        assert any(
+            isinstance(m.get("content"), list)
+            and any(p.get("type") == "image_url" for p in m["content"])
+            for m in seen_payloads[0]["messages"]
+        )
+        assert seen_payloads[0]["temperature"] == 0.75
+        assert seen_payloads[0]["frequency_penalty"] == 0.3
+
+        # Turn 2: casual greeting -> must NOT attach screenshot or earlier screen image blocks
+        await controller.submit_prompt("Hello!", capture_screen=True)
+        assert not any(
+            isinstance(m.get("content"), list)
+            and any(p.get("type") == "image_url" for p in m["content"])
+            for m in seen_payloads[1]["messages"]
+        )
+
+        # Start new session -> prior messages are excluded
+        old_sid = controller.session_id
+        new_sid = controller.start_new_session()
+        assert new_sid != old_sid
+        await controller.submit_prompt("Check this circuit", capture_screen=True)
+        last_texts = [
+            m["content"] if isinstance(m["content"], str) else m["content"][0].get("text", "")
+            for m in seen_payloads[2]["messages"]
+            if m.get("role") != "system"
+        ]
+        assert not any("Hello!" in t for t in last_texts)
+    finally:
+        await controller.aclose()
+
+
+async def test_orb_click_opens_direct_chat_and_hud_mic_triggers_voice(
+    qtbot, tmp_path: Path
+) -> None:
+    """Single-clicking the connected mascot toggles direct chat; HUD mic triggers voice."""
+    recorder = FakeRecorder()
+    controller, _clip, _kb, _tts = _build_controller(
+        qtbot,
+        tmp_path,
+        recorder=recorder,
+        transport=httpx.MockTransport(lambda _req: httpx.Response(200)),
+    )
+    try:
+        assert not controller.hud.isVisible()
+        controller.orb.clicked.emit()
+        assert controller.hud.is_chat_mode()
+        assert recorder.calls == 0
+
+        # Clicking again hides the chat HUD cleanly
+        controller.orb.clicked.emit()
+        assert not controller.hud.isVisible()
+
+        # Re-open chat and click the mic button -> triggers voice wake
+        controller.open_chat_hud()
+        assert controller.hud.is_chat_mode()
+        seen_wake: list[str] = []
+        controller._on_wake_qt = seen_wake.append  # type: ignore[method-assign]
+        qtbot.mouseClick(controller.hud.mic_btn, Qt.MouseButton.LeftButton)
+        assert seen_wake == ["hud_mic"]
+    finally:
+        await controller.aclose()
+
+
+async def test_realtime_incremental_tts_starts_speaking_before_sse_stream_finishes(
+    qtbot, tmp_path: Path
+) -> None:
+    """IMA starts speaking chunk 1 mid-stream while the remaining answer is still generating."""
+    release_second_half = asyncio.Event()
+    first_chunk_delivered = asyncio.Event()
+
+    class StagedSseStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            first_half = [
+                {"choices": [{"delta": {"content": "Here is what I found in your workspace, "}}]},
+            ]
+            for item in first_half:
+                yield f"data: {json.dumps(item)}\n\n".encode("utf-8")
+            first_chunk_delivered.set()
+            await release_second_half.wait()
+            second_half = [
+                {"choices": [{"delta": {"content": "everything is wired up and ready to go now."}}]},
+            ]
+            for item in second_half:
+                yield f"data: {json.dumps(item)}\n\n".encode("utf-8")
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self) -> None:
+            pass
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=StagedSseStream(),
+            )
+        return httpx.Response(404)
+
+    controller, _clip, _kb, tts_backend = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        turn_task = asyncio.create_task(controller.submit_prompt("Check status", capture_screen=False))
+        await asyncio.wait_for(first_chunk_delivered.wait(), timeout=2.0)
+
+        # Wait until FakeTTSBackend receives chunk 1 WHILE SSE stream is still blocked on release_second_half
+        await asyncio.to_thread(tts_backend.started_event.wait, 2.0)
+        assert not turn_task.done()
+        assert tts_backend.spoken == ["Here is what I found in your workspace,"]
+
+        # Release remaining tokens -> chunk 2 speaks smoothly without repeating chunk 1
+        release_second_half.set()
+        reply = await asyncio.wait_for(turn_task, timeout=2.0)
+        assert reply is not None
+        if controller._tts_task is not None:
+            await asyncio.wait_for(controller._tts_task, timeout=2.0)
+
+        assert tts_backend.spoken == [
+            "Here is what I found in your workspace,",
+            "everything is wired up and ready to go now.",
+        ]
+    finally:
+        release_second_half.set()
+        await controller.aclose()
+
+
+async def test_mid_stream_gateway_error_aborts_active_speech_stream(
+    qtbot, tmp_path: Path
+) -> None:
+    """A mid-stream gateway error aborts the active progressive speech stream cleanly."""
+    slow_tts = FakeTTSBackend(hold_seconds=5.0)
+
+    class FailingMidStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            item = {"choices": [{"delta": {"content": "Starting to answer your question right now, "}}]}
+            yield f"data: {json.dumps(item)}\n\n".encode("utf-8")
+            # Ensure progressive TTS has actively started speaking chunk 1 before the mid-stream drop
+            await asyncio.to_thread(slow_tts.started_event.wait, 1.5)
+            yield f"data: {json.dumps({'error': {'message': 'upstream drop', 'type': 'server_error'}})}\n\n".encode("utf-8")
+
+        async def aclose(self) -> None:
+            pass
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                stream=FailingMidStream(),
+            )
+        return httpx.Response(404)
+
+    controller, _clip, _kb, _ = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(handler),
+        tts_backend=slow_tts,
+    )
+    try:
+        reply = await controller.submit_prompt("Tell me what happened", capture_screen=False)
+        assert reply is None
+        if controller._tts_task is not None:
+            await asyncio.wait_for(controller._tts_task, timeout=1.5)
+        assert slow_tts.interrupted is True
+    finally:
+        await controller.aclose()
+
+
+async def test_settings_dialog_shows_live_530_diagnostic_with_sync_age_and_guards_bad_notebook_url(
+    qtbot, tmp_path: Path, monkeypatch
+) -> None:
+    """530 health failure surfaces actionable diagnostic + sync age and clears upon reconnect."""
+    sync_file = tmp_path / "gateway_endpoint.json"
+    sync_file.write_text(
+        json.dumps(
+            {
+                "gateway_url": "https://colab.example.com",
+                "gateway_token": "tok-256",
+                "updated_at": time.time() - 600,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    state = {"status": 530}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            if state["status"] == 200:
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "gpu": "Tesla T4",
+                        "vram_free_mb": 12000,
+                        "vlm_model": "Qwen/Qwen2.5-VL-7B-Instruct-AWQ",
+                        "stt_model": "large-v3-turbo",
+                        "context_limit": 8192,
+                    },
+                )
+            return httpx.Response(state["status"], text="origin error")
+        return httpx.Response(404)
+
+    controller, _clip, _kb, _ = _build_controller(
+        qtbot,
+        tmp_path,
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        controller.settings.gateway_sync_file = str(sync_file)
+        assert await controller.session_monitor.poll_once() is False
+        dlg = controller.tray.open_settings_dialog()
+        diag = dlg.diagnostic_label.text()
+        assert "530" in diag
+        assert "Ctrl+F9" in diag
+        assert "Drive sync JSON:" in diag
+        assert dlg.diagnostic_label.isVisible()
+
+        state["status"] = 200
+        assert await controller.session_monitor.poll_once() is True
+        assert not dlg.diagnostic_label.isVisible()
+        assert dlg.diagnostic_label.text() == ""
+
+        # Guarded Launch Colab rejects accidentally pasted Bearer token
+        opened: list[str] = []
+        monkeypatch.setattr("ima.main.webbrowser.open", lambda u: opened.append(u) or True)
+        controller.settings.colab_notebook_url = "not-a-url-bearer-token"
+        assert controller.open_colab_notebook() is True
+        assert opened == ["https://colab.research.google.com/"]
+    finally:
+        await controller.aclose()
+

@@ -74,6 +74,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,
     tokenize = 'unicode61'
 );
+
+CREATE INDEX IF NOT EXISTS idx_messages_session_created ON messages(session_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_visual_notes_message ON visual_notes(message_id);
+CREATE INDEX IF NOT EXISTS idx_pins_note_active ON pins(visual_note_id, active);
+CREATE INDEX IF NOT EXISTS idx_audit_log_session ON audit_log(session_id);
 """
 
 _FTS_TOKEN = re.compile(r"\w+", re.UNICODE)
@@ -95,19 +100,32 @@ class MemoryStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._closed = False
         # check_same_thread=False: the F12 kill-switch thread writes audit rows; access is serialised by _lock.
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False, isolation_level=None)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn.execute("PRAGMA synchronous = NORMAL")
+        self.conn.execute("PRAGMA busy_timeout = 5000")
         self.conn.execute("PRAGMA foreign_keys = ON")
         self.conn.executescript(SCHEMA_SQL)
 
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
+            self._closed = True
             try:
                 self.conn.close()
             except sqlite3.Error:
                 pass
+
+    def _safe_rollback(self) -> None:
+        try:
+            if self.conn.in_transaction:
+                self.conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
 
     # ------------------------------------------------------------ sessions ---
 
@@ -121,13 +139,20 @@ class MemoryStore:
         return sid
 
     def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
-        rows = self.conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?", (limit,))
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC, rowid DESC LIMIT ?", (limit,)).fetchall()
+            return [dict(r) for r in rows]
 
     def delete_session(self, session_id: str) -> None:
         with self._lock:
-            self.conn.execute("DELETE FROM messages_fts WHERE session_id = ?", (session_id,))
-            self.conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            self.conn.execute("BEGIN")
+            try:
+                self.conn.execute("DELETE FROM messages_fts WHERE session_id = ?", (session_id,))
+                self.conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                self.conn.execute("COMMIT")
+            except Exception:
+                self._safe_rollback()
+                raise
 
     # ------------------------------------------------------------ messages ---
 
@@ -162,34 +187,38 @@ class MemoryStore:
                 self.conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (now, session_id))
                 self.conn.execute("COMMIT")
             except Exception:
-                self.conn.execute("ROLLBACK")
+                self._safe_rollback()
                 raise
         return mid
 
     def get_message(self, message_id: str) -> dict[str, Any] | None:
-        row = self.conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
-        return dict(row) if row else None
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            return dict(row) if row else None
 
     def get_messages(self, session_id: str) -> list[dict[str, Any]]:
-        rows = self.conn.execute("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at, rowid", (session_id,))
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM messages WHERE session_id = ? ORDER BY created_at, rowid", (session_id,)).fetchall()
+            return [dict(r) for r in rows]
 
     def get_recent_messages(self, session_id: str, limit: int) -> list[dict[str, Any]]:
         """Last ``limit`` messages in chronological order."""
-        rows = self.conn.execute(
-            "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
-            (session_id, limit),
-        ).fetchall()
-        return [dict(r) for r in reversed(rows)]
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+            return [dict(r) for r in reversed(rows)]
 
     def get_image_messages(self, session_id: str) -> list[dict[str, Any]]:
         """All messages carrying a screenshot, oldest first."""
-        rows = self.conn.execute(
-            "SELECT * FROM messages WHERE session_id = ? AND has_image = 1 AND screenshot_path IS NOT NULL"
-            " ORDER BY created_at, rowid",
-            (session_id,),
-        )
-        return [dict(r) for r in rows]
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT * FROM messages WHERE session_id = ? AND has_image = 1 AND screenshot_path IS NOT NULL"
+                " ORDER BY created_at, rowid",
+                (session_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def search_messages(self, query: str, limit: int = 10, session_id: str | None = None) -> list[dict[str, Any]]:
         """FTS5 search. The query is tokenised and quoted so user text can never inject FTS syntax."""
@@ -207,7 +236,8 @@ class MemoryStore:
             params.append(session_id)
         sql += " ORDER BY bm25(messages_fts) LIMIT ?"
         params.append(limit)
-        return [dict(r) for r in self.conn.execute(sql, params)]
+        with self._lock:
+            return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
 
     # -------------------------------------------------------- visual notes ---
 
@@ -221,6 +251,29 @@ class MemoryStore:
             )
         return note
 
+    def upsert_visual_note(self, note: VisualNote) -> VisualNote:
+        """Update the latest visual note for ``note.message_id`` or insert a new one."""
+        with self._lock:
+            existing = self.conn.execute(
+                "SELECT id FROM visual_notes WHERE message_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (note.message_id,),
+            ).fetchone()
+            if existing:
+                self.conn.execute(
+                    "UPDATE visual_notes SET app_name = ?, window_title = ?, entities_json = ?, summary = ?,"
+                    " screenshot_path = ? WHERE id = ?",
+                    (
+                        note.app_name,
+                        note.window_title,
+                        json.dumps(note.entities, ensure_ascii=False),
+                        note.summary,
+                        note.screenshot_path,
+                        existing["id"],
+                    ),
+                )
+                return note.model_copy(update={"id": existing["id"]})
+            return self.add_visual_note(note)
+
     @staticmethod
     def _note_from_row(row: sqlite3.Row) -> VisualNote:
         return VisualNote(
@@ -230,34 +283,53 @@ class MemoryStore:
         )
 
     def get_visual_note(self, note_id: str) -> VisualNote | None:
-        row = self.conn.execute("SELECT * FROM visual_notes WHERE id = ?", (note_id,)).fetchone()
-        return self._note_from_row(row) if row else None
+        with self._lock:
+            row = self.conn.execute("SELECT * FROM visual_notes WHERE id = ?", (note_id,)).fetchone()
+            return self._note_from_row(row) if row else None
 
     def get_visual_note_for_message(self, message_id: str) -> VisualNote | None:
-        row = self.conn.execute(
-            "SELECT * FROM visual_notes WHERE message_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", (message_id,)
-        ).fetchone()
-        return self._note_from_row(row) if row else None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM visual_notes WHERE message_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", (message_id,)
+            ).fetchone()
+            return self._note_from_row(row) if row else None
 
     # ---------------------------------------------------------------- pins ---
 
     def toggle_pin(self, session_id: str, visual_note_id: str, label: str | None = None) -> bool:
         """Pin a visual note, or unpin it if already pinned. Returns the new ``active`` state."""
         with self._lock:
-            active = self.conn.execute(
-                "SELECT id FROM pins WHERE visual_note_id = ? AND active = 1", (visual_note_id,)
-            ).fetchall()
-            if active:
-                self.conn.execute("UPDATE pins SET active = 0 WHERE visual_note_id = ?", (visual_note_id,))
-                return False
-            if not label:
-                note = self.get_visual_note(visual_note_id)
-                label = f"{note.app_name} · {note.window_title}" if note else "Pinned screen"
-            self.conn.execute(
-                "INSERT INTO pins(id, session_id, visual_note_id, label, active, created_at) VALUES (?,?,?,?,1,?)",
-                (_new_id(), session_id, visual_note_id, label, _now()),
-            )
-            return True
+            self.conn.execute("BEGIN")
+            try:
+                active = self.conn.execute(
+                    "SELECT id FROM pins WHERE visual_note_id = ? AND active = 1", (visual_note_id,)
+                ).fetchall()
+                if active:
+                    self.conn.execute("UPDATE pins SET active = 0 WHERE visual_note_id = ?", (visual_note_id,))
+                    self.conn.execute("COMMIT")
+                    return False
+                if not label:
+                    note = self.get_visual_note(visual_note_id)
+                    label = f"{note.app_name} · {note.window_title}" if note else "Pinned screen"
+                existing = self.conn.execute(
+                    "SELECT id FROM pins WHERE visual_note_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    (visual_note_id,),
+                ).fetchone()
+                if existing:
+                    self.conn.execute(
+                        "UPDATE pins SET active = 1, session_id = ?, label = ?, created_at = ? WHERE id = ?",
+                        (session_id, label, _now(), existing["id"]),
+                    )
+                else:
+                    self.conn.execute(
+                        "INSERT INTO pins(id, session_id, visual_note_id, label, active, created_at) VALUES (?,?,?,?,1,?)",
+                        (_new_id(), session_id, visual_note_id, label, _now()),
+                    )
+                self.conn.execute("COMMIT")
+                return True
+            except Exception:
+                self._safe_rollback()
+                raise
 
     def list_active_pins(self, session_id: str | None = None) -> list[PinRecord]:
         """Active pins, newest first. ``session_id=None`` returns pins from every session (Layer 3 is global)."""
@@ -267,11 +339,13 @@ class MemoryStore:
             sql += " AND session_id = ?"
             params = (session_id,)
         sql += " ORDER BY created_at DESC, rowid DESC"
-        return [
-            PinRecord(id=r["id"], session_id=r["session_id"], visual_note_id=r["visual_note_id"], label=r["label"],
-                      active=bool(r["active"]), created_at=r["created_at"])
-            for r in self.conn.execute(sql, params)
-        ]
+        with self._lock:
+            rows = self.conn.execute(sql, params).fetchall()
+            return [
+                PinRecord(id=r["id"], session_id=r["session_id"], visual_note_id=r["visual_note_id"], label=r["label"],
+                          active=bool(r["active"]), created_at=r["created_at"])
+                for r in rows
+            ]
 
     # --------------------------------------------------------------- audit ---
 

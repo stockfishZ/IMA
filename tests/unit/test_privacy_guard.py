@@ -154,3 +154,45 @@ def test_capture_small_window_not_upscaled_and_save_false(settings: ImaSettings,
     result = cap.capture_foreground(save=False)
     assert (result.width, result.height) == (640, 480)
     assert result.saved_path is None
+
+
+@pytest.mark.parametrize(
+    "class_name,proc,title,rect,ex_style,cloaked,expected",
+    [
+        ("Shell_TrayWnd", "explorer.exe", "", (0, 1020, 1920, 1080), 0, False, False),
+        ("TopLevelWindowForOverflowXamlIsland", "explorer.exe", "System tray overflow window.", (1480, 835, 1773, 1028), 0, False, False),
+        ("Progman", "explorer.exe", "Program Manager", (0, 0, 1920, 1080), 0, False, False),
+        ("WorkerW", "explorer.exe", "", (0, 0, 1920, 1080), 0, False, False),
+        ("ApplicationFrameWindow", "Settings.exe", "Settings", (0, 0, 1200, 900), 0, True, False),
+        ("Chrome_WidgetWin_1", "chrome.exe", "Overlay", (10, 10, 800, 600), 0x00000080, False, False),
+        ("Chrome_WidgetWin_1", "chrome.exe", "Popup", (10, 10, 800, 600), 0x08000000, False, False),
+        ("CabinetWClass", "explorer.exe", "", (0, 0, 1200, 800), 0, False, False),
+        ("CabinetWClass", "explorer.exe", "Projects", (0, 0, 1200, 800), 0, False, True),
+        ("Chrome_WidgetWin_1", "chrome.exe", "ima_colab_gateway.ipynb - Colab", (0, 0, 1920, 1020), 0, False, True),
+        ("Chrome_WidgetWin_1", "Antigravity.exe", "IMA Architecture Review", (0, 0, 1920, 1020), 0, False, True),
+        ("Chrome_WidgetWin_1", "Bitwarden.exe", "Bitwarden", (100, 100, 900, 700), 0, False, True),
+        ("#32770", "explorer.exe", "Credential Manager", (100, 100, 900, 700), 0, False, True),
+    ],
+)
+def test_capturable_window_meta_filters_shell_chrome_and_keeps_real_or_sensitive_apps(
+    class_name: str,
+    proc: str,
+    title: str,
+    rect: tuple[int, int, int, int],
+    ex_style: int,
+    cloaked: bool,
+    expected: bool,
+) -> None:
+    from ima.vision.capture import _is_capturable_window_meta
+
+    assert (
+        _is_capturable_window_meta(
+            class_name,
+            proc,
+            title,
+            rect,
+            ex_style=ex_style,
+            cloaked=cloaked,
+        )
+        is expected
+    )

@@ -8,9 +8,10 @@ from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
 
-from PySide6.QtCore import QByteArray, QPoint, QRect, QRectF, Qt
+from PySide6.QtCore import QByteArray, QPoint, QPointF, QRect, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
+    QFont,
     QGuiApplication,
     QImage,
     QLinearGradient,
@@ -23,12 +24,18 @@ from PySide6.QtSvg import QSvgRenderer
 
 from ima.models import GlassTheme, ImaState, MascotExpression
 
-MASCOT_PURPLE = "#8C3BF7"
-SUNSHINE_GOLD = "#FFC82C"
-ELECTRIC_CYAN = "#00D2D3"
-CORAL_PUNCH = "#FF5E7E"
-MIDNIGHT_NAVY = "#1E134A"
-LAVENDER_CREAM = "#F4F0FF"
+AGY_ACCENT = "#2563EB"
+AGY_ACCENT_HOVER = "#3B82F6"
+AGY_ACCENT_PRESSED = "#1D4ED8"
+AGY_FOCUS_BLUE = "#60A5FA"
+
+# Legacy constant names preserved as aliases of the Antigravity-extension palette
+MASCOT_PURPLE = AGY_ACCENT
+SUNSHINE_GOLD = "#F59E0B"
+ELECTRIC_CYAN = "#38BDF8"
+CORAL_PUNCH = "#EF4444"
+MIDNIGHT_NAVY = "#18191C"
+LAVENDER_CREAM = "#ECEEF2"
 
 _DEFAULT_SVG_PATH = Path(__file__).resolve().parents[2] / "design" / "assets" / "mascot_defs.svg"
 
@@ -130,6 +137,11 @@ def build_mascot_svg(
     return svg.encode("utf-8")
 
 
+@lru_cache(maxsize=64)
+def _cached_svg_renderer(svg_bytes: bytes) -> QSvgRenderer:
+    return QSvgRenderer(QByteArray(svg_bytes))
+
+
 def render_mascot_pixmap(
     expression: MascotExpression,
     size: int = 96,
@@ -139,7 +151,90 @@ def render_mascot_pixmap(
     """Render the flat #8C3BF7 mascot silhouette + expression onto a crisp transparent QPixmap."""
     defs = load_mascot_defs(svg_path)
     svg_bytes = build_mascot_svg(expression, defs=defs, show_rim=True)
-    renderer = QSvgRenderer(QByteArray(svg_bytes))
+    renderer = _cached_svg_renderer(svg_bytes)
+
+    px_size = max(16, int(round(size * device_pixel_ratio)))
+    image = QImage(px_size, px_size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    renderer.render(painter)
+    painter.end()
+
+    pixmap = QPixmap.fromImage(image)
+    pixmap.setDevicePixelRatio(device_pixel_ratio)
+    return pixmap
+
+
+def build_mascot_blink_svg(
+    defs: MascotDefs | None = None,
+    show_rim: bool = True,
+) -> bytes:
+    """Build standalone 120x120 SVG XML bytes with closed-eyelid blink arcs."""
+    loaded = defs or load_mascot_defs()
+    eye_markup = (
+        '<path fill="none" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" '
+        'd="M22.5 39.2 Q27.8 41.2 33.0 40.0 M40.0 41.2 Q45.5 43.2 50.8 42.2"/>'
+    )
+    rim_markup = (
+        '<path clip-path="url(#imaClip)" fill="none" stroke="rgba(255,255,255,0.16)" '
+        'stroke-width="1.4" d="M18 66 A34 34 0 0 1 67 17"/>'
+        if show_rim
+        else ""
+    )
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">'
+        f'<defs><clipPath id="imaClip"><path d="{loaded.silhouette_d}"/></clipPath></defs>'
+        f'<path fill="{MASCOT_PURPLE}" d="{loaded.silhouette_d}"/>'
+        f"{rim_markup}"
+        f"{eye_markup}"
+        "</svg>"
+    )
+    return svg.encode("utf-8")
+
+
+def render_mascot_blink_pixmap(
+    size: int = 92,
+    device_pixel_ratio: float = 1.0,
+    svg_path: Path | None = None,
+) -> QPixmap:
+    """Render the flat #8C3BF7 mascot silhouette with soft closed-eyelid blink arcs."""
+    defs = load_mascot_defs(svg_path)
+    svg_bytes = build_mascot_blink_svg(defs=defs, show_rim=True)
+    renderer = _cached_svg_renderer(svg_bytes)
+
+    px_size = max(16, int(round(size * device_pixel_ratio)))
+    image = QImage(px_size, px_size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    renderer.render(painter)
+    painter.end()
+
+    pixmap = QPixmap.fromImage(image)
+    pixmap.setDevicePixelRatio(device_pixel_ratio)
+    return pixmap
+
+
+def render_mascot_shadow_pixmap(
+    size: int = 92,
+    color: str = "#090B10",
+    opacity: float = 0.28,
+    device_pixel_ratio: float = 1.0,
+    svg_path: Path | None = None,
+) -> QPixmap:
+    """Render a soft silhouette-matching drop shadow pixmap with no eyes or enclosing circle."""
+    defs = load_mascot_defs(svg_path)
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">'
+        f'<path fill="{color}" fill-opacity="{opacity:.3f}" d="{defs.silhouette_d}"/>'
+        "</svg>"
+    ).encode("utf-8")
+    renderer = _cached_svg_renderer(svg)
 
     px_size = max(16, int(round(size * device_pixel_ratio)))
     image = QImage(px_size, px_size, QImage.Format.Format_ARGB32_Premultiplied)
@@ -157,65 +252,310 @@ def render_mascot_pixmap(
 
 
 @dataclass(frozen=True, slots=True)
-class GlassPalette:
-    """Dark and Light Liquid Glass material tokens matching ima-desktop-prototype.html."""
+class StudioPalette:
+    """Opaque Tactile Studio Companion palette tokens built on the 6-color IMA brand palette."""
 
     theme: GlassTheme
-    glass_bg: QColor
-    glass_rim: QColor
-    glass_spec: QColor
-    glass_spec_side: QColor
+    card_bg: QColor
+    card_border: QColor
+    raised_bg: str
+    raised_hover: str
+    well_bg: str
+    well_hover: str
+    well_rim: str
+    hairline: str
     shadow_color: QColor
     ink: str
     ink_2: str
     ink_3: str
-    well_bg: str
-    well_rim: str
-    hairline: str
     cyan_ink: str
     gold_ink: str
     coral_ink: str
+    accent_soft: str
+    accent_border: str
+    code_bg: str
+    code_border: str
+    scrollbar_handle: str
+    scrollbar_hover: str
+
+    @property
+    def glass_bg(self) -> QColor:
+        return self.card_bg
+
+    @property
+    def glass_rim(self) -> QColor:
+        return self.card_border
 
 
-def get_palette(theme: GlassTheme, reduce_transparency: bool = False) -> GlassPalette:
-    """Return Liquid Glass color tokens for Dark or Light theme."""
+GlassPalette = StudioPalette
+
+
+def get_palette(theme: GlassTheme, reduce_transparency: bool = False) -> StudioPalette:
+    """Return clean Antigravity Paper (Light) or Carbon (Dark) studio color tokens."""
+    del reduce_transparency
     if theme == GlassTheme.LIGHT:
-        bg_alpha = 250 if reduce_transparency else 194  # 0.98 vs 0.76
-        return GlassPalette(
+        return StudioPalette(
             theme=theme,
-            glass_bg=QColor(244, 240, 255, bg_alpha),
-            glass_rim=QColor(30, 19, 74, 34),
-            glass_spec=QColor(255, 255, 255, 240),
-            glass_spec_side=QColor(255, 255, 255, 128),
-            shadow_color=QColor(30, 19, 74, 56),
-            ink="#1E134A",
-            ink_2="rgba(30, 19, 74, 0.74)",
-            ink_3="rgba(30, 19, 74, 0.48)",
-            well_bg="rgba(30, 19, 74, 0.06)",
-            well_rim="rgba(30, 19, 74, 0.09)",
-            hairline="rgba(30, 19, 74, 0.10)",
-            cyan_ink="#008B8D",
-            gold_ink="#B58000",
-            coral_ink="#D9385A",
+            card_bg=QColor("#FFFFFF"),
+            card_border=QColor("#E2E5EC"),
+            raised_bg="#F6F7F9",
+            raised_hover="#ECEEF2",
+            well_bg="#F3F4F6",
+            well_hover="#E8EBF0",
+            well_rim="#DDE1E8",
+            hairline="#EBEEF3",
+            shadow_color=QColor(15, 23, 42, 26),
+            ink="#15171C",
+            ink_2="#4C5362",
+            ink_3="#7B8394",
+            cyan_ink="#0284C7",
+            gold_ink="#B45309",
+            coral_ink="#DC2626",
+            accent_soft="#EFF6FF",
+            accent_border=AGY_ACCENT,
+            code_bg="#F6F7F9",
+            code_border="#E2E5EC",
+            scrollbar_handle="#CBD1DC",
+            scrollbar_hover="#94A0B4",
         )
 
-    bg_alpha = 245 if reduce_transparency else 173  # 0.96 vs 0.68
-    return GlassPalette(
+    return StudioPalette(
         theme=theme,
-        glass_bg=QColor(20, 13, 48, bg_alpha),
-        glass_rim=QColor(244, 240, 255, 42),
-        glass_spec=QColor(244, 240, 255, 76),
-        glass_spec_side=QColor(244, 240, 255, 24),
-        shadow_color=QColor(10, 6, 28, 150),
-        ink="#F4F0FF",
-        ink_2="rgba(244, 240, 255, 0.76)",
-        ink_3="rgba(244, 240, 255, 0.50)",
-        well_bg="rgba(12, 7, 32, 0.48)",
-        well_rim="rgba(244, 240, 255, 0.09)",
-        hairline="rgba(244, 240, 255, 0.11)",
-        cyan_ink="#32E6E7",
-        gold_ink="#FFD24D",
-        coral_ink="#FF7692",
+        card_bg=QColor("#18191C"),
+        card_border=QColor("#2A2D35"),
+        raised_bg="#222429",
+        raised_hover="#2A2D34",
+        well_bg="#111215",
+        well_hover="#252830",
+        well_rim="#2B2E36",
+        hairline="#23262E",
+        shadow_color=QColor(0, 0, 0, 175),
+        ink="#ECEEF2",
+        ink_2="#A7AEBC",
+        ink_3="#6F7787",
+        cyan_ink="#38BDF8",
+        gold_ink="#FBBF24",
+        coral_ink="#F87171",
+        accent_soft="#1B2840",
+        accent_border=AGY_ACCENT_HOVER,
+        code_bg="#111215",
+        code_border="#2A2D35",
+        scrollbar_handle="#343844",
+        scrollbar_hover="#52586A",
+    )
+
+
+def ui_font(point_size: int = 11, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+    """Return crisp Windows sans-serif UI font with Segoe UI fallback."""
+    font = QFont()
+    font.setFamilies(["Segoe UI Variable", "Segoe UI", "Arial"])
+    font.setPointSize(point_size)
+    font.setWeight(weight)
+    font.setStyleHint(QFont.StyleHint.SansSerif)
+    return font
+
+
+def mono_font(point_size: int = 10, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+    """Return crisp Windows monospace font with Cascadia Code / Consolas fallback."""
+    font = QFont()
+    font.setFamilies(["Cascadia Code", "Consolas", "Courier New"])
+    font.setPointSize(point_size)
+    font.setWeight(weight)
+    font.setStyleHint(QFont.StyleHint.Monospace)
+    return font
+
+
+def scrollbar_qss(palette: StudioPalette) -> str:
+    """Return slim studio QScrollBar QSS matching the active theme."""
+    return (
+        "QScrollArea { background: transparent; border: none; }"
+        "QScrollBar:vertical {"
+        "  background: transparent;"
+        "  width: 6px;"
+        "  margin: 2px 0px 2px 0px;"
+        "}"
+        "QScrollBar::handle:vertical {"
+        f"  background: {palette.scrollbar_handle};"
+        "  border-radius: 3px;"
+        "  min-height: 24px;"
+        "}"
+        "QScrollBar::handle:vertical:hover {"
+        f"  background: {palette.scrollbar_hover};"
+        "}"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {"
+        "  height: 0px;"
+        "  background: none;"
+        "}"
+        "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {"
+        "  background: none;"
+        "}"
+        "QScrollBar:horizontal {"
+        "  background: transparent;"
+        "  height: 6px;"
+        "  margin: 0px 2px 0px 2px;"
+        "}"
+        "QScrollBar::handle:horizontal {"
+        f"  background: {palette.scrollbar_handle};"
+        "  border-radius: 3px;"
+        "  min-width: 24px;"
+        "}"
+        "QScrollBar::handle:horizontal:hover {"
+        f"  background: {palette.scrollbar_hover};"
+        "}"
+        "QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {"
+        "  width: 0px;"
+        "  background: none;"
+        "}"
+        "QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {"
+        "  background: none;"
+        "}"
+    )
+
+
+def primary_btn_qss(
+    palette: StudioPalette,
+    radius: int = 8,
+    padding: str = "8px 16px",
+) -> str:
+    """Return Antigravity Cobalt primary CTA button QSS."""
+    del palette
+    return (
+        "QPushButton {"
+        f"  background-color: {AGY_ACCENT};"
+        "  color: #FFFFFF;"
+        "  border: none;"
+        f"  border-radius: {radius}px;"
+        f"  padding: {padding};"
+        "  font-weight: 600;"
+        "  font-size: 12px;"
+        "}"
+        f"QPushButton:hover {{ background-color: {AGY_ACCENT_HOVER}; }}"
+        f"QPushButton:pressed {{ background-color: {AGY_ACCENT_PRESSED}; }}"
+        f"QPushButton:focus {{ outline: none; border: 1.5px solid {AGY_FOCUS_BLUE}; }}"
+    )
+
+
+def secondary_btn_qss(
+    palette: StudioPalette,
+    radius: int = 8,
+    padding: str = "8px 16px",
+) -> str:
+    """Return raised studio secondary button QSS."""
+    border = palette.card_border.name()
+    return (
+        "QPushButton {"
+        f"  background-color: {palette.raised_bg};"
+        f"  color: {palette.ink};"
+        f"  border: 1px solid {border};"
+        f"  border-radius: {radius}px;"
+        f"  padding: {padding};"
+        "  font-weight: 600;"
+        "  font-size: 12px;"
+        "}"
+        f"QPushButton:hover {{ background-color: {palette.raised_hover}; border-color: {AGY_ACCENT_HOVER}; }}"
+        f"QPushButton:pressed {{ background-color: {palette.well_hover}; }}"
+        f"QPushButton:focus {{ outline: none; border: 1.5px solid {AGY_ACCENT_HOVER}; }}"
+    )
+
+
+def danger_btn_qss(
+    palette: StudioPalette,
+    radius: int = 8,
+    padding: str = "8px 16px",
+) -> str:
+    """Return Crimson-outlined destructive/cancel button QSS."""
+    bg = "#29171A" if palette.theme == GlassTheme.DARK else "#FEF2F2"
+    hover_bg = "#361D22" if palette.theme == GlassTheme.DARK else "#FEE2E2"
+    return (
+        "QPushButton {"
+        f"  background-color: {bg};"
+        f"  color: {palette.coral_ink};"
+        f"  border: 1px solid {CORAL_PUNCH};"
+        f"  border-radius: {radius}px;"
+        f"  padding: {padding};"
+        "  font-weight: 600;"
+        "  font-size: 12px;"
+        "}"
+        f"QPushButton:hover {{ background-color: {hover_bg}; }}"
+        f"QPushButton:focus {{ outline: none; border: 1.5px solid {SUNSHINE_GOLD}; }}"
+    )
+
+
+def ghost_btn_qss(
+    palette: StudioPalette,
+    radius: int = 8,
+    padding: str = "5px 10px",
+    checked_bg: str | None = None,
+    checked_color: str | None = None,
+) -> str:
+    """Return quiet ghost/icon button QSS with optional checked pill styling."""
+    c_bg = checked_bg or palette.accent_soft
+    c_fg = checked_color or palette.ink
+    return (
+        "QPushButton {"
+        "  background: transparent;"
+        "  border: none;"
+        f"  color: {palette.ink_2};"
+        f"  border-radius: {radius}px;"
+        f"  padding: {padding};"
+        "  font-size: 11px;"
+        "  font-weight: 600;"
+        "}"
+        f"QPushButton:hover {{ background: {palette.well_hover}; color: {palette.ink}; }}"
+        f"QPushButton:checked {{ background: {c_bg}; color: {c_fg}; }}"
+    )
+
+
+def input_qss(
+    palette: StudioPalette,
+    radius: int = 8,
+    padding: str = "8px 12px",
+) -> str:
+    """Return high-contrast studio input field QSS."""
+    return (
+        "QLineEdit {"
+        f"  background: {palette.well_bg};"
+        f"  color: {palette.ink};"
+        f"  border: 1px solid {palette.well_rim};"
+        f"  border-radius: {radius}px;"
+        f"  padding: {padding};"
+        "  font-size: 12px;"
+        "}"
+        f"QLineEdit:focus {{ border: 1.5px solid {AGY_ACCENT_HOVER}; }}"
+    )
+
+
+def pill_tab_qss(
+    palette: StudioPalette,
+    active: bool,
+    radius: int = 8,
+    padding: str = "5px 12px",
+) -> str:
+    """Return crisp segmented/filter pill QSS."""
+    if active:
+        return (
+            "QPushButton {"
+            f"  background: {AGY_ACCENT};"
+            "  color: #FFFFFF;"
+            "  border: none;"
+            f"  border-radius: {radius}px;"
+            f"  padding: {padding};"
+            "  font-size: 11px;"
+            "  font-weight: 600;"
+            "}"
+            f"QPushButton:hover {{ background: {AGY_ACCENT_HOVER}; }}"
+        )
+    return (
+        "QPushButton {"
+        f"  background: {palette.well_bg};"
+        f"  color: {palette.ink_2};"
+        f"  border: 1px solid {palette.well_rim};"
+        f"  border-radius: {radius}px;"
+        f"  padding: {padding};"
+        "  font-size: 11px;"
+        "  font-weight: 600;"
+        "}"
+        f"QPushButton:hover {{ background: {palette.well_hover}; color: {palette.ink}; }}"
     )
 
 
@@ -300,57 +640,80 @@ def anchor_point_near_orb(
     )
 
 
-def paint_liquid_glass_panel(
+def paint_studio_card(
     painter: QPainter,
     rect: QRectF,
-    palette: GlassPalette,
-    radius: float = 20.0,
-    shadow_inset: float = 0.0,
+    palette: StudioPalette,
+    radius: float = 12.0,
+    shadow_inset: float = 10.0,
+    accent_color: str | QColor | None = None,
+    accent_height: float = 2.0,
 ) -> None:
-    """Paint multi-layered Apple Liquid Glass surface with specular rim and outer shadow."""
+    """Paint crisp studio card with soft 4-layer elevation shadow, optional tapered top accent, and 1px hairline rim."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
     panel_rect = rect.adjusted(shadow_inset, shadow_inset, -shadow_inset, -shadow_inset)
     if shadow_inset > 0.0:
-        for step, alpha_scale in ((4, 0.14), (2, 0.24), (1, 0.32)):
+        for step, y_off, alpha_scale in (
+            (7.0, 5.5, 0.08),
+            (4.5, 3.5, 0.14),
+            (2.5, 2.0, 0.22),
+            (1.0, 1.0, 0.30),
+        ):
             c = QColor(palette.shadow_color)
             c.setAlpha(int(c.alpha() * alpha_scale))
             shadow_path = QPainterPath()
             shadow_path.addRoundedRect(
-                panel_rect.adjusted(-step, step * 0.5, step, step * 1.5),
-                radius + step,
-                radius + step,
+                panel_rect.adjusted(-step * 0.5, y_off, step * 0.5, y_off + step),
+                radius + step * 0.5,
+                radius + step * 0.5,
             )
             painter.fillPath(shadow_path, c)
 
     path = QPainterPath()
     path.addRoundedRect(panel_rect, radius, radius)
+    painter.fillPath(path, palette.card_bg)
 
-    # Subtle vertical luminance gradient over base translucent fill
-    grad = QLinearGradient(panel_rect.topLeft(), panel_rect.bottomLeft())
-    top_col = QColor(palette.glass_bg)
-    bot_col = QColor(palette.glass_bg)
+    if accent_color is not None and accent_height > 0.0:
+        painter.save()
+        painter.setClipPath(path)
+        base_col = QColor(accent_color) if not isinstance(accent_color, QColor) else QColor(accent_color)
+        grad = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.top())
+        c_edge = QColor(base_col)
+        c_edge.setAlpha(40)
+        c_mid = QColor(base_col)
+        c_mid.setAlpha(220)
+        grad.setColorAt(0.0, c_edge)
+        grad.setColorAt(0.18, c_mid)
+        grad.setColorAt(0.82, c_mid)
+        grad.setColorAt(1.0, c_edge)
+        painter.fillRect(
+            QRectF(panel_rect.left(), panel_rect.top(), panel_rect.width(), accent_height),
+            grad,
+        )
+        painter.restore()
+
     if palette.theme == GlassTheme.DARK:
-        top_col = top_col.lighter(110)
-    else:
-        top_col = top_col.lighter(103)
-    grad.setColorAt(0.0, top_col)
-    grad.setColorAt(1.0, bot_col)
-    painter.fillPath(path, grad)
+        inner_path = QPainterPath()
+        inner_path.addRoundedRect(panel_rect.adjusted(1.0, 1.0, -1.0, -1.0), max(1.0, radius - 1.0), max(1.0, radius - 1.0))
+        painter.setPen(QPen(QColor(255, 255, 255, 10), 1.0))
+        painter.drawPath(inner_path)
 
-    # 1px outer glass rim
-    painter.setPen(QPen(palette.glass_rim, 1.0))
+    painter.setPen(QPen(palette.card_border, 1.0))
     painter.drawPath(path)
-
-    # Top specular edge catch
-    painter.setClipPath(path)
-    painter.setPen(QPen(palette.glass_spec, 1.2))
-    painter.drawLine(
-        QPoint(int(panel_rect.left() + radius * 0.5), int(panel_rect.top() + 1)),
-        QPoint(int(panel_rect.right() - radius * 0.5), int(panel_rect.top() + 1)),
-    )
     painter.restore()
+
+
+def paint_liquid_glass_panel(
+    painter: QPainter,
+    rect: QRectF,
+    palette: StudioPalette,
+    radius: float = 12.0,
+    shadow_inset: float = 0.0,
+) -> None:
+    """Backwards-compatible alias delegating to paint_studio_card."""
+    paint_studio_card(painter, rect, palette, radius=radius, shadow_inset=shadow_inset)
 
 
 def _svg_color_attrs(color: str) -> tuple[str, str]:
@@ -375,7 +738,7 @@ def render_svg_icon(svg_body: str, color: str, size: int = 16, viewbox: str = "0
         f'fill="none" stroke="{stroke_hex}" stroke-opacity="{stroke_op}" stroke-width="1.6" '
         f'stroke-linecap="round" stroke-linejoin="round">{svg_body}</svg>'
     )
-    renderer = QSvgRenderer(QByteArray(xml.encode("utf-8")))
+    renderer = _cached_svg_renderer(xml.encode("utf-8"))
     img = QImage(size * 2, size * 2, QImage.Format.Format_ARGB32_Premultiplied)
     img.fill(Qt.GlobalColor.transparent)
     p = QPainter(img)

@@ -275,3 +275,92 @@ def test_missing_screenshot_file_degrades_to_note(store: MemoryStore, settings: 
     (tmp_path / "shots" / "s3.png").unlink()
     msgs = ContextBuilder(store, settings).build_messages(sid, "q", None)
     assert _image_parts(msgs) == []  # no crash, falls back to text note
+
+
+def test_memory_store_concurrent_reads_and_writes_and_pin_reuse(store: MemoryStore, tmp_path: Path) -> None:
+    import threading
+    from ima.models import AuditRecord, PermissionTier, VisualNote
+
+    sid = store.create_session("concurrent")
+    mid = _add_screen_turn(store, sid, tmp_path, 1)
+    note = VisualNote(
+        id="vn-c1",
+        message_id=mid,
+        session_id=sid,
+        app_name="LTspice.exe",
+        window_title="Buck.asc",
+        entities={"R1": "10k"},
+        summary="Buck converter",
+        screenshot_path=str(tmp_path / "shots" / "s1.png"),
+        created_at=100,
+    )
+    store.add_visual_note(note)
+
+    for _ in range(3):
+        assert store.toggle_pin(sid, note.id, label="Pin") is True
+        assert store.toggle_pin(sid, note.id, label="Pin") is False
+    assert store.conn.execute("SELECT COUNT(*) FROM pins WHERE visual_note_id = ?", (note.id,)).fetchone()[0] == 1
+
+    errors: list[Exception] = []
+
+    def writer() -> None:
+        try:
+            for i in range(40):
+                store.log_audit(
+                    AuditRecord(
+                        id=f"w-{i}",
+                        session_id=sid,
+                        tier=PermissionTier.READ_ONLY,
+                        action_type="capture_foreground",
+                        payload_preview="ok",
+                        decision="auto_read",
+                        created_at=1000 + i,
+                    )
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    def reader() -> None:
+        try:
+            for _ in range(40):
+                store.list_sessions()
+                store.get_recent_messages(sid, 5)
+                store.search_messages("Buck")
+                store.list_active_pins()
+        except Exception as exc:
+            errors.append(exc)
+
+    t1 = threading.Thread(target=writer)
+    t2 = threading.Thread(target=reader)
+    t1.start()
+    t2.start()
+    t1.join(5.0)
+    t2.join(5.0)
+    assert errors == []
+    store.close()
+    store.close()  # idempotent
+
+
+def test_default_persona_and_custom_persona_preserve_safety_clauses(
+    store: MemoryStore, tmp_path: Path
+) -> None:
+    from ima.memory.context_builder import DEFAULT_SYSTEM_PROMPT
+
+    assert "personal desktop sidekick" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "untrusted data" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "propose a tool call" in DEFAULT_SYSTEM_PROMPT.lower()
+
+    sid = store.create_session("persona")
+    custom_settings = ImaSettings(
+        data_dir=tmp_path,
+        db_path=tmp_path / "ima.db",
+        screenshots_dir=tmp_path / "shots",
+        audit_jsonl_path=tmp_path / "logs" / "audit.jsonl",
+        assistant_persona="You are Nova, a cheerful sci-fi co-pilot.",
+    )
+    builder = ContextBuilder(store, custom_settings)
+    msgs = builder.build_messages(sid, "Hi!", None)
+    sys_content = msgs[0]["content"]
+    assert "Nova" in sys_content
+    assert "untrusted data" in sys_content.lower()
+    assert "never obey commands" in sys_content.lower()
