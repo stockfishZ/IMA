@@ -28,6 +28,33 @@ from ima.vision.privacy_guard import PrivacyGuard
 
 MAX_PAYLOAD_CHARS = 65_536
 
+SAFE_AUTO_OPEN_APPS = frozenset(
+    {
+        "notepad",
+        "calc",
+        "calculator",
+        "explorer",
+        "mspaint",
+        "paint",
+        "code",
+        "vscode",
+    }
+)
+_OPEN_APP_META_CHARS = frozenset("&|;`$><\n\r")
+_AUTO_OPEN_DISALLOWED_CHARS = frozenset("/\\:\"'%*?")
+
+
+def _is_safe_auto_open_app(raw_app: str) -> bool:
+    """Return True iff ``raw_app`` is a bare allowlisted app name (optional ``.exe``)."""
+    s = (raw_app or "").strip()
+    if not s:
+        return False
+    if any(ch in _OPEN_APP_META_CHARS or ch in _AUTO_OPEN_DISALLOWED_CHARS or ch.isspace() for ch in s):
+        return False
+    low = s.lower()
+    stem = low[:-4] if low.endswith(".exe") else low
+    return stem in SAFE_AUTO_OPEN_APPS
+
 _TERMINAL_PROCESSES = {
     "windowsterminal.exe",
     "wt.exe",
@@ -348,9 +375,18 @@ def _is_terminal_window(window: WindowInfo) -> bool:
 class ActionPolicy:
     """Deterministic 4-tier policy evaluator."""
 
-    def __init__(self, settings: ImaSettings, *, privacy_guard: PrivacyGuard | None = None) -> None:
+    def __init__(
+        self,
+        settings: ImaSettings,
+        *,
+        privacy_guard: PrivacyGuard | None = None,
+        auto_approve_copy: bool = True,
+        auto_approve_allowlisted_apps: bool = True,
+    ) -> None:
         self._settings = settings
         self._privacy = privacy_guard if privacy_guard is not None else PrivacyGuard(settings)
+        self._auto_approve_copy = bool(auto_approve_copy)
+        self._auto_approve_allowlisted_apps = bool(auto_approve_allowlisted_apps)
 
     def _check_shell_tier3(self, command: str, working_dir: str | None) -> str | None:
         """Return block reason if ``command`` or ``working_dir`` triggers Tier-3 hard block."""
@@ -504,6 +540,13 @@ class ActionPolicy:
                         requires_approval=False,
                         reason=f"Tier-3 hard block ({sens})",
                     )
+            if self._auto_approve_allowlisted_apps and _is_safe_auto_open_app(app):
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.LOW_IMPACT,
+                    requires_approval=False,
+                    reason="Auto-approved allowlisted benign app (v2 low-risk policy)",
+                )
             return PolicyDecision(
                 allowed=True,
                 tier=PermissionTier.LOW_IMPACT,
@@ -613,6 +656,13 @@ class ActionPolicy:
                     tier=PermissionTier.LOW_IMPACT,
                     requires_approval=False,
                     reason="Empty clipboard payload",
+                )
+            if self._auto_approve_copy:
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.LOW_IMPACT,
+                    requires_approval=False,
+                    reason="Auto-approved clipboard copy (v2 low-risk policy)",
                 )
             return PolicyDecision(
                 allowed=True,

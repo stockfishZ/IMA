@@ -327,9 +327,13 @@ async def test_e2e_ltspice_qa_dual_channel_and_safety_approve_cancel(qtbot, tmp_
         assert controller.orb.state == ImaState.SAFETY_GATE
         assert controller.orb.expression == MascotExpression.WORRIED
 
-        # Approve via Enter -> executes paste with HWND verify & restores prior clipboard
+        # Approve via Enter -> executes paste off-thread with HWND verify & restores prior clipboard
         qtbot.keyClick(controller.safety_sheet, Qt.Key.Key_Return)
         assert not controller.safety_sheet.isVisible()
+        for _ in range(200):
+            if keyboard.ctrl_v_count == 1 and controller.orb.expression == MascotExpression.WINK:
+                break
+            await asyncio.sleep(0.01)
         assert keyboard.ctrl_v_count == 1
         assert ".param R2=47k" in clipboard.history
         assert clipboard.text == "prior-user-clipboard"
@@ -685,6 +689,10 @@ async def test_toctou_hwnd_mismatch_aborts_paste_and_preserves_clipboard(qtbot, 
 
         qtbot.keyClick(controller.safety_sheet, Qt.Key.Key_Return)
         assert not controller.safety_sheet.isVisible()
+        for _ in range(200):
+            if controller.orb.state == ImaState.BLOCKED:
+                break
+            await asyncio.sleep(0.01)
         assert keyboard.ctrl_v_count == 0
         assert clipboard.text == "prior-user-clipboard"
         assert controller.orb.state == ImaState.BLOCKED

@@ -15,7 +15,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 
@@ -25,6 +25,57 @@ log = logging.getLogger(__name__)
 
 OWW_FRAME_SAMPLES = 1280  # 80 ms @ 16 kHz, the chunk size openWakeWord expects
 SAMPLE_RATE = 16000
+
+DEFAULT_WAKE_HOTKEYS: tuple[str, ...] = ("Alt+Space", "Ctrl+Shift+Space", "Ctrl+Alt+Space")
+
+_MOD_ALT = 0x0001
+_MOD_CONTROL = 0x0002
+_MOD_SHIFT = 0x0004
+_MOD_WIN = 0x0008
+_MOD_NOREPEAT = 0x4000
+_VK_PAUSE = 0x13
+_VK_SPACE = 0x20
+
+_MOD_MAP: dict[str, int] = {
+    "alt": _MOD_ALT,
+    "ctrl": _MOD_CONTROL,
+    "control": _MOD_CONTROL,
+    "shift": _MOD_SHIFT,
+    "win": _MOD_WIN,
+    "super": _MOD_WIN,
+}
+_KEY_MAP: dict[str, int] = {
+    "space": _VK_SPACE,
+    "pause": _VK_PAUSE,
+    **{f"f{i}": 0x70 + (i - 1) for i in range(1, 13)},
+    **{chr(c).lower(): c for c in range(ord("A"), ord("Z") + 1)},
+    **{chr(c): c for c in range(ord("0"), ord("9") + 1)},
+}
+
+
+def parse_hotkey(spec: str) -> tuple[int, int]:
+    """Parse a hotkey spec like ``'Ctrl+Shift+Space'`` into Win32 ``(modifiers, vk)``."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError(f"Invalid hotkey spec: {spec!r}")
+    parts = [p.strip().lower() for p in spec.split("+")]
+    if any(not p for p in parts):
+        raise ValueError(f"Invalid hotkey spec: {spec!r}")
+    mods = 0
+    vk: int | None = None
+    for part in parts:
+        if part in _MOD_MAP:
+            if vk is not None:
+                raise ValueError(f"Modifier {part!r} must precede key in hotkey spec: {spec!r}")
+            mods |= _MOD_MAP[part]
+        elif part in _KEY_MAP:
+            if vk is not None:
+                raise ValueError(f"Multiple keys in hotkey spec: {spec!r}")
+            vk = _KEY_MAP[part]
+        else:
+            raise ValueError(f"Unknown key or modifier {part!r} in hotkey spec: {spec!r}")
+    if vk is None:
+        raise ValueError(f"Missing key in hotkey spec: {spec!r}")
+    return mods, vk
 
 
 def _load_sherpa_onnx() -> Any | None:
@@ -236,18 +287,27 @@ class HotkeyBackend(Protocol):
 
 
 class Win32HotkeyBackend:
-    """Global ``Alt+Space`` via ``RegisterHotKey`` on a private message-loop thread."""
+    """Global wake hotkey via ``RegisterHotKey`` with ordered fallback candidates."""
 
-    _MOD_ALT = 0x0001
-    _MOD_NOREPEAT = 0x4000
-    _VK_SPACE = 0x20
+    _MOD_ALT = _MOD_ALT
+    _MOD_CONTROL = _MOD_CONTROL
+    _MOD_SHIFT = _MOD_SHIFT
+    _MOD_WIN = _MOD_WIN
+    _MOD_NOREPEAT = _MOD_NOREPEAT
+    _VK_SPACE = _VK_SPACE
     _WM_HOTKEY = 0x0312
     _WM_QUIT = 0x0012
     _HOTKEY_ID = 0x1A01
+    _ERROR_HOTKEY_ALREADY_REGISTERED = 1409
 
-    def __init__(self) -> None:
+    def __init__(self, hotkeys: Sequence[str] = DEFAULT_WAKE_HOTKEYS) -> None:
+        self._hotkeys: tuple[str, ...] = tuple(hotkeys)
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
+        self.active_hotkey: str | None = None
+        self.used_fallback: bool = False
+        self.failed_hotkeys: list[tuple[str, int]] = []
+        self.last_error: str = ""
 
     @staticmethod
     def _configure_win32():
@@ -274,6 +334,10 @@ class Win32HotkeyBackend:
     def start(self, callback: Callable[[], None]) -> bool:
         if sys.platform != "win32" or self._thread is not None:
             return False
+        self.active_hotkey = None
+        self.used_fallback = False
+        self.failed_hotkeys = []
+        self.last_error = ""
         ready = threading.Event()
         result: dict[str, Any] = {"ok": False}
         self._thread = threading.Thread(
@@ -281,6 +345,7 @@ class Win32HotkeyBackend:
         )
         self._thread.start()
         if not ready.wait(timeout=2.0):
+            self.last_error = "Hotkey thread did not initialize in time"
             self.stop()
             return False
         if not result["ok"]:
@@ -298,13 +363,49 @@ class Win32HotkeyBackend:
         self._thread_id = int(kernel32.GetCurrentThreadId())
 
         registered = False
+        failed: list[tuple[str, int]] = []
         try:
-            registered = bool(
-                user32.RegisterHotKey(None, self._HOTKEY_ID, self._MOD_ALT | self._MOD_NOREPEAT, self._VK_SPACE)
-            )
-            result["ok"] = registered
+            for idx, combo in enumerate(self._hotkeys):
+                try:
+                    mods, vk = parse_hotkey(combo)
+                except ValueError as exc:
+                    log.warning("Skipping invalid wake hotkey %r: %s", combo, exc)
+                    failed.append((combo, 0))
+                    continue
+
+                ctypes.set_last_error(0)
+                ok = bool(user32.RegisterHotKey(None, self._HOTKEY_ID, mods | self._MOD_NOREPEAT, vk))
+                err = 0
+                if not ok:
+                    err = int(ctypes.get_last_error())
+                    if err != self._ERROR_HOTKEY_ALREADY_REGISTERED:
+                        ctypes.set_last_error(0)
+                        ok = bool(user32.RegisterHotKey(None, self._HOTKEY_ID, mods, vk))
+                        if not ok:
+                            err = int(ctypes.get_last_error()) or err
+
+                if ok:
+                    registered = True
+                    self.active_hotkey = combo
+                    self.used_fallback = idx > 0
+                    self.failed_hotkeys = failed
+                    self.last_error = ""
+                    if failed:
+                        skipped = ", ".join(f"{h} (err {e})" for h, e in failed)
+                        log.warning("Wake hotkey fallback active: %s (unavailable: %s)", combo, skipped)
+                    break
+
+                failed.append((combo, err))
+
             if not registered:
-                log.warning("Alt+Space is already claimed by another app (error %s)", ctypes.get_last_error())
+                self.active_hotkey = None
+                self.used_fallback = False
+                self.failed_hotkeys = failed
+                summary = ", ".join(f"{h} (err {e})" for h, e in failed) or "none configured"
+                self.last_error = f"No wake hotkey available: {summary}"
+                log.warning("%s", self.last_error)
+
+            result["ok"] = registered
         finally:
             ready.set()
         if not registered:
@@ -323,6 +424,8 @@ class Win32HotkeyBackend:
     def stop(self) -> None:
         thread, thread_id = self._thread, self._thread_id
         self._thread = self._thread_id = None
+        self.active_hotkey = None
+        self.used_fallback = False
         if thread is None:
             return
         if thread_id is not None and sys.platform == "win32":
@@ -334,7 +437,7 @@ class Win32HotkeyBackend:
 
 
 class WakeWordListener:
-    """Always-on trigger source: openWakeWord ("Hey IMA") plus global Alt+Space."""
+    """Always-on trigger source: openWakeWord ("Hey IMA") plus global wake hotkey."""
 
     def __init__(
         self,
@@ -342,12 +445,16 @@ class WakeWordListener:
         settings: ImaSettings,
         *,
         hotkey_backend: HotkeyBackend | None = None,
+        wake_hotkeys: Sequence[str] | None = None,
         threshold: float | None = None,
         cooldown_s: float = 2.0,
     ) -> None:
         self._on_wake = on_wake
         self._settings = settings
-        self._hotkey: HotkeyBackend = hotkey_backend or Win32HotkeyBackend()
+        self._wake_hotkeys: tuple[str, ...] = (
+            tuple(wake_hotkeys) if wake_hotkeys is not None else DEFAULT_WAKE_HOTKEYS
+        )
+        self._hotkey: HotkeyBackend = hotkey_backend or Win32HotkeyBackend(hotkeys=self._wake_hotkeys)
         self._threshold = (
             float(threshold)
             if threshold is not None
@@ -367,6 +474,30 @@ class WakeWordListener:
         self.hotkey_active = False
         self.wake_word_active = False
         self.backend_name: str = "none"
+
+    @property
+    def active_hotkey(self) -> str | None:
+        return getattr(self._hotkey, "active_hotkey", None)
+
+    @property
+    def used_fallback(self) -> bool:
+        return bool(getattr(self._hotkey, "used_fallback", False))
+
+    @property
+    def failed_hotkeys(self) -> list[tuple[str, int]]:
+        return list(getattr(self._hotkey, "failed_hotkeys", []))
+
+    @property
+    def hotkey_warning(self) -> str:
+        if self.used_fallback and self.active_hotkey:
+            unavailable = ", ".join(h for h, _err in self.failed_hotkeys)
+            if unavailable:
+                return f"{unavailable} unavailable; using {self.active_hotkey}"
+            return f"Using fallback hotkey {self.active_hotkey}"
+        if self._started and not self.hotkey_active:
+            last = str(getattr(self._hotkey, "last_error", "") or "")
+            return last or "Global wake hotkey unavailable"
+        return ""
 
     # ------------------------------------------------------------------ lifecycle
     def start(self) -> None:
@@ -508,6 +639,9 @@ class WakeWordListener:
                     continue
                 detector.reset()
                 self._mic_released.clear()
+                if self._paused.is_set() or self._stop.is_set():
+                    self._mic_released.set()
+                    continue
                 try:
                     with sd.InputStream(**stream_kw) as stream:
                         self.wake_word_active = True
@@ -543,6 +677,9 @@ class WakeWordListener:
                     self._unpaused.wait(timeout=0.5)
                     continue
                 self._mic_released.clear()
+                if self._paused.is_set() or self._stop.is_set():
+                    self._mic_released.set()
+                    continue
                 try:
                     with sd.InputStream(
                         samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=OWW_FRAME_SAMPLES

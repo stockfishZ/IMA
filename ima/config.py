@@ -134,6 +134,10 @@ class ImaSettings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_stt_model: str = "gemini-3.5-flash-lite"
     openai_stt_model: str = "whisper-large-v3-turbo"
+    stt_provider: Literal["auto", "local", "gemini", "openai_compatible"] = "auto"
+    local_stt_model: Literal["auto", "base.en", "tiny.en"] = "auto"
+    stt_api_url: str = ""
+    stt_api_key: str = ""
     capture_max_edge: int = 1280
 
     glass_theme: GlassTheme = GlassTheme.DARK
@@ -163,6 +167,17 @@ class ImaSettings(BaseSettings):
     guide_refine_timeout_s: float = 8.0
     instant_commands_enabled: bool = True
     vad_noise_escape_enabled: bool = True
+    vad_silence_ms: int = 900
+    vad_adaptive_silence_ms: int = 700
+    wake_hotkeys: list[str] = Field(
+        default_factory=lambda: ["Alt+Space", "Ctrl+Shift+Space", "Ctrl+Alt+Space"]
+    )
+    kill_switch_hotkeys: list[str] = Field(
+        default_factory=lambda: ["F12", "Ctrl+Shift+F12", "Ctrl+Alt+Pause"]
+    )
+    screen_heartbeat_s: float = 0.0
+    auto_approve_copy: bool = True
+    auto_approve_allowlisted_apps: bool = True
     local_only_privacy: bool = False
     allow_cloud_tts: bool = True
     telemetry_enabled: bool = True

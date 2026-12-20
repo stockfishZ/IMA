@@ -223,7 +223,25 @@ def test_tiers_are_computed_locally_not_trusted_from_model(policy: ActionPolicy)
 
     copy = _proposal(ActionType.COPY_TO_CLIPBOARD, ".param R2=47k", tier=PermissionTier.READ_ONLY)
     d = policy.evaluate(copy)
-    assert d.allowed and d.tier == PermissionTier.LOW_IMPACT and d.requires_approval
+    assert d.allowed and d.tier == PermissionTier.LOW_IMPACT and not d.requires_approval
+
+    # Explicit opt-out restores Ask-Every-Time gating for clipboard copy
+    strict_policy = ActionPolicy(
+        policy._settings,
+        auto_approve_copy=False,
+        auto_approve_allowlisted_apps=False,
+    )
+    d_strict = strict_policy.evaluate(copy)
+    assert d_strict.allowed and d_strict.tier == PermissionTier.LOW_IMPACT and d_strict.requires_approval
+
+    # High-impact actions remain strictly approval-gated even under v2 defaults
+    write = _proposal(ActionType.WRITE_FILE, "data", working_dir=PROJECT + r"\notes.txt", tier=PermissionTier.READ_ONLY)
+    d_write = policy.evaluate(write)
+    assert d_write.allowed and d_write.tier == PermissionTier.STATE_CHANGING and d_write.requires_approval
+
+    shell = _shell("git status")
+    d_shell = policy.evaluate(shell)
+    assert d_shell.allowed and d_shell.tier == PermissionTier.STATE_CHANGING and d_shell.requires_approval
 
 
 @pytest.mark.parametrize(
@@ -621,9 +639,19 @@ def test_new_file_and_app_tools_policy_and_executor(policy, audit, settings: Ima
     assert policy.evaluate(_proposal(ActionType.WRITE_FILE, "x", working_dir=r"C:\outside\notes.txt")).allowed is False
     assert policy.evaluate(_proposal(ActionType.WRITE_FILE, "x", working_dir=str(env_file))).tier == PermissionTier.HARD_BLOCKED
 
-    # OPEN_APP allows notepad/calc (Tier-1 approval) and Tier-3 blocks shells/registry tools
+    # OPEN_APP auto-approves bare allowlisted benign apps in v2 defaults,
+    # respects explicit opt-out, keeps unknown/path/arg apps gated, and Tier-3 blocks shells/registry tools.
     d_app = policy.evaluate(_proposal(ActionType.OPEN_APP, "notepad"))
-    assert d_app.allowed and d_app.tier == PermissionTier.LOW_IMPACT and d_app.requires_approval
+    assert d_app.allowed and d_app.tier == PermissionTier.LOW_IMPACT and not d_app.requires_approval
+
+    strict_policy = ActionPolicy(settings, auto_approve_allowlisted_apps=False)
+    d_app_strict = strict_policy.evaluate(_proposal(ActionType.OPEN_APP, "notepad"))
+    assert d_app_strict.allowed and d_app_strict.tier == PermissionTier.LOW_IMPACT and d_app_strict.requires_approval
+
+    for gated_app in ("customtool", r"C:\Tools\app.exe", "notepad notes.txt"):
+        d_gated = policy.evaluate(_proposal(ActionType.OPEN_APP, gated_app))
+        assert d_gated.allowed and d_gated.tier == PermissionTier.LOW_IMPACT and d_gated.requires_approval, gated_app
+
     for bad_app in ("cmd.exe", "powershell.exe", "regedit.exe", "diskpart"):
         assert policy.evaluate(_proposal(ActionType.OPEN_APP, bad_app)).tier == PermissionTier.HARD_BLOCKED
 

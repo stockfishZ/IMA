@@ -238,6 +238,108 @@ _COPY_TO_CLIP_RE = re.compile(
 )
 _COPY_RE = re.compile(r"^copy\s+(.+)$", re.IGNORECASE)
 
+_LOCAL_CONTROL_PHRASES: dict[str, tuple[str, ...]] = {
+    "stop": (
+        "stop",
+        "shut up",
+        "quiet",
+        "be quiet",
+        "hush",
+        "enough",
+        "stop talking",
+        "stop listening",
+    ),
+    "cancel": (
+        "cancel",
+        "nevermind",
+        "never mind",
+        "hide",
+        "close",
+        "dismiss",
+        "go away",
+        "close chat",
+        "hide chat",
+    ),
+    "clear_screen": (
+        "clear screen",
+        "clear annotations",
+        "clear overlay",
+        "erase screen",
+    ),
+    "mute": (
+        "mute",
+        "mute voice",
+        "mute yourself",
+        "turn off voice",
+        "silence mode",
+    ),
+    "unmute": (
+        "unmute",
+        "unmute voice",
+        "turn on voice",
+        "speak again",
+        "voice on",
+    ),
+    "new_chat": (
+        "new chat",
+        "clear chat",
+        "reset chat",
+        "start over",
+        "new session",
+        "fresh chat",
+    ),
+    "show_history": (
+        "show history",
+        "open history",
+        "history",
+    ),
+    "open_settings": (
+        "open settings",
+        "settings",
+        "show settings",
+    ),
+    # Intentionally no privacy_off: disabling Privacy Shield must remain UI-only.
+    "privacy_on": (
+        "privacy on",
+        "privacy shield on",
+        "enable privacy shield",
+        "shield on",
+    ),
+    "repeat_answer": (
+        "say that again",
+        "repeat that answer",
+        "repeat what you said",
+        "repeat your answer",
+        "read that again",
+    ),
+}
+_LOCAL_CONTROL_MAP: dict[str, str] = {
+    phrase: kind
+    for kind, phrases in _LOCAL_CONTROL_PHRASES.items()
+    for phrase in phrases
+}
+
+
+def _normalize_utterance(text: str) -> tuple[str, str] | None:
+    """Strip polite wrappers and trailing punctuation, returning ``(request, cleaned)``."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if not raw or "\n" in raw or "\r" in raw or len(raw) > MAX_UTTERANCE_CHARS:
+        return None
+
+    request = _POLITE_PREFIX_RE.sub("", raw).strip()
+    if m_suf := _POLITE_SUFFIX_RE.search(request):
+        request = request[: m_suf.start()].rstrip().removesuffix(",").strip()
+    if not request:
+        return None
+
+    # Normalize curly quotes/apostrophes only on a cleaned probe for non-verbatim commands.
+    cleaned = request.replace("\u2019", "'").rstrip(" .!").strip()
+    if not cleaned:
+        return None
+    return request, cleaned
+
 
 def _unquote(s: str) -> str | None:
     s = s.strip()
@@ -308,6 +410,28 @@ def _resolve_path_str(raw: str, default_root: Path | None) -> str:
     if not p.is_absolute() and default_root is not None:
         return str((default_root / p).resolve(strict=False))
     return clean
+
+
+@dataclass(frozen=True)
+class LocalControlCommand:
+    """Exact local control utterance matched without invoking the VLM."""
+
+    kind: str
+    raw_text: str
+    matched_phrase: str
+
+
+def match_local_control(text: str) -> LocalControlCommand | None:
+    """Return a ``LocalControlCommand`` for exact control phrases, else ``None``."""
+    parts = _normalize_utterance(text)
+    if parts is None:
+        return None
+    _, cleaned = parts
+    phrase = " ".join(cleaned.lower().split())
+    kind = _LOCAL_CONTROL_MAP.get(phrase)
+    if kind is None:
+        return None
+    return LocalControlCommand(kind=kind, raw_text=text, matched_phrase=phrase)
 
 
 @dataclass(frozen=True)
@@ -412,24 +536,16 @@ class InstantCommandMatcher:
         self._last_match = (self._clock(), match_obj)
         return match_obj
 
+    def match_control(self, text: str) -> LocalControlCommand | None:
+        """Match exact local control commands without mutating ``_last_match``."""
+        return match_local_control(text)
+
     def match(self, text: str) -> InstantMatch | None:
         """Return an ``InstantMatch`` for clear local commands, else ``None`` for VLM."""
-        if not isinstance(text, str):
+        parts = _normalize_utterance(text)
+        if parts is None:
             return None
-        raw = text.strip()
-        if not raw or "\n" in raw or "\r" in raw or len(raw) > MAX_UTTERANCE_CHARS:
-            return None
-
-        request = _POLITE_PREFIX_RE.sub("", raw).strip()
-        if m_suf := _POLITE_SUFFIX_RE.search(request):
-            request = request[: m_suf.start()].rstrip().removesuffix(",").strip()
-        if not request:
-            return None
-
-        # Normalize curly quotes/apostrophes only on a cleaned probe for non-verbatim commands.
-        cleaned = request.replace("\u2019", "'").rstrip(" .!").strip()
-        if not cleaned:
-            return None
+        request, cleaned = parts
 
         # 1. Repeat ("again", "one more time", "repeat") within repeat_window_s.
         if _REPEAT_RE.match(cleaned):

@@ -295,6 +295,28 @@ def _build_refine_messages(
     ]
 
 
+async def _build_refine_messages_async(
+    image: Any,
+    crop_rect: PixelRect,
+    target: str,
+    context: str,
+    max_edge: int,
+) -> list[dict[str, Any]]:
+    if _crop_area(crop_rect) >= 16_384:
+        uri = await asyncio.to_thread(encode_crop, image, crop_rect, max_edge=max_edge)
+    else:
+        uri = encode_crop(image, crop_rect, max_edge=max_edge)
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": build_refine_prompt(target, context)},
+                {"type": "image_url", "image_url": {"url": uri}},
+            ],
+        }
+    ]
+
+
 async def _refine_box_detailed(
     image: Any,
     box: Box2D,
@@ -304,6 +326,7 @@ async def _refine_box_detailed(
     timeout: float,
     context: str = "",
     max_edge: int = DEFAULT_MAX_EDGE,
+    deadline: float | None = None,
 ) -> tuple[Box2D | None, bool, PixelRect | None]:
     """Refine one box with a single wide-crop retry on explicit ``{"box_2d": null}``."""
     stage = "tight"
@@ -312,7 +335,7 @@ async def _refine_box_detailed(
     try:
         size = (int(image.size[0]), int(image.size[1]))
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + max(0.1, float(timeout))
+        eff_deadline = deadline if deadline is not None else (loop.time() + max(0.1, float(timeout)))
 
         crop_rect = compute_refine_crop(
             box,
@@ -321,8 +344,11 @@ async def _refine_box_detailed(
             min_frac=DEFAULT_MIN_CROP_FRAC,
         )
         last_crop = crop_rect
-        messages = _build_refine_messages(image, crop_rect, target, context, max_edge)
-        reply = await asyncio.wait_for(model_call(messages), timeout=max(0.1, deadline - loop.time()))
+        messages = await _build_refine_messages_async(image, crop_rect, target, context, max_edge)
+        remaining = eff_deadline - loop.time()
+        if remaining <= 0.05:
+            return None, False, crop_rect
+        reply = await asyncio.wait_for(model_call(messages), timeout=max(0.1, remaining))
         crop_box, is_explicit_null = _parse_refine_status(reply)
         if crop_box is not None:
             refined = crop_box_to_window_box(crop_box, crop_rect, size)
@@ -375,7 +401,7 @@ async def _refine_box_detailed(
             )
             return None, False, crop_rect
 
-        remaining = deadline - loop.time()
+        remaining = eff_deadline - loop.time()
         if remaining <= _MIN_RETRY_BUDGET_S:
             log.info(
                 "Grounding refine null (insufficient budget %.2fs for wide retry): target=%r orig=%s crop=%s",
@@ -397,8 +423,11 @@ async def _refine_box_detailed(
         stage = "wide"
         retried_wide = True
         last_crop = wide_crop
-        wide_messages = _build_refine_messages(image, wide_crop, target, context, max_edge)
-        wide_reply = await asyncio.wait_for(model_call(wide_messages), timeout=max(0.1, deadline - loop.time()))
+        wide_messages = await _build_refine_messages_async(image, wide_crop, target, context, max_edge)
+        remaining = eff_deadline - loop.time()
+        if remaining <= 0.05:
+            return None, True, wide_crop
+        wide_reply = await asyncio.wait_for(model_call(wide_messages), timeout=max(0.1, remaining))
         wide_box, wide_explicit_null = _parse_refine_status(wide_reply)
         if wide_box is not None:
             refined = crop_box_to_window_box(wide_box, wide_crop, size)
@@ -553,19 +582,19 @@ async def refine_annotation_items(
     timeout: float,
     context: str = "",
     max_refines: int = MAX_REFINES_PER_CALL,
+    max_concurrency: int = MAX_REFINES_PER_CALL,
     default_space: str = "norm1000",
     skip_indices: set[int] | None = None,
 ) -> tuple[list[Any], list[RefineOutcome]]:
-    """Refine coordinate-based items sequentially within an overall ``timeout`` budget."""
+    """Refine coordinate-based items concurrently within an overall ``timeout`` budget."""
     out = [copy.deepcopy(it) for it in items]
     outcomes: list[RefineOutcome] = []
-    if image is None:
+    if image is None or max_refines <= 0:
         return out, outcomes
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(0.1, float(timeout))
-    attempted = 0
+
+    selected: list[tuple[int, Box2D, bool, str]] = []
     for idx, item in enumerate(out):
-        if attempted >= max_refines:
+        if len(selected) >= max_refines:
             break
         if skip_indices and idx in skip_indices:
             continue
@@ -582,44 +611,102 @@ async def refine_annotation_items(
             is_point = box is not None
         if box is None:
             continue
-        remaining = deadline - loop.time()
-        if remaining <= 0.05:
-            break
-        attempted += 1
         raw_label = item.get("label") if item.get("label") is not None else item.get("text")
         target = str(raw_label).strip() if raw_label is not None else ""
-        refined, retried_wide, crop_rect = await _refine_box_detailed(
-            image,
-            box,
-            target,
-            model_call,
-            timeout=remaining,
-            context=context,
-        )
-        if refined is None:
-            log.info(
-                "Grounding refine kept original: idx=%d target=%r box=%s retried_wide=%s",
-                idx,
-                target,
-                _fmt_box(box),
-                retried_wide,
+        selected.append((idx, box, is_point, target))
+
+    if not selected:
+        return out, outcomes
+
+    load_fn = getattr(image, "load", None)
+    if callable(load_fn):
+        load_fn()
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.1, float(timeout))
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+
+    async def _run_one(
+        idx: int,
+        box: Box2D,
+        is_point: bool,
+        target: str,
+    ) -> tuple[RefineOutcome, bool] | None:
+        async with sem:
+            remaining = deadline - loop.time()
+            if remaining <= 0.05:
+                log.info(
+                    "Grounding refine skipped (deadline exhausted): idx=%d target=%r box=%s",
+                    idx,
+                    target,
+                    _fmt_box(box),
+                )
+                return None
+            try:
+                refined, retried_wide, crop_rect = await _refine_box_detailed(
+                    image,
+                    box,
+                    target,
+                    model_call,
+                    timeout=remaining,
+                    context=context,
+                    deadline=deadline,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                log.info(
+                    "Grounding refine kept original (error): idx=%d target=%r box=%s err=%s",
+                    idx,
+                    target,
+                    _fmt_box(box),
+                    exc,
+                )
+                return None
+            if refined is None:
+                log.info(
+                    "Grounding refine kept original: idx=%d target=%r box=%s retried_wide=%s",
+                    idx,
+                    target,
+                    _fmt_box(box),
+                    retried_wide,
+                )
+                return None
+            return (
+                RefineOutcome(
+                    index=idx,
+                    target=target,
+                    original=box,
+                    refined=refined,
+                    retried_wide=retried_wide,
+                    crop_rect=crop_rect,
+                ),
+                is_point,
             )
+
+    tasks = [
+        asyncio.create_task(_run_one(idx, box, is_point, target))
+        for idx, box, is_point, target in selected
+    ]
+    try:
+        results = await asyncio.gather(*tasks)
+    except BaseException:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+
+    for res in results:
+        if res is None:
             continue
-        ymin, xmin, ymax, xmax = refined
+        outcome, is_point = res
+        ymin, xmin, ymax, xmax = outcome.refined
         if is_point:
-            item["point_2d"] = [round((ymin + ymax) * 0.5), round((xmin + xmax) * 0.5)]
+            out[outcome.index]["point_2d"] = [round((ymin + ymax) * 0.5), round((xmin + xmax) * 0.5)]
         else:
-            item["box_2d"] = [round(ymin), round(xmin), round(ymax), round(xmax)]
-        outcomes.append(
-            RefineOutcome(
-                index=idx,
-                target=target,
-                original=box,
-                refined=refined,
-                retried_wide=retried_wide,
-                crop_rect=crop_rect,
-            )
-        )
+            out[outcome.index]["box_2d"] = [round(ymin), round(xmin), round(ymax), round(xmax)]
+        outcomes.append(outcome)
     return out, outcomes
 
 
@@ -631,6 +718,7 @@ async def refine_annotation_payload(
     timeout: float,
     context: str = "",
     max_refines: int = MAX_REFINES_PER_CALL,
+    max_concurrency: int = MAX_REFINES_PER_CALL,
     skip_indices: set[int] | None = None,
 ) -> tuple[str, list[RefineOutcome]]:
     """Refine a JSON annotate_screen payload; returns the (possibly unchanged) payload and outcomes."""
@@ -654,6 +742,7 @@ async def refine_annotation_payload(
             timeout=timeout,
             context=context,
             max_refines=max_refines,
+            max_concurrency=max_concurrency,
             default_space=default_space,
             skip_indices=skip_indices,
         )

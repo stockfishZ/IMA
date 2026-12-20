@@ -336,6 +336,7 @@ class ActionExecutor:
         self.shell_timeout_seconds = shell_timeout_seconds
         self.shell_output_cap_bytes = shell_output_cap_bytes
         self._proc_lock = threading.Lock()
+        self._clipboard_lock = threading.Lock()
         self._active_proc: subprocess.Popen[bytes] | None = None
         self._killed_event = threading.Event()
 
@@ -406,7 +407,8 @@ class ActionExecutor:
             return self._execute_paste(proposal, decision.tier, session_id)
         if action == ActionType.COPY_TO_CLIPBOARD:
             try:
-                self._clipboard.set_text(proposal.payload)
+                with self._clipboard_lock:
+                    self._clipboard.set_text(proposal.payload)
             except ClipboardBusyError as exc:
                 self._audit_entry(
                     proposal, session_id=session_id, tier=decision.tier, decision="cancelled", result_status="clipboard_busy"
@@ -496,23 +498,30 @@ class ActionExecutor:
         if err is not None:
             return err
 
-        prior_clip = self._clipboard.snapshot()
-        try:
-            self._clipboard.set_text(proposal.payload)
-            # Re-verify foreground window immediately before synthesizing Ctrl+V
-            actual_before_key = self._verify_fg(target)
-            err = self._verify_safe_actual_window(proposal, actual_before_key, tier, session_id)
-            if err is not None:
-                return err
-            self._keyboard.send_ctrl_v()
-            self._sleep(_CLIPBOARD_RESTORE_DELAY_SECONDS)
-        except ClipboardBusyError as exc:
+        clipboard_error: str | None = None
+        window_err: ActionResult | None = None
+        with self._clipboard_lock:
+            prior_clip = self._clipboard.snapshot()
+            try:
+                self._clipboard.set_text(proposal.payload)
+                # Re-verify foreground window immediately before synthesizing Ctrl+V
+                actual_before_key = self._verify_fg(target)
+                window_err = self._verify_safe_actual_window(proposal, actual_before_key, tier, session_id)
+                if window_err is None:
+                    self._keyboard.send_ctrl_v()
+                    self._sleep(_CLIPBOARD_RESTORE_DELAY_SECONDS)
+            except ClipboardBusyError as exc:
+                clipboard_error = str(exc)
+            finally:
+                self._clipboard.restore(prior_clip)
+
+        if window_err is not None:
+            return window_err
+        if clipboard_error is not None:
             self._audit_entry(
                 proposal, session_id=session_id, tier=tier, decision="cancelled", result_status="clipboard_busy"
             )
-            return ActionResult(ok=False, decision="cancelled", error=str(exc))
-        finally:
-            self._clipboard.restore(prior_clip)
+            return ActionResult(ok=False, decision="cancelled", error=clipboard_error)
 
         self._audit_entry(proposal, session_id=session_id, tier=tier, decision="approved", result_status="ok")
         return ActionResult(ok=True, decision="approved", output=f"Pasted to {target.process_name}")

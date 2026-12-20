@@ -104,13 +104,15 @@ def normalize_pcm16(
     return (boosted * 32767.0).astype(np.int16)
 
 
-def play_wake_chime() -> None:
+def play_wake_chime(duration_ms: int = 75) -> None:
     """Play a brief, non-blocking ascending two-tone activation chime when sounddevice is usable."""
     try:
         import sounddevice as sd
 
         sr = 24000
-        dur1, dur2 = int(sr * 0.055), int(sr * 0.075)
+        total_s = max(0.03, float(duration_ms) / 1000.0)
+        dur1 = max(1, int(round(sr * (total_s * 0.42))))
+        dur2 = max(1, int(round(sr * (total_s * 0.58))))
         t1 = np.arange(dur1, dtype=np.float32) / sr
         t2 = np.arange(dur2, dtype=np.float32) / sr
         env1 = np.sin(np.pi * np.arange(dur1, dtype=np.float32) / max(1, dur1 - 1))
@@ -163,6 +165,9 @@ class AudioRecorder:
         noise_steady_db: float = 6.0,
         device: str | int | None = None,
         frame_source: FrameSource | None = None,
+        on_rms: Callable[[float], None] | None = None,
+        ignore_leading_ms: int = 0,
+        adaptive_silence_ms: int | None = None,
     ) -> None:
         self.sample_rate = sample_rate
         self.frame_ms = frame_ms
@@ -175,6 +180,9 @@ class AudioRecorder:
         self.noise_escape_db = noise_escape_db
         self.noise_steady_db = noise_steady_db
         self.device = resolve_input_device(device) if device not in (None, "") else None
+        self.on_rms = on_rms
+        self.ignore_leading_ms = max(0, int(ignore_leading_ms))
+        self.adaptive_silence_ms = adaptive_silence_ms
         self.last_error: str | None = None
         self._frame_source: FrameSource = frame_source or _sounddevice_frames(sample_rate, device=self.device)
 
@@ -189,11 +197,21 @@ class AudioRecorder:
         silence_frames_needed = max(1, int(self.silence_ms / self.frame_ms))
         no_speech_frames = max(1, int(self.no_speech_timeout_s * 1000 / self.frame_ms))
         pre_roll_frames = max(0, int(self.pre_roll_ms / self.frame_ms))
+        ignore_leading_frames = (
+            max(0, int(self.ignore_leading_ms / self.frame_ms)) if self.ignore_leading_ms > 0 else 0
+        )
+        adaptive_frames_needed = (
+            max(1, int(self.adaptive_silence_ms / self.frame_ms))
+            if self.adaptive_silence_ms is not None and self.adaptive_silence_ms > 0
+            else None
+        )
+        adaptive_min_speech_frames = max(1, int(1800 / self.frame_ms))
         escape_frames_needed = (
             max(1, int(self.noise_escape_ms / self.frame_ms))
             if self.noise_escape_enabled and self.noise_escape_ms > 0
             else 0
         )
+        on_rms = self.on_rms
 
         def cancelled() -> bool:
             return cancel_event is not None and cancel_event.is_set()
@@ -208,8 +226,11 @@ class AudioRecorder:
         noise_floor = 0.0
         speaking = False
         trailing_silence = 0
+        clean_silence_frames = 0
         pre_seen = 0
         speech_frames = 0
+        active_speech_frames = 0
+        onset_pre_roll_len = 0
         min_speech_frames = min(2, max_frames)
         peak_db = -120.0
         steady_frames = 0
@@ -221,6 +242,11 @@ class AudioRecorder:
                 if cancelled():
                     return b""
                 level = rms_level(frame)
+                if on_rms is not None:
+                    try:
+                        on_rms(max(0.0, min(1.0, float(level))))
+                    except Exception:
+                        pass
                 db = 20.0 * math.log10(level) if level > 0.0 else -120.0
                 start_thresh = max(self.energy_threshold, noise_floor * 2.4)
                 sustain_thresh = max(self.energy_threshold * 0.65, noise_floor * 1.8)
@@ -228,18 +254,28 @@ class AudioRecorder:
 
                 if not speaking:
                     pre_seen += 1
+                    if pre_seen <= ignore_leading_frames:
+                        pre_roll.append(frame)
+                        if len(pre_roll) > pre_roll_frames:
+                            del pre_roll[: len(pre_roll) - pre_roll_frames]
+                        if pre_seen >= no_speech_frames:
+                            return b""
+                        continue
                     if loud:
                         pending_speech.append(frame)
                         pending_dbs.append(db)
                         if len(pending_speech) >= min_speech_frames:
                             speaking = True
+                            onset_pre_roll_len = len(pre_roll)
                             captured.extend(pre_roll)
                             captured.extend(pending_speech)
                             speech_frames = len(pending_speech)
+                            active_speech_frames = len(pending_speech)
                             peak_db = max(pending_dbs)
                             pending_speech.clear()
                             pending_dbs.clear()
                             trailing_silence = 0
+                            clean_silence_frames = 0
                             steady_frames = 0
                     else:
                         if pending_speech:
@@ -258,8 +294,10 @@ class AudioRecorder:
                     captured.append(frame)
                     speech_frames += 1
                     if loud:
+                        active_speech_frames += 1
                         peak_db = max(peak_db, db)
                         trailing_silence = 0
+                        clean_silence_frames = 0
                         if db > peak_db - self.noise_escape_db:
                             steady_frames = 0
                         else:
@@ -273,9 +311,19 @@ class AudioRecorder:
                                 steady_frames = 1
                     else:
                         trailing_silence += 1
+                        quiet_floor = max(noise_floor * 1.2, self.energy_threshold * 0.25)
+                        if level <= quiet_floor:
+                            clean_silence_frames += 1
+                        else:
+                            clean_silence_frames = 0
 
+                    adaptive_stop = (
+                        adaptive_frames_needed is not None
+                        and active_speech_frames >= adaptive_min_speech_frames
+                        and clean_silence_frames >= adaptive_frames_needed
+                    )
                     escaped = escape_frames_needed > 0 and steady_frames >= escape_frames_needed
-                    if trailing_silence >= silence_frames_needed or escaped or speech_frames >= max_frames:
+                    if trailing_silence >= silence_frames_needed or adaptive_stop or escaped or speech_frames >= max_frames:
                         break
         except Exception as exc:  # no mic / PortAudio failure -> degrade, never crash the caller
             self.last_error = f"{type(exc).__name__}: {exc}"
@@ -284,6 +332,16 @@ class AudioRecorder:
 
         if cancelled() or not captured:
             return b""
+        lead_keep_frames = max(0, int(240 / self.frame_ms))
+        if onset_pre_roll_len > lead_keep_frames:
+            drop_lead = onset_pre_roll_len - lead_keep_frames
+            if drop_lead < len(captured):
+                del captured[:drop_lead]
+        if trailing_silence > 0:
+            tail_keep_frames = max(1, int(150 / self.frame_ms))
+            drop_tail = trailing_silence - min(trailing_silence, tail_keep_frames)
+            if 0 < drop_tail < len(captured):
+                del captured[-drop_tail:]
         combined = normalize_pcm16(np.concatenate(captured))
         pcm = combined.astype("<i2", copy=False).tobytes()
         return pcm16_to_wav(pcm, self.sample_rate)

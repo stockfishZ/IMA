@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 import uuid
+import wave
 import webbrowser
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -23,13 +24,14 @@ from PySide6.QtWidgets import QApplication
 
 from ima.actions.audit import AuditLogger
 from ima.actions.executor import ActionExecutor
-from ima.actions.instant import InstantCommandMatcher, InstantMatch
+from ima.actions.instant import InstantCommandMatcher, InstantMatch, LocalControlCommand
 from ima.actions.kill_switch import KillSwitch
 from ima.actions.policy import ActionPolicy
 from ima.audio.recorder import AudioRecorder, play_wake_chime
 from ima.audio.speech_filter import IncrementalSpeechChunker, filter_for_speech
+from ima.audio.stt import LocalSherpaSTT
 from ima.audio.tts import LocalTTS, SpeechStream
-from ima.audio.wake_word import WakeWordListener
+from ima.audio.wake_word import WakeWordListener, parse_hotkey
 from ima.client.gateway_client import (
     GatewayClient,
     GatewayConfigError,
@@ -88,7 +90,12 @@ from ima.ui.tray_settings import (
     format_sync_path_diagnostic,
     is_linux_drive_sync_path,
 )
-from ima.vision.capture import CaptureError, ScreenCapturer, exclude_window_from_capture
+from ima.vision.capture import (
+    CaptureError,
+    ScreenCapturer,
+    exclude_window_from_capture,
+    extract_ui_for_capture,
+)
 from ima.vision.change_gate import ChangeGate
 from ima.vision.grounding_refine import apply_zoom_relative_payload, refine_annotation_payload
 from ima.vision.privacy_guard import PrivacyBlockedError, PrivacyGuard
@@ -494,6 +501,53 @@ def _explicit_screen_look_request(prompt: str) -> bool:
     return bool(_EXPLICIT_SCREEN_LOOK_RE.search(prompt or ""))
 
 
+_DEFAULT_KILL_HOTKEYS: tuple[str, ...] = ("F12", "Ctrl+Shift+F12", "Ctrl+Alt+Pause")
+_MOD_NOREPEAT = 0x4000
+_UI_EXTRACT_CUE_RE = re.compile(
+    r"\b(?:where|click|button|find|point|show|highlight|box|arrow|guide|"
+    r"icon|tab|menu|field|settings?|screen|this|that|here)\b",
+    re.IGNORECASE,
+)
+
+
+def _should_extract_ui(prompt: str) -> bool:
+    """Return True when the prompt hints at pointing, UI elements, or screen guidance."""
+    return bool(_UI_EXTRACT_CUE_RE.search(prompt or ""))
+
+
+def _parse_kill_switch_hotkeys(
+    specs: list[str] | tuple[str, ...] | None,
+) -> tuple[tuple[int, int, str], ...] | None:
+    """Convert custom hotkey strings to KillSwitch candidates; None keeps tuned defaults."""
+    cleaned = tuple(s.strip() for s in (specs or ()) if s and s.strip())
+    if not cleaned or tuple(s.lower() for s in cleaned) == tuple(
+        s.lower() for s in _DEFAULT_KILL_HOTKEYS
+    ):
+        return None
+    candidates: list[tuple[int, int, str]] = []
+    for spec in cleaned:
+        try:
+            mods, vk = parse_hotkey(spec)
+        except ValueError as exc:
+            log.warning("Ignoring invalid kill-switch hotkey %r: %s", spec, exc)
+            continue
+        candidates.append((mods | _MOD_NOREPEAT, vk, spec))
+        if mods == 0:
+            candidates.append((0, vk, spec))
+    return tuple(candidates) if candidates else None
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if callable ``fn`` accepts keyword argument ``kwarg``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
 def _collect_runtime_secrets(settings: ImaSettings) -> list[str]:
     """Gather configured tokens and API keys for log/telemetry redaction."""
     secrets_list: list[str] = []
@@ -502,6 +556,7 @@ def _collect_runtime_secrets(settings: ImaSettings) -> list[str]:
         settings.resolve_gateway_token(),
         settings.fallback_gateway_token,
         settings.resolve_gemini_api_key(),
+        settings.stt_api_key,
     ):
         clean = (candidate or "").strip()
         if clean and clean not in secrets_list:
@@ -573,6 +628,9 @@ class ImaController(QObject):
     # Cross-thread signals (AutoConnection safely queues calls from background Win32 / audio threads onto Qt thread)
     _wake_signal = Signal(str)
     _kill_signal = Signal()
+    _audio_rms_signal = Signal(float)
+    _kill_registered_signal = Signal(bool, str)
+    audio_rms_changed = Signal(float)
 
     def __init__(
         self,
@@ -588,10 +646,11 @@ class ImaController(QObject):
         audit: AuditLogger | None = None,
         executor: ActionExecutor | None = None,
         kill_switch: KillSwitch | None = None,
-        gateway_client: GatewayClient | GeminiClient | None = None,
+        gateway_client: GatewayClient | GeminiClient | OpenCodeClient | None = None,
         session_monitor: SessionMonitor | None = None,
         wake_word: WakeWordListener | None = None,
         recorder: AudioRecorder | None = None,
+        local_stt: LocalSherpaSTT | None = None,
         tts: LocalTTS | None = None,
         orb: OrbWindow | None = None,
         hud: HudWindow | None = None,
@@ -627,7 +686,13 @@ class ImaController(QObject):
             enabled=self.settings.telemetry_enabled,
             extra_secrets=extra_secrets,
         )
-        self.change_gate = change_gate or ChangeGate()
+        self.change_gate = change_gate or ChangeGate(
+            heartbeat_s=(
+                float(self.settings.screen_heartbeat_s)
+                if self.settings.screen_heartbeat_s > 0
+                else None
+            )
+        )
 
         # Active session
         existing_sessions = self.store.list_sessions(limit=1)
@@ -645,7 +710,12 @@ class ImaController(QObject):
         )
 
         # Safety & Actions
-        self.policy = policy or ActionPolicy(self.settings, privacy_guard=self.privacy_guard)
+        self.policy = policy or ActionPolicy(
+            self.settings,
+            privacy_guard=self.privacy_guard,
+            auto_approve_copy=self.settings.auto_approve_copy,
+            auto_approve_allowlisted_apps=self.settings.auto_approve_allowlisted_apps,
+        )
         self.executor = executor or ActionExecutor(self.policy, self.audit)
         default_root = (
             self.settings.allowed_project_roots[0]
@@ -656,7 +726,11 @@ class ImaController(QObject):
 
         # Gateway & Session Monitor
         self._last_backend_error: str = ""
-        self.gateway_client: GatewayClient | GeminiClient | None = (
+        self._using_fallback_backend: bool = False
+        self._fallback_reason: str = ""
+        self._stt_client: GeminiClient | GatewayClient | None = None
+        self._stt_client_signature: tuple[Any, ...] | None = None
+        self.gateway_client: GatewayClient | GeminiClient | OpenCodeClient | None = (
             gateway_client if gateway_client is not None else self._build_backend_client()
         )
         self._active_backend_signature = self._backend_signature()
@@ -668,9 +742,24 @@ class ImaController(QObject):
         )
 
         # Audio & Voice
+        self._last_rms_emit_t: float = 0.0
+        self.last_audio_rms: float = 0.0
+        self._last_wake_hotkey_label: str | None = None
+        self._last_kill_hotkey_label: str | None = None
+        self.local_stt = (
+            local_stt
+            if local_stt is not None
+            else LocalSherpaSTT(
+                models_root=self.settings.data_dir / "models" / "stt",
+                model_name=self.settings.local_stt_model,
+            )
+        )
         self.recorder = recorder or AudioRecorder(
             device=self.settings.mic_device or None,
             noise_escape_enabled=self.settings.vad_noise_escape_enabled,
+            silence_ms=self.settings.vad_silence_ms,
+            adaptive_silence_ms=(self.settings.vad_adaptive_silence_ms or None),
+            on_rms=self._on_audio_rms_from_thread,
         )
         self.tts = tts or LocalTTS(
             enabled=self.settings.tts_enabled,
@@ -694,6 +783,7 @@ class ImaController(QObject):
         self.wake_word = wake_word or WakeWordListener(
             self._on_wake_from_thread,
             self.settings,
+            wake_hotkeys=self.settings.wake_hotkeys,
             threshold=self.settings.wake_word_threshold,
         )
 
@@ -702,6 +792,8 @@ class ImaController(QObject):
             self._on_kill_from_thread,
             audit=self.audit,
             session_id=self.session_id,
+            fallback_hotkeys=_parse_kill_switch_hotkeys(self.settings.kill_switch_hotkeys),
+            on_registered=self._on_kill_switch_registered_from_thread,
         )
 
         # Apple Liquid Glass UI & Guide Mode Overlay
@@ -760,6 +852,8 @@ class ImaController(QObject):
     def _connect_signals(self) -> None:
         self._wake_signal.connect(self._on_wake_qt)
         self._kill_signal.connect(self._on_kill_qt)
+        self._audio_rms_signal.connect(self._on_audio_rms_qt)
+        self._kill_registered_signal.connect(self._on_kill_registered_qt)
 
         self.orb.clicked.connect(self._on_orb_clicked)
         self.orb.double_clicked.connect(self._on_orb_double_clicked)
@@ -819,8 +913,174 @@ class ImaController(QObject):
             bool(self.settings.local_only_privacy),
         )
 
-    async def _transcribe_voice(self, wav_bytes: bytes) -> str:
-        """Transcribe audio via the active client, falling back to Gemini STT if unsupported."""
+    def _stt_signature(
+        self,
+        kind: str,
+        *,
+        url: str = "",
+        key: str = "",
+        model: str = "",
+        stt_model: str = "",
+    ) -> tuple[Any, ...]:
+        return (
+            kind,
+            (url or "").strip().rstrip("/"),
+            (key or "").strip(),
+            (model or "").strip(),
+            (stt_model or "").strip(),
+            bool(self.settings.local_only_privacy),
+        )
+
+    def _close_stt_client_async(self) -> None:
+        client = self._stt_client
+        self._stt_client = None
+        self._stt_client_signature = None
+        if client is not None:
+            self._schedule_coro(client.close())
+
+    def _get_or_create_stt_client(
+        self,
+        kind: str,
+        *,
+        url: str = "",
+        key: str = "",
+        model: str = "",
+        stt_model: str = "",
+    ) -> GeminiClient | GatewayClient:
+        sig = self._stt_signature(kind, url=url, key=key, model=model, stt_model=stt_model)
+        if self._stt_client is not None and self._stt_client_signature == sig:
+            return self._stt_client
+        self._close_stt_client_async()
+        policy = self._build_egress_policy()
+        if kind == "gemini":
+            client: GeminiClient | GatewayClient = GeminiClient(
+                key,
+                model=model,
+                stt_model=stt_model,
+                egress_policy=policy,
+            )
+        else:
+            stt_settings = self.settings.model_copy(
+                update={"gateway_url": url, "gateway_token": key}
+            )
+            client = GatewayClient(
+                stt_settings,
+                egress_policy=policy,
+                api_mode="openai_compatible",
+                stt_model=stt_model,
+            )
+        self._stt_client = client
+        self._stt_client_signature = sig
+        return client
+
+    async def _try_local_stt(self, wav_bytes: bytes) -> tuple[bool, str]:
+        """Attempt offline sherpa-onnx Whisper STT. Returns ``(handled, transcript)``."""
+        provider = str(self.settings.stt_provider or "auto").strip().lower()
+        if provider not in ("auto", "local"):
+            return False, ""
+        if self.local_stt is None or not self.local_stt.available():
+            if provider == "local":
+                raise GatewayUnavailableError(
+                    "Local Whisper STT model is not available",
+                    kind="unavailable",
+                    retryable=False,
+                )
+            return False, ""
+        try:
+            text = await asyncio.to_thread(self.local_stt.transcribe_wav_bytes, wav_bytes)
+            return True, text
+        except (wave.Error, ValueError, EOFError) as exc:
+            if provider == "local":
+                raise GatewayUnavailableError(
+                    f"Local STT audio decode failed: {exc}",
+                    kind="audio_error",
+                    retryable=False,
+                ) from exc
+            log.debug("Local STT skipped invalid WAV in auto mode (%s); falling back to cloud STT", exc)
+            return False, ""
+        except Exception as exc:
+            if provider == "local":
+                raise GatewayUnavailableError(
+                    f"Local STT failed: {exc}",
+                    kind="unavailable",
+                    retryable=False,
+                ) from exc
+            log.warning("Local STT failed in auto mode (%s); falling back to cloud STT", exc)
+            return False, ""
+
+    async def _transcribe_voice(self, wav_bytes: bytes, *, skip_local: bool = False) -> str:
+        """Transcribe audio via local Whisper, dedicated STT endpoint, active client, or Gemini fallback."""
+        provider = str(self.settings.stt_provider or "auto").strip().lower()
+        if not skip_local and provider in ("auto", "local"):
+            handled, local_text = await self._try_local_stt(wav_bytes)
+            if handled:
+                return local_text
+            if provider == "local":
+                raise GatewayUnavailableError(
+                    "Local Whisper STT model is not available",
+                    kind="unavailable",
+                    retryable=False,
+                )
+
+        if provider == "gemini":
+            if self.settings.local_only_privacy:
+                raise GatewayUnavailableError(
+                    "Cloud Gemini STT blocked by local_only privacy",
+                    kind="egress_blocked",
+                    retryable=False,
+                )
+            gem_key = self.settings.resolve_gemini_api_key()
+            if not gem_key:
+                raise GatewayUnavailableError(
+                    "Missing GEMINI_API_KEY for Gemini STT",
+                    kind="unavailable",
+                    retryable=False,
+                )
+            stt_client = self._get_or_create_stt_client(
+                "gemini",
+                key=gem_key,
+                model=self.settings.gemini_model,
+                stt_model=self.settings.gemini_stt_model,
+            )
+            return await stt_client.transcribe(wav_bytes, prompt=DEFAULT_STT_PROMPT)
+
+        stt_url = (self.settings.stt_api_url or "").strip()
+        if stt_url and provider in ("auto", "openai_compatible"):
+            if self.settings.local_only_privacy:
+                if provider == "openai_compatible":
+                    raise GatewayUnavailableError(
+                        "Cloud STT blocked by local_only privacy",
+                        kind="egress_blocked",
+                        retryable=False,
+                    )
+            else:
+                stt_key = (self.settings.stt_api_key or "").strip()
+                if not stt_key:
+                    stt_host = (urlparse(stt_url).hostname or "").lower()
+                    gw_host = (urlparse((self.settings.gateway_url or "").strip()).hostname or "").lower()
+                    if stt_host and stt_host == gw_host:
+                        stt_key = self.settings.resolve_gateway_token()
+                if stt_key:
+                    stt_client = self._get_or_create_stt_client(
+                        "openai_compatible",
+                        url=stt_url,
+                        key=stt_key,
+                        stt_model=self.settings.openai_stt_model,
+                    )
+                    return await stt_client.transcribe(wav_bytes, prompt=DEFAULT_STT_PROMPT)
+                if provider == "openai_compatible":
+                    raise GatewayUnavailableError(
+                        "Missing stt_api_key for configured stt_api_url",
+                        kind="unavailable",
+                        retryable=False,
+                    )
+        elif provider == "openai_compatible" and self.gateway_client is None:
+            raise GatewayUnavailableError(
+                "No STT endpoint configured",
+                kind="unavailable",
+                retryable=False,
+            )
+
         assert self.gateway_client is not None
         try:
             return await self.gateway_client.transcribe(wav_bytes, prompt=DEFAULT_STT_PROMPT)
@@ -838,16 +1098,13 @@ class ImaController(QObject):
                 "Active provider returned HTTP %s on /audio/transcriptions; falling back to Gemini STT",
                 exc.status_code,
             )
-            stt_client = GeminiClient(
-                fallback_key,
+            stt_client = self._get_or_create_stt_client(
+                "gemini",
+                key=fallback_key,
                 model=self.settings.gemini_model,
                 stt_model=self.settings.gemini_stt_model,
-                egress_policy=self._build_egress_policy(),
             )
-            try:
-                return await stt_client.transcribe(wav_bytes, prompt=DEFAULT_STT_PROMPT)
-            finally:
-                await stt_client.close()
+            return await stt_client.transcribe(wav_bytes, prompt=DEFAULT_STT_PROMPT)
 
     def _try_build_fallback_client(self, policy: EgressPolicy) -> GatewayClient | None:
         fb_url = (self.settings.fallback_gateway_url or "").strip()
@@ -875,21 +1132,31 @@ class ImaController(QObject):
 
     def _build_backend_client(self) -> GatewayClient | GeminiClient | OpenCodeClient | None:
         self._last_backend_error = ""
+        self._using_fallback_backend = False
+        self._fallback_reason = ""
         policy = self._build_egress_policy()
         mode = self.settings.effective_backend_mode()
+
+        def _fallback(reason: str) -> GatewayClient | None:
+            fb = self._try_build_fallback_client(policy)
+            if fb is not None:
+                self._using_fallback_backend = True
+                self._fallback_reason = reason or f"Primary {mode} backend unavailable"
+            return fb
 
         if mode == "opencode_cli":
             try:
                 return OpenCodeClient(
                     model=self.settings.opencode_model,
                     egress_policy=policy,
+                    verify_executable=True,
                 )
             except (GatewayError, EgressError) as exc:
                 self._last_backend_error = redact_secrets(
                     str(exc), extra_secrets=_collect_runtime_secrets(self.settings)
                 )
                 log.warning("OpenCode CLI configuration invalid or blocked: %s", self._last_backend_error)
-                return self._try_build_fallback_client(policy)
+                return _fallback(self._last_backend_error)
 
         if mode == "gemini":
             key = self.settings.resolve_gemini_api_key()
@@ -908,7 +1175,7 @@ class ImaController(QObject):
                     log.warning("Gemini client configuration invalid or blocked: %s", self._last_backend_error)
             else:
                 self._last_backend_error = "Missing GEMINI_API_KEY"
-            return self._try_build_fallback_client(policy)
+            return _fallback(self._last_backend_error)
 
         if (self.settings.gateway_url or "").strip() and self.settings.resolve_gateway_token():
             api_mode = "openai_compatible" if mode == "openai_compatible" else "colab"
@@ -926,7 +1193,7 @@ class ImaController(QObject):
                 log.warning("Gateway configuration invalid or blocked: %s", self._last_backend_error)
         else:
             self._last_backend_error = "Gateway not configured"
-        return self._try_build_fallback_client(policy)
+        return _fallback(self._last_backend_error)
 
     def _try_build_gateway_client(self) -> GatewayClient | GeminiClient | OpenCodeClient | None:
         return self._build_backend_client()
@@ -953,8 +1220,30 @@ class ImaController(QObject):
         self.orb.show()
         self.tray.show()
         self.wake_word.start()
+        self._last_wake_hotkey_label = getattr(self.wake_word, "active_hotkey", None)
+        self._refresh_hotkey_status()
+        wake_warning = str(getattr(self.wake_word, "hotkey_warning", "") or "")
+        wake_used_fb = bool(getattr(self.wake_word, "used_fallback", False))
+        wake_active = bool(getattr(self.wake_word, "hotkey_active", True))
+        if wake_used_fb or (wake_warning and not wake_active):
+            log.warning("Wake hotkey status: %s", wake_warning)
+            if hasattr(self.tray, "show_warning_toast"):
+                self.tray.show_warning_toast(
+                    "IMA · Wake Hotkey Warning",
+                    wake_warning or "Wake hotkey fell back or could not be registered.",
+                )
         if hasattr(self.tts, "prewarm"):
             self.tts.prewarm()
+        if (
+            self.settings.stt_provider in ("auto", "local")
+            and self.local_stt is not None
+            and self.local_stt.available()
+        ):
+            threading.Thread(
+                target=self.local_stt.prewarm,
+                name="ima-stt-prewarm",
+                daemon=True,
+            ).start()
         self.kill_switch.start()
         try:
             asyncio.get_running_loop()
@@ -1017,6 +1306,11 @@ class ImaController(QObject):
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self.stop()
+        if self._stt_client is not None:
+            stt_client = self._stt_client
+            self._stt_client = None
+            self._stt_client_signature = None
+            await stt_client.close()
         if self.gateway_client is not None:
             await self.gateway_client.aclose()
 
@@ -1031,6 +1325,47 @@ class ImaController(QObject):
     def _on_wake_from_thread(self, source: str) -> None:
         """Called from WakeWordListener's background thread; marshal onto Qt thread."""
         self._wake_signal.emit(source)
+
+    def _on_audio_rms_from_thread(self, level: float) -> None:
+        """Throttled (~25 Hz) mic RMS callback from AudioRecorder thread."""
+        now = time.monotonic()
+        if (now - self._last_rms_emit_t) < 0.04:
+            return
+        self._last_rms_emit_t = now
+        self._audio_rms_signal.emit(max(0.0, min(1.0, float(level))))
+
+    def _on_audio_rms_qt(self, level: float) -> None:
+        self.last_audio_rms = float(level)
+        self.audio_rms_changed.emit(self.last_audio_rms)
+
+    def _on_kill_switch_registered_from_thread(self, registered: bool, active_label: str) -> None:
+        """Called from KillSwitch's Win32 thread once RegisterHotKey finishes."""
+        self._kill_registered_signal.emit(bool(registered), str(active_label or ""))
+
+    def _refresh_hotkey_status(self) -> None:
+        if hasattr(self.tray, "set_hotkey_status"):
+            self.tray.set_hotkey_status(
+                self._last_wake_hotkey_label,
+                self._last_kill_hotkey_label,
+            )
+
+    def _on_kill_registered_qt(self, registered: bool, active_label: str) -> None:
+        self._last_kill_hotkey_label = active_label if registered else None
+        if hasattr(self.safety_sheet, "set_kill_hotkey_label"):
+            self.safety_sheet.set_kill_hotkey_label(active_label if registered else "")
+        self._refresh_hotkey_status()
+        if not registered:
+            err = str(getattr(self.kill_switch, "last_error", "") or "Global kill hotkey unavailable")
+            log.warning("Kill hotkey unavailable: %s", err)
+            if hasattr(self.tray, "show_warning_toast"):
+                self.tray.show_warning_toast("IMA · Kill Switch Warning", err)
+        elif bool(getattr(self.kill_switch, "used_fallback", False)):
+            failed = getattr(self.kill_switch, "failed_hotkeys", [])
+            failed_str = ", ".join(h for h, _err in failed) or "Primary kill hotkey"
+            msg = f"{failed_str} unavailable; using {active_label} for Kill Switch"
+            log.warning("%s", msg)
+            if hasattr(self.tray, "show_warning_toast"):
+                self.tray.show_warning_toast("IMA · Kill Switch Fallback", msg)
 
     def _on_kill_from_thread(self) -> None:
         """Called from KillSwitch's background Win32 thread; immediate stop + Qt marshal."""
@@ -1196,6 +1531,8 @@ class ImaController(QObject):
         self,
         *,
         turn_clock: TurnClock | None = None,
+        extract_ui: bool = True,
+        check_change_gate: bool = True,
     ) -> tuple[CaptureResult | None, bool]:
         """Capture foreground window after privacy check. Returns (capture, blocked)."""
         hidden_hwnds: list[int] = []
@@ -1220,7 +1557,14 @@ class ImaController(QObject):
         if turn_clock is not None:
             turn_clock.mark_capture_start()
         try:
-            capture = await asyncio.to_thread(self.capturer.capture_foreground, True)
+            if _accepts_kwarg(self.capturer.capture_foreground, "extract_ui"):
+                capture = await asyncio.to_thread(
+                    self.capturer.capture_foreground,
+                    True,
+                    extract_ui=extract_ui,
+                )
+            else:
+                capture = await asyncio.to_thread(self.capturer.capture_foreground, True)
         except PrivacyBlockedError as exc:
             if turn_clock is not None:
                 turn_clock.mark_capture_done()
@@ -1238,13 +1582,19 @@ class ImaController(QObject):
         if turn_clock is not None:
             turn_clock.mark_capture_done()
 
-        try:
-            changed, mad = self.change_gate.check(capture.image_bytes)
-            if turn_clock is not None:
-                turn_clock.screen_changed = changed
-                turn_clock.extra["screen_mad"] = mad
-        except Exception as exc:
-            log.debug("ChangeGate check skipped: %s", exc)
+        if check_change_gate:
+            try:
+                gate_input = (
+                    capture.native_image
+                    if getattr(capture, "native_image", None) is not None
+                    else capture.image_bytes
+                )
+                changed, mad = self.change_gate.check(gate_input)
+                if turn_clock is not None:
+                    turn_clock.screen_changed = changed
+                    turn_clock.extra["screen_mad"] = mad
+            except Exception as exc:
+                log.debug("ChangeGate check skipped: %s", exc)
 
         self.audit.record(
             self.audit.make_record(
@@ -1329,6 +1679,7 @@ class ImaController(QObject):
                 self._refine_model_call,
                 timeout=self.settings.guide_refine_timeout_s,
                 context=context,
+                max_concurrency=1 if isinstance(self.gateway_client, OpenCodeClient) else 3,
             )
         except asyncio.CancelledError:
             raise
@@ -1435,47 +1786,30 @@ class ImaController(QObject):
         )
         return result_msg
 
-    def _execute_inspect_region(
-        self,
+    @staticmethod
+    def _prepare_inspect_region(
         prop: ActionProposal,
         cap: CaptureResult | None,
-    ) -> tuple[str, tuple[str, list[int]] | None]:
-        """Crop and 2x-upscale a native-resolution screen region for follow-up VLM inspection."""
+    ) -> tuple[str, tuple[str, list[int]] | None, tuple[tuple[int, int, int, int], tuple[int, int]] | None, str | None]:
+        """Pure CPU helper: crop and 2x-upscale a native screenshot region for VLM inspection."""
         import base64
         import io
         from PIL import Image
 
-        decision = self.policy.evaluate(prop)
-        if not decision.allowed or decision.requires_approval:
-            if decision.tier == PermissionTier.HARD_BLOCKED:
-                self.audit.record(
-                    self.audit.make_record(
-                        session_id=self.session_id,
-                        tier=decision.tier,
-                        action_type=prop.action_type.value,
-                        decision="blocked_policy",
-                        payload=prop.payload,
-                        target_app=prop.target_window.process_name if prop.target_window else None,
-                        target_hwnd=prop.target_window.hwnd if prop.target_window else None,
-                        result_status=decision.reason,
-                    )
-                )
-            return f"Blocked by local safety policy: {decision.reason}", None
-
         if cap is None:
-            return "No captured screenshot available to inspect.", None
+            return "No captured screenshot available to inspect.", None, None, None
 
         try:
             args = json.loads(prop.payload or "{}")
         except ValueError:
-            return "Invalid inspect_region arguments.", None
+            return "Invalid inspect_region arguments.", None, None, None
         raw_box = args.get("box_2d")
         if not isinstance(raw_box, (list, tuple)) or len(raw_box) != 4:
-            return "inspect_region requires box_2d=[ymin, xmin, ymax, xmax].", None
+            return "inspect_region requires box_2d=[ymin, xmin, ymax, xmax].", None, None, None
         try:
             y0, x0, y1, x1 = (float(raw_box[0]), float(raw_box[1]), float(raw_box[2]), float(raw_box[3]))
         except (TypeError, ValueError):
-            return "Invalid box_2d coordinates.", None
+            return "Invalid box_2d coordinates.", None, None, None
 
         ymin, ymax = sorted((max(0.0, min(1000.0, y0)), max(0.0, min(1000.0, y1))))
         xmin, xmax = sorted((max(0.0, min(1000.0, x0)), max(0.0, min(1000.0, x1))))
@@ -1487,14 +1821,14 @@ class ImaController(QObject):
         pymax = min(1000, int(round(ymax + pad_y)))
         pxmax = min(1000, int(round(xmax + pad_x)))
         if pymax <= pymin or pxmax <= pxmin:
-            return "Empty inspect_region bounds.", None
+            return "Empty inspect_region bounds.", None, None, None
 
         img = getattr(cap, "native_image", None)
         if img is None:
             try:
                 img = Image.open(io.BytesIO(cap.image_bytes)).convert("RGB")
             except Exception as exc:
-                return f"Failed to decode capture image: {exc}", None
+                return f"Failed to decode capture image: {exc}", None, None, None
 
         w, h = img.size
         cx0 = max(0, min(w - 1, int(pxmin / 1000.0 * w)))
@@ -1522,25 +1856,145 @@ class ImaController(QObject):
             mime = "image/png"
         uri = f"data:{mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
         box_norm = [pymin, pxmin, pymax, pxmax]
-        self._last_inspect_crop = ((cx0, cy0, cx1, cy1), (w, h))
-        self.audit.record(
-            self.audit.make_record(
-                session_id=self.session_id,
-                tier=decision.tier,
-                action_type=prop.action_type.value,
-                decision="auto_read",
-                payload=f"box_2d={box_norm}",
-                target_app=cap.window.process_name if cap is not None else None,
-                target_hwnd=cap.window.hwnd if cap is not None else None,
-                result_status="ok",
-            )
-        )
         return (
             f"Zoomed native crop ready covering full-window box_2d={box_norm}. "
             "Use this zoomed image to verify the exact target before calling annotate_screen "
             "(you may pass zoom_relative: true with coordinates relative to this crop).",
             (uri, box_norm),
+            ((cx0, cy0, cx1, cy1), (w, h)),
+            f"box_2d={box_norm}",
         )
+
+    def _execute_inspect_region(
+        self,
+        prop: ActionProposal,
+        cap: CaptureResult | None,
+    ) -> tuple[str, tuple[str, list[int]] | None]:
+        """Crop and 2x-upscale a native-resolution screen region for follow-up VLM inspection."""
+        decision = self.policy.evaluate(prop)
+        if not decision.allowed or decision.requires_approval:
+            if decision.tier == PermissionTier.HARD_BLOCKED:
+                self.audit.record(
+                    self.audit.make_record(
+                        session_id=self.session_id,
+                        tier=decision.tier,
+                        action_type=prop.action_type.value,
+                        decision="blocked_policy",
+                        payload=prop.payload,
+                        target_app=prop.target_window.process_name if prop.target_window else None,
+                        target_hwnd=prop.target_window.hwnd if prop.target_window else None,
+                        result_status=decision.reason,
+                    )
+                )
+            return f"Blocked by local safety policy: {decision.reason}", None
+
+        out_txt, zoom_info, crop_meta, audit_payload = self._prepare_inspect_region(prop, cap)
+        if crop_meta is not None:
+            self._last_inspect_crop = crop_meta
+        if audit_payload is not None:
+            self.audit.record(
+                self.audit.make_record(
+                    session_id=self.session_id,
+                    tier=decision.tier,
+                    action_type=prop.action_type.value,
+                    decision="auto_read",
+                    payload=audit_payload,
+                    target_app=cap.window.process_name if cap is not None else None,
+                    target_hwnd=cap.window.hwnd if cap is not None else None,
+                    result_status="ok",
+                )
+            )
+        return out_txt, zoom_info
+
+    def _open_tts_stream(self, on_first_audio: Any = None) -> SpeechStream:
+        if on_first_audio is not None and _accepts_kwarg(self.tts.open_stream, "on_first_audio"):
+            return self.tts.open_stream(on_first_audio=on_first_audio)
+        return self.tts.open_stream()
+
+    def _speak_tts(self, text: str, on_first_audio: Any = None) -> Any:
+        if on_first_audio is not None and _accepts_kwarg(self.tts.speak, "on_first_audio"):
+            return self.tts.speak(text, on_first_audio=on_first_audio)
+        return self.tts.speak(text)
+
+    def _execute_local_control(
+        self,
+        cmd: LocalControlCommand,
+        *,
+        turn_clock: TurnClock,
+    ) -> AssistantReply:
+        """Execute an exact local control command immediately (<5 ms, zero capture or VLM)."""
+        turn_clock.fast_path = True
+        kind = cmd.kind
+        prev_reply = self._last_reply
+        with turn_clock.stage("dispatch"):
+            if kind in ("stop", "cancel"):
+                self._record_cancel_event.set()
+                self.tts.stop()
+                self.guide_overlay.clear()
+                current_task = asyncio.current_task() if self._active_turn_task is not None else None
+                if (
+                    self._active_turn_task is not None
+                    and not self._active_turn_task.done()
+                    and self._active_turn_task is not current_task
+                ):
+                    self._active_turn_task.cancel()
+                self._active_turn_task = None
+                self._pending_proposal = None
+                self.safety_sheet.clear_proposal()
+                if kind == "cancel":
+                    self.hud.hide_animated()
+                self._set_idle_or_offline()
+                reply = AssistantReply(
+                    text="Cancelled." if kind == "cancel" else "Stopped.",
+                    spoken_text="",
+                )
+            elif kind == "clear_screen":
+                self.guide_overlay.clear()
+                reply = AssistantReply(text="Cleared screen annotations.", spoken_text="")
+            elif kind == "mute":
+                self.set_muted(True)
+                reply = AssistantReply(text="Voice muted.", spoken_text="")
+            elif kind == "unmute":
+                self.set_muted(False)
+                reply = AssistantReply(text="Voice unmuted.", spoken_text="")
+            elif kind == "new_chat":
+                self.start_new_session()
+                reply = AssistantReply(text="Started a new chat session.", spoken_text="")
+            elif kind == "show_history":
+                self.open_history_drawer()
+                reply = AssistantReply(text="Opened history.", spoken_text="")
+            elif kind == "open_settings":
+                if hasattr(self.tray, "open_settings_dialog"):
+                    self.tray.open_settings_dialog()
+                reply = AssistantReply(text="Opened settings.", spoken_text="")
+            elif kind == "privacy_on":
+                self.set_privacy_shield(True)
+                reply = AssistantReply(text="Privacy Shield enabled.", spoken_text="")
+            elif kind == "repeat_answer":
+                if prev_reply is not None and prev_reply.spoken_text:
+                    self.orb.set_state(ImaState.ANSWERING)
+                    self.hud.show_reply(prev_reply, anchor_center=self.orb.center_point())
+                    if self.tts.enabled:
+                        turn_clock.mark_tts_start()
+                        self._tts_task = self._schedule_coro(
+                            self._speak_tts(
+                                prev_reply.spoken_text,
+                                lambda: (
+                                    turn_clock.mark_tts_first_audio()
+                                    if turn_clock.tts_first_audio_t is None
+                                    else None
+                                ),
+                            )
+                        )
+                    reply = prev_reply
+                else:
+                    reply = AssistantReply(text="Nothing to repeat yet.", spoken_text="")
+                    self.hud.show_reply(reply, anchor_center=self.orb.center_point())
+            else:
+                reply = AssistantReply(text=f"Unhandled control command: {kind}", spoken_text="")
+        turn_clock.finish()
+        self._record_telemetry(turn_clock)
+        return reply
 
     async def _execute_instant_match(
         self,
@@ -1616,8 +2070,16 @@ class ImaController(QObject):
                 self.hud.show_reply(reply, anchor_center=self.orb.center_point())
                 if self.tts.enabled and spoken_text:
                     turn_clock.mark_tts_start()
-                    turn_clock.mark_tts_first_audio()
-                    self._tts_task = self._schedule_coro(self.tts.speak(spoken_text))
+                    self._tts_task = self._schedule_coro(
+                        self._speak_tts(
+                            spoken_text,
+                            lambda: (
+                                turn_clock.mark_tts_first_audio()
+                                if turn_clock.tts_first_audio_t is None
+                                else None
+                            ),
+                        )
+                    )
                 turn_clock.finish()
                 self._record_telemetry(turn_clock)
                 return reply
@@ -1664,17 +2126,54 @@ class ImaController(QObject):
         self._record_cancel_event = turn_cancel
         self.orb.set_state(ImaState.LISTENING)
 
-        capture, blocked = await self._capture_screen_safe(turn_clock=turn_clock)
-        if blocked:
-            return None
+        # Fast metadata-only privacy check before opening the microphone
+        capture: CaptureResult | None = None
+        pre_checked_privacy = False
+        if hasattr(self.capturer, "get_foreground_window"):
+            try:
+                win = await asyncio.to_thread(self.capturer.get_foreground_window)
+                blocked, reason = self.privacy_guard.check_window(win)
+                if blocked:
+                    self._handle_privacy_block(
+                        PrivacyBlockedError(reason or "Privacy Shield blocked capture", win)
+                    )
+                    return None
+                pre_checked_privacy = True
+            except CaptureError as exc:
+                log.warning("Pre-record foreground window check skipped: %s", exc)
+        if not pre_checked_privacy:
+            capture, blocked = await self._capture_screen_safe(
+                turn_clock=turn_clock,
+                extract_ui=False,
+                check_change_gate=False,
+            )
+            if blocked:
+                return None
 
         if self.gateway_client is None:
             self._handle_gateway_disconnect("not configured")
             return None
 
         self.hud.show_listening("Listening…", anchor_center=self.orb.center_point())
-        if self.settings.wake_chime_enabled and self.tts.enabled and type(self.recorder) is AudioRecorder:
+        chime_active = (
+            self.settings.wake_chime_enabled
+            and self.tts.enabled
+            and isinstance(self.recorder, AudioRecorder)
+        )
+        if isinstance(self.recorder, AudioRecorder):
+            self.recorder.ignore_leading_ms = 140 if chime_active else 0
+        if chime_active:
             play_wake_chime()
+
+        capture_task: asyncio.Task[tuple[CaptureResult | None, bool]] | None = None
+        if capture is None:
+            capture_task = asyncio.create_task(
+                self._capture_screen_safe(
+                    turn_clock=turn_clock,
+                    extract_ui=False,
+                    check_change_gate=False,
+                )
+            )
 
         self.wake_word.pause()
         try:
@@ -1685,14 +2184,25 @@ class ImaController(QObject):
             )
         except asyncio.CancelledError:
             turn_cancel.set()
+            if capture_task is not None:
+                if not capture_task.done():
+                    capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
             raise
         finally:
             if my_seq == self._turn_seq:
                 self.wake_word.resume()
 
         if not wav_bytes:
-            if self.recorder.last_error:
-                log.warning("Microphone unavailable: %s", self.recorder.last_error)
+            if capture_task is not None:
+                if not capture_task.done():
+                    capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
+            last_err = str(getattr(self.recorder, "last_error", "") or "").strip()
+            if last_err:
+                log.warning("Microphone unavailable: %s", last_err)
+                if hasattr(self.tray, "show_warning_toast"):
+                    self.tray.show_warning_toast("IMA · Microphone Warning", last_err)
             self.hud.hide_animated()
             self._set_idle_or_offline()
             return None
@@ -1700,11 +2210,51 @@ class ImaController(QObject):
         self.orb.set_state(ImaState.THINKING)
         self.hud.show_thinking("Transcribing…", anchor_center=self.orb.center_point())
         turn_clock.mark_stt_start()
+
+        transcript = ""
+        stt_done_locally = False
+        provider = str(self.settings.stt_provider or "auto").strip().lower()
+        can_run_local_stt = (
+            provider in ("auto", "local")
+            and self.local_stt is not None
+            and self.local_stt.available()
+        )
         try:
-            transcript = await self._transcribe_voice(wav_bytes)
+            if capture_task is not None and can_run_local_stt:
+                (local_ok, local_text), (capture, blocked) = await asyncio.gather(
+                    self._try_local_stt(wav_bytes),
+                    capture_task,
+                )
+                if blocked:
+                    turn_clock.mark_stt_done()
+                    return None
+                if local_ok:
+                    stt_done_locally = True
+                    transcript = local_text
+            elif capture_task is not None:
+                capture, blocked = await capture_task
+                if blocked:
+                    turn_clock.mark_stt_done()
+                    return None
+            elif can_run_local_stt:
+                local_ok, local_text = await self._try_local_stt(wav_bytes)
+                if local_ok:
+                    stt_done_locally = True
+                    transcript = local_text
+
+            if not stt_done_locally:
+                transcript = await self._transcribe_voice(wav_bytes, skip_local=can_run_local_stt)
+        except asyncio.CancelledError:
+            if capture_task is not None and not capture_task.done():
+                capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
+            raise
         except GatewayUnavailableError as exc:
+            if capture_task is not None and not capture_task.done():
+                capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
             turn_clock.mark_stt_done()
-            if (
+            if exc.kind in ("audio_error", "unavailable", "egress_blocked") or (
                 exc.kind == "http_error"
                 and exc.status_code is not None
                 and exc.status_code not in (502, 503, 504)
@@ -1716,6 +2266,9 @@ class ImaController(QObject):
                 self._handle_gateway_disconnect(str(exc))
             return None
         except GatewayError as exc:
+            if capture_task is not None and not capture_task.done():
+                capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
             turn_clock.mark_stt_done()
             self._handle_gateway_disconnect(str(exc))
             return None
@@ -1748,10 +2301,16 @@ class ImaController(QObject):
             return None
 
         clock = turn_clock or TurnClock(session_id=self.session_id)
+        self.session_monitor.record_activity()
+
+        if self.settings.instant_commands_enabled:
+            ctrl_cmd = self.instant_matcher.match_control(text_prompt)
+            if ctrl_cmd is not None:
+                return self._execute_local_control(ctrl_cmd, turn_clock=clock)
+
         self.tts.stop()
         self.guide_overlay.clear()
         self._last_inspect_crop = None
-        self.session_monitor.record_activity()
 
         if self.settings.instant_commands_enabled:
             instant_match = self.instant_matcher.match(text_prompt)
@@ -1764,7 +2323,11 @@ class ImaController(QObject):
                 )
 
         if capture is None and capture_screen:
-            capture, blocked = await self._capture_screen_safe(turn_clock=clock)
+            capture, blocked = await self._capture_screen_safe(
+                turn_clock=clock,
+                extract_ui=False,
+                check_change_gate=False,
+            )
             if blocked:
                 return None
 
@@ -1777,6 +2340,19 @@ class ImaController(QObject):
             self.hud.show_thinking("Thinking…", detail=text_prompt, anchor_center=self.orb.center_point())
 
         use_screen = _should_attach_screen(text_prompt)
+        if use_screen and capture is not None and clock.screen_changed is None:
+            try:
+                gate_input = (
+                    capture.native_image
+                    if getattr(capture, "native_image", None) is not None
+                    else capture.image_bytes
+                )
+                changed, mad = self.change_gate.check(gate_input)
+                clock.screen_changed = changed
+                clock.extra["screen_mad"] = mad
+            except Exception as exc:
+                log.debug("ChangeGate check skipped: %s", exc)
+
         effective_capture = capture if use_screen else None
         dedup_omitted = False
         if (
@@ -1787,6 +2363,16 @@ class ImaController(QObject):
         ):
             effective_capture = None
             dedup_omitted = True
+
+        if (
+            effective_capture is not None
+            and effective_capture.ui_elements is None
+            and _should_extract_ui(text_prompt)
+        ):
+            effective_capture.ui_elements = await asyncio.to_thread(
+                extract_ui_for_capture,
+                effective_capture,
+            )
 
         # Build 3-layer prompt BEFORE persisting the current turn (ContextBuilder contract)
         messages = self.context_builder.build_messages(
@@ -1823,6 +2409,10 @@ class ImaController(QObject):
         speech_stream: SpeechStream | None = None
         streamed_any_speech = False
 
+        def _mark_first_audio() -> None:
+            if clock.tts_first_audio_t is None:
+                clock.mark_tts_first_audio()
+
         def _emit_speech(chunks: list[str]) -> None:
             nonlocal speech_stream, streamed_any_speech
             if not chunks or not self.tts.enabled:
@@ -1830,13 +2420,11 @@ class ImaController(QObject):
             if speech_stream is None:
                 if clock.tts_start_t is None:
                     clock.mark_tts_start()
-                speech_stream = self.tts.open_stream()
+                speech_stream = self._open_tts_stream(_mark_first_audio)
                 self._tts_task = self._schedule_coro(speech_stream.wait())
             for chunk in chunks:
                 if not self.tts.enabled:
                     break
-                if clock.tts_first_audio_t is None:
-                    clock.mark_tts_first_audio()
                 speech_stream.push(chunk)
                 streamed_any_speech = True
 
@@ -1914,43 +2502,93 @@ class ImaController(QObject):
                 auto_read_results: list[tuple[dict[str, Any], ActionProposal, str]] = []
                 zoom_images: list[tuple[str, list[int]]] = []
                 clock.mark_dispatch_start()
-                for raw_ev in round_tool_events:
+                active_cap = effective_capture or capture or self._last_capture
+
+                # Pass 1: sync partition and deterministic policy checks on Qt thread
+                planned: list[tuple[int, str, dict[str, Any], ActionProposal, Any]] = []
+                coro_indices: list[int] = []
+                coros: list[Any] = []
+                io_labels: list[str] = []
+                has_inspect = False
+                has_read = False
+                for idx, raw_ev in enumerate(round_tool_events):
                     prop = _build_action_proposal(raw_ev, capture)
                     if prop is None:
                         continue
                     if prop.action_type == ActionType.ANNOTATE_SCREEN:
-                        auto_read_pairs.append((raw_ev, prop))
-                        active_cap = effective_capture or capture or self._last_capture
-                        refined_prop = await self._maybe_refine_annotate_payload(
-                            prop,
-                            active_cap,
-                            context=text_prompt,
+                        planned.append((idx, "annotate", raw_ev, prop, None))
+                        coro_indices.append(idx)
+                        coros.append(
+                            self._maybe_refine_annotate_payload(
+                                prop,
+                                active_cap,
+                                context=text_prompt,
+                            )
                         )
-                        out_txt = self._execute_annotate_screen(refined_prop, active_cap)
-                        auto_read_results.append((raw_ev, prop, out_txt))
                     elif prop.action_type == ActionType.INSPECT_REGION:
-                        auto_read_pairs.append((raw_ev, prop))
-                        self.orb.set_state(ImaState.THINKING)
-                        self.hud.show_thinking("Inspecting region…", anchor_center=self.orb.center_point())
-                        out_txt, zoom_info = self._execute_inspect_region(
-                            prop,
-                            effective_capture or capture or self._last_capture,
-                        )
-                        if zoom_info is not None:
-                            zoom_images.append(zoom_info)
-                        auto_read_results.append((raw_ev, prop, out_txt))
+                        decision = self.policy.evaluate(prop)
+                        if not decision.allowed or decision.requires_approval:
+                            if decision.tier == PermissionTier.HARD_BLOCKED:
+                                self.audit.record(
+                                    self.audit.make_record(
+                                        session_id=self.session_id,
+                                        tier=decision.tier,
+                                        action_type=prop.action_type.value,
+                                        decision="blocked_policy",
+                                        payload=prop.payload,
+                                        target_app=(
+                                            prop.target_window.process_name
+                                            if prop.target_window
+                                            else None
+                                        ),
+                                        target_hwnd=(
+                                            prop.target_window.hwnd
+                                            if prop.target_window
+                                            else None
+                                        ),
+                                        result_status=decision.reason,
+                                    )
+                                )
+                            planned.append(
+                                (
+                                    idx,
+                                    "blocked_read",
+                                    raw_ev,
+                                    prop,
+                                    f"Blocked by local safety policy: {decision.reason}",
+                                )
+                            )
+                        else:
+                            has_inspect = True
+                            io_labels.append("Inspecting region…")
+                            planned.append((idx, "inspect", raw_ev, prop, decision))
+                            coro_indices.append(idx)
+                            coros.append(
+                                asyncio.to_thread(
+                                    self._prepare_inspect_region,
+                                    prop,
+                                    active_cap,
+                                )
+                            )
                     elif prop.action_type in (
                         ActionType.READ_FILE,
                         ActionType.LIST_DIRECTORY,
                         ActionType.SEARCH_FILES,
                     ):
-                        auto_read_pairs.append((raw_ev, prop))
                         decision = self.policy.evaluate(prop)
                         if decision.allowed and not decision.requires_approval:
-                            self.orb.set_state(ImaState.THINKING)
-                            self.hud.show_thinking(f"{prop.label}…", anchor_center=self.orb.center_point())
-                            res = await asyncio.to_thread(self.executor.execute, prop, True, self.session_id)
-                            out_txt = res.output if res.ok else (res.error or "Failed to read target")
+                            has_read = True
+                            io_labels.append(f"{prop.label}…")
+                            planned.append((idx, "read", raw_ev, prop, decision))
+                            coro_indices.append(idx)
+                            coros.append(
+                                asyncio.to_thread(
+                                    self.executor.execute,
+                                    prop,
+                                    True,
+                                    self.session_id,
+                                )
+                            )
                         else:
                             if decision.tier == PermissionTier.HARD_BLOCKED:
                                 self.audit.record(
@@ -1963,10 +2601,70 @@ class ImaController(QObject):
                                         result_status=decision.reason,
                                     )
                                 )
-                            out_txt = f"Blocked by local safety policy: {decision.reason}"
-                        auto_read_results.append((raw_ev, prop, out_txt))
+                            planned.append(
+                                (
+                                    idx,
+                                    "blocked_read",
+                                    raw_ev,
+                                    prop,
+                                    f"Blocked by local safety policy: {decision.reason}",
+                                )
+                            )
                     elif proposal is None:
                         proposal = prop
+                    else:
+                        log.warning(
+                            "Dropping extra non-read action proposal %s (%s) in same tool round",
+                            prop.id,
+                            prop.action_type.value,
+                        )
+
+                # Pass 2: run all auto-read / refine / inspect work concurrently
+                if has_inspect or has_read:
+                    status_text = (
+                        io_labels[0]
+                        if len(io_labels) == 1
+                        else f"Running {len(io_labels)} read tools…"
+                    )
+                    self.orb.set_state(ImaState.THINKING)
+                    self.hud.show_thinking(status_text, anchor_center=self.orb.center_point())
+
+                batch_map: dict[int, Any] = {}
+                if coros:
+                    gathered = await asyncio.gather(*coros)
+                    batch_map = dict(zip(coro_indices, gathered))
+
+                # Pass 3: apply results synchronously in original index order on Qt thread
+                for idx, kind, raw_ev, prop, meta in planned:
+                    auto_read_pairs.append((raw_ev, prop))
+                    if kind == "annotate":
+                        refined_prop = batch_map[idx]
+                        out_txt = self._execute_annotate_screen(refined_prop, active_cap)
+                    elif kind == "inspect":
+                        out_txt, zoom_info, crop_meta, audit_payload = batch_map[idx]
+                        if crop_meta is not None:
+                            self._last_inspect_crop = crop_meta
+                        if zoom_info is not None:
+                            zoom_images.append(zoom_info)
+                        if audit_payload is not None:
+                            self.audit.record(
+                                self.audit.make_record(
+                                    session_id=self.session_id,
+                                    tier=meta.tier,
+                                    action_type=prop.action_type.value,
+                                    decision="auto_read",
+                                    payload=audit_payload,
+                                    target_app=active_cap.window.process_name if active_cap is not None else None,
+                                    target_hwnd=active_cap.window.hwnd if active_cap is not None else None,
+                                    result_status="ok",
+                                )
+                            )
+                    elif kind == "read":
+                        res = batch_map[idx]
+                        out_txt = res.output if res.ok else (res.error or "Failed to read target")
+                    else:
+                        out_txt = str(meta)
+                    auto_read_results.append((raw_ev, prop, out_txt))
                 clock.mark_dispatch_done()
 
                 if auto_read_results:
@@ -2083,6 +2781,8 @@ class ImaController(QObject):
         # Render final 3-layer Q&A HUD + Dual-Channel Local TTS
         self.orb.set_state(ImaState.ANSWERING)
         self.hud.show_reply(reply, anchor_center=self.orb.center_point())
+        if proposal is not None:
+            self.handle_action_request(proposal, preserve_hud_text=True)
 
         if self.tts.enabled:
             _emit_speech(speech_chunker.finish())
@@ -2091,9 +2791,7 @@ class ImaController(QObject):
         elif self.tts.enabled and spoken_text and not streamed_any_speech:
             if clock.tts_start_t is None:
                 clock.mark_tts_start()
-            if clock.tts_first_audio_t is None:
-                clock.mark_tts_first_audio()
-            self._tts_task = self._schedule_coro(self.tts.speak(spoken_text))
+            self._tts_task = self._schedule_coro(self._speak_tts(spoken_text, _mark_first_audio))
 
         clock.finish()
         self._record_telemetry(clock)
@@ -2116,8 +2814,13 @@ class ImaController(QObject):
 
     # ---------------------------------------------------- safety gate & actions
 
-    def handle_action_request(self, proposal: ActionProposal) -> None:
-        """Evaluate proposal deterministically; hard-block Tier 3 or open SafetySheet for Tier 1/2."""
+    def handle_action_request(
+        self,
+        proposal: ActionProposal,
+        *,
+        preserve_hud_text: bool = False,
+    ) -> None:
+        """Evaluate proposal deterministically; hard-block Tier 3, auto-run low-risk, or open SafetySheet."""
         decision = self.policy.evaluate(proposal)
 
         if not decision.allowed or decision.tier == PermissionTier.HARD_BLOCKED:
@@ -2135,15 +2838,36 @@ class ImaController(QObject):
                 )
             )
             self.orb.set_state(ImaState.BLOCKED)
-            refusal = AssistantReply(
-                text=f"Blocked by local safety policy: {decision.reason}",
-                spoken_text="",
-            )
+            note = f"Blocked by local safety policy: {decision.reason}"
+            if preserve_hud_text and self._last_reply is not None and self._last_reply.text.strip():
+                refusal = self._last_reply.model_copy(
+                    update={
+                        "text": f"{self._last_reply.text.rstrip()}\n\n{note}",
+                        "spoken_text": "",
+                        "proposal": None,
+                    }
+                )
+            else:
+                refusal = AssistantReply(text=note, spoken_text="")
             self._last_reply = refusal
             self.hud.show_reply(refusal, anchor_center=self.orb.center_point())
             return
 
-        # Enforce authoritative local tier and mandatory Ask-Every-Time approval
+        if not decision.requires_approval:
+            approved_prop = proposal.model_copy(
+                update={"tier": decision.tier, "requires_approval": False}
+            )
+            task = self._schedule_coro(self._run_action_approved_async(approved_prop))
+            if task is None:
+                result = self.executor.execute(
+                    approved_prop,
+                    approved=True,
+                    session_id=self.session_id,
+                )
+                self._apply_action_result(approved_prop, result)
+            return
+
+        # Enforce authoritative local tier and Ask-Every-Time approval
         gated = proposal.model_copy(
             update={"tier": decision.tier, "requires_approval": True}
         )
@@ -2178,7 +2902,7 @@ class ImaController(QObject):
                 anchor_center=self.orb.center_point(),
             )
 
-    async def _run_shell_approved_async(self, proposal: ActionProposal) -> None:
+    async def _run_action_approved_async(self, proposal: ActionProposal) -> None:
         result = await asyncio.to_thread(
             self.executor.execute,
             proposal,
@@ -2192,10 +2916,9 @@ class ImaController(QObject):
             return None
         self._pending_proposal = None
 
-        if proposal.action_type == ActionType.RUN_SHELL_COMMAND:
-            task = self._schedule_coro(self._run_shell_approved_async(proposal))
-            if task is not None:
-                return None
+        task = self._schedule_coro(self._run_action_approved_async(proposal))
+        if task is not None:
+            return None
 
         result = self.executor.execute(proposal, approved=True, session_id=self.session_id)
         self._apply_action_result(proposal, result)
@@ -2373,6 +3096,7 @@ class ImaController(QObject):
 
     def _switch_backend_client(self, *, poll: bool = True) -> bool:
         """Close the current backend client cleanly and connect the newly configured backend."""
+        self._close_stt_client_async()
         old_client = self.gateway_client
         if old_client is not None:
             old_client.abort()
@@ -2421,8 +3145,58 @@ class ImaController(QObject):
         if not self.settings.guide_overlay_enabled:
             self.guide_overlay.clear()
         self.telemetry.enabled = bool(self.settings.telemetry_enabled)
-        if type(self.recorder) is AudioRecorder:
+        if isinstance(self.recorder, AudioRecorder):
             self.recorder.noise_escape_enabled = bool(self.settings.vad_noise_escape_enabled)
+            self.recorder.silence_ms = int(self.settings.vad_silence_ms)
+            self.recorder.adaptive_silence_ms = (
+                int(self.settings.vad_adaptive_silence_ms)
+                if self.settings.vad_adaptive_silence_ms > 0
+                else None
+            )
+        if self.local_stt is not None and hasattr(self.local_stt, "configure"):
+            self.local_stt.configure(model_name=self.settings.local_stt_model)
+        if hasattr(self.policy, "_auto_approve_copy"):
+            self.policy._auto_approve_copy = bool(self.settings.auto_approve_copy)
+        if hasattr(self.policy, "_auto_approve_allowlisted_apps"):
+            self.policy._auto_approve_allowlisted_apps = bool(
+                self.settings.auto_approve_allowlisted_apps
+            )
+        if hasattr(self.change_gate, "heartbeat_s"):
+            self.change_gate.heartbeat_s = (
+                float(self.settings.screen_heartbeat_s)
+                if self.settings.screen_heartbeat_s > 0
+                else None
+            )
+        if self._stt_client is not None:
+            if self.settings.local_only_privacy:
+                self._close_stt_client_async()
+            elif self._stt_client_signature is not None:
+                kind = self._stt_client_signature[0]
+                if kind == "gemini":
+                    expected = self._stt_signature(
+                        "gemini",
+                        key=self.settings.resolve_gemini_api_key(),
+                        model=self.settings.gemini_model,
+                        stt_model=self.settings.gemini_stt_model,
+                    )
+                else:
+                    stt_url = (self.settings.stt_api_url or "").strip()
+                    stt_key = (self.settings.stt_api_key or "").strip()
+                    if not stt_key and stt_url:
+                        stt_host = (urlparse(stt_url).hostname or "").lower()
+                        gw_host = (
+                            urlparse((self.settings.gateway_url or "").strip()).hostname or ""
+                        ).lower()
+                        if stt_host and stt_host == gw_host:
+                            stt_key = self.settings.resolve_gateway_token()
+                    expected = self._stt_signature(
+                        "openai_compatible",
+                        url=stt_url,
+                        key=stt_key,
+                        stt_model=self.settings.openai_stt_model,
+                    )
+                if expected != self._stt_client_signature:
+                    self._close_stt_client_async()
 
         new_sig = self._backend_signature()
         if new_sig != self._active_backend_signature:
@@ -2484,7 +3258,10 @@ class ImaController(QObject):
                 return True
 
         if self.gateway_client is prev_client:
-            if self.settings.effective_backend_mode() == "gemini" and self.gateway_client is not None:
+            if (
+                self.settings.effective_backend_mode() in ("gemini", "opencode_cli")
+                and self.gateway_client is not None
+            ):
                 if not self.orb.gpu_connected:
                     self._schedule_coro(self.session_monitor.poll_once())
                 return True
@@ -2508,9 +3285,21 @@ class ImaController(QObject):
         self.orb.set_gpu_connected(connected)
         self.tray.set_connected(connected, gpu_name)
         if connected:
-            self.tray.settings_dialog.set_diagnostic("")
+            if self._using_fallback_backend:
+                reason = self._fallback_reason or "Primary backend unavailable"
+                self.tray.settings_dialog.set_diagnostic(f"Using fallback backend ({reason})")
+            else:
+                self.tray.settings_dialog.set_diagnostic("")
         else:
-            parts = [p for p in (self.session_monitor.last_error, self._sync_file_diagnostic_hint()) if p]
+            parts = [
+                p
+                for p in (
+                    self.session_monitor.last_error,
+                    self._fallback_reason if self._using_fallback_backend else "",
+                    self._sync_file_diagnostic_hint(),
+                )
+                if p
+            ]
             self.tray.settings_dialog.set_diagnostic(" · ".join(parts))
         self._refresh_uptime_ui()
 
@@ -2528,6 +3317,8 @@ class ImaController(QObject):
 
     def _sync_file_diagnostic_hint(self) -> str:
         if self.settings.effective_backend_mode() != "colab":
+            return ""
+        if not (self.settings.gateway_url or self.settings.gateway_sync_file):
             return ""
         raw_path = (self.settings.gateway_sync_file or "").strip()
         if not raw_path:

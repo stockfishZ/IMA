@@ -155,6 +155,12 @@ class EgressPolicy:
                         extracted.append(h)
 
             if not resolved_local:
+                stt_url = str(getattr(settings, "stt_api_url", "") or "").strip()
+                if stt_url:
+                    stt_host = (urlparse(stt_url).hostname or "").lower()
+                    if stt_host and stt_host not in extracted:
+                        extracted.append(stt_host)
+
                 allow_gemini_host = False
                 eff_fn = getattr(settings, "effective_backend_mode", None)
                 if callable(eff_fn) and eff_fn() == "gemini":

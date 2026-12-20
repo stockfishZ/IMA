@@ -891,7 +891,12 @@ async def test_opencode_and_deepseek_hosts_autodetect_and_stt_fallback(
     try:
         text = await controller._transcribe_voice(b"RIFFfake")
         assert text == "Show me R1"
-        assert seen_stt == [FAKE_GEMINI_KEY, "closed"]
+        assert seen_stt == [FAKE_GEMINI_KEY]
+
+        # Cached fallback _stt_client is reused across subsequent calls
+        text2 = await controller._transcribe_voice(b"RIFFfake")
+        assert text2 == "Show me R1"
+        assert seen_stt == [FAKE_GEMINI_KEY]
 
         # Strict local-only privacy MUST block cloud STT fallback
         seen_stt.clear()
@@ -910,6 +915,7 @@ async def test_opencode_and_deepseek_hosts_autodetect_and_stt_fallback(
         assert isinstance(sync_res, bool)
     finally:
         await controller.aclose()
+    assert seen_stt == ["closed"]
 
 
 def test_resolve_opencode_auth_key_and_gateway_token(tmp_path: Path, monkeypatch) -> None:

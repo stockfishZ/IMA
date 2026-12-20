@@ -243,11 +243,24 @@ def test_instant_matches_flow_through_action_policy_and_executor(workspace: Path
     assert read_res.ok is True
     assert "2: line2" in read_res.output and "3: line3" in read_res.output
 
-    # 2. Tier-1 open_app / open_url / copy require SafetySheet approval even if instant
-    for cmd, expected_type in [
-        ("open notepad", ActionType.OPEN_APP),
-        ("open https://example.com", ActionType.OPEN_URL),
-        ('copy "hello"', ActionType.COPY_TO_CLIPBOARD),
+    # 2. v2 default policy auto-approves bare allowlisted apps and clipboard copy;
+    #    open_url stays gated. Explicit opt-out restores gating for all three.
+    strict_policy = ActionPolicy(
+        settings,
+        auto_approve_copy=False,
+        auto_approve_allowlisted_apps=False,
+    )
+    strict_executor = ActionExecutor(
+        strict_policy,
+        audit,
+        clipboard=clip,
+        open_app_fn=lambda app: opened_apps.append(app) or True,
+        open_url_fn=lambda url: opened_urls.append(url) or True,
+    )
+    for cmd, expected_type, expected_auto in [
+        ("open notepad", ActionType.OPEN_APP, True),
+        ("open https://example.com", ActionType.OPEN_URL, False),
+        ('copy "hello"', ActionType.COPY_TO_CLIPBOARD, True),
     ]:
         m = matcher.match(cmd)
         assert m is not None and m.action_type == expected_type
@@ -255,9 +268,14 @@ def test_instant_matches_flow_through_action_policy_and_executor(workspace: Path
         dec = policy.evaluate(prop)
         assert dec.allowed is True
         assert dec.tier == PermissionTier.LOW_IMPACT
-        assert dec.requires_approval is True
-        # Denied/cancelled before approval -> must not execute
-        cancel_res = executor.execute(prop, approved=False)
+        assert dec.requires_approval is (not expected_auto)
+
+        strict_dec = strict_policy.evaluate(prop)
+        assert strict_dec.allowed is True
+        assert strict_dec.tier == PermissionTier.LOW_IMPACT
+        assert strict_dec.requires_approval is True
+        # Denied/cancelled before approval under strict policy -> must not execute
+        cancel_res = strict_executor.execute(prop, approved=False)
         assert cancel_res.ok is False and cancel_res.decision == "cancelled"
 
     assert opened_apps == []

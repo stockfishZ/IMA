@@ -8,6 +8,7 @@ import json
 import logging
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from collections.abc import AsyncIterator
@@ -131,13 +132,15 @@ class OpenCodeClient:
         egress_policy: EgressPolicy | None = None,
         executable: str | None = None,
         timeout_s: float = 60.0,
+        verify_executable: bool = False,
     ) -> None:
         self._model = normalize_opencode_model(model)
         self._egress_policy = egress_policy
         self._executable = executable if executable is not None else find_opencode_executable()
         self._timeout_s = max(5.0, float(timeout_s))
-        self._active_proc: asyncio.subprocess.Process | None = None
-        self._aborted = False
+        self._verify_executable = bool(verify_executable)
+        self._active_procs: set[asyncio.subprocess.Process] = set()
+        self._abort_epoch = 0
 
     @property
     def model(self) -> str:
@@ -150,7 +153,7 @@ class OpenCodeClient:
         if self._egress_policy is not None and self._egress_policy.local_only:
             raise EgressError("OpenCode CLI routes to cloud models and is blocked by local_only=True")
 
-    async def health(self) -> GatewayHealth:
+    async def health(self, *, verify_executable: bool | None = None) -> GatewayHealth:
         self._enforce_egress()
         if not self._executable:
             raise GatewayUnavailableError(
@@ -158,6 +161,15 @@ class OpenCodeClient:
                 kind="unreachable",
                 retryable=False,
             )
+        should_verify = self._verify_executable if verify_executable is None else verify_executable
+        if should_verify:
+            exe_path = Path(self._executable)
+            if not (exe_path.is_file() or shutil.which(self._executable)):
+                raise GatewayUnavailableError(
+                    f"OpenCode CLI executable not found: {self._executable}",
+                    kind="unreachable",
+                    retryable=False,
+                )
         return GatewayHealth(
             status="ok",
             gpu="OpenCode CLI (Free)",
@@ -167,8 +179,8 @@ class OpenCodeClient:
             context_limit=_DEFAULT_CONTEXT_LIMIT,
         )
 
-    async def check_health(self) -> GatewayHealth:
-        return await self.health()
+    async def check_health(self, *, verify_executable: bool | None = None) -> GatewayHealth:
+        return await self.health(verify_executable=verify_executable)
 
     async def transcribe(self, wav_bytes: bytes, prompt: str = "", language: str = "en") -> str:
         raise GatewayUnavailableError(
@@ -186,7 +198,7 @@ class OpenCodeClient:
         temperature: float = 0.2,
         max_tokens: int = 1024,
     ) -> AsyncIterator[dict[str, Any]]:
-        self._aborted = False
+        start_epoch = self._abort_epoch
         try:
             self._enforce_egress()
         except EgressError as exc:
@@ -234,13 +246,17 @@ class OpenCodeClient:
                 stderr=asyncio.subprocess.PIPE,
                 creationflags=creationflags,
             )
-            self._active_proc = proc
+            self._active_procs.add(proc)
+            if self._abort_epoch != start_epoch:
+                self._terminate_proc(proc)
+                yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                return
 
             assert proc.stdout is not None
             deadline = asyncio.get_running_loop().time() + self._timeout_s
 
             while True:
-                if self._aborted:
+                if self._abort_epoch != start_epoch:
                     yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
                     return
                 remaining = deadline - asyncio.get_running_loop().time()
@@ -298,7 +314,7 @@ class OpenCodeClient:
 
             stderr_bytes = await proc.stderr.read() if proc.stderr is not None else b""
             rc = await proc.wait()
-            if self._aborted:
+            if self._abort_epoch != start_epoch:
                 yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
                 return
             if rc != 0 and not emitted_text:
@@ -312,12 +328,13 @@ class OpenCodeClient:
             self._terminate_proc(proc)
             raise
         except (OSError, GatewayError) as exc:
-            if self._aborted:
+            if self._abort_epoch != start_epoch:
                 yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
                 return
             yield {"type": "error", "kind": "unreachable", "retryable": True, "message": str(exc)[:240]}
         finally:
-            self._active_proc = None
+            if proc is not None:
+                self._active_procs.discard(proc)
             if proc is not None and proc.returncode is None:
                 self._terminate_proc(proc)
             if tmp_img is not None:
@@ -330,6 +347,22 @@ class OpenCodeClient:
     def _terminate_proc(proc: asyncio.subprocess.Process | None) -> None:
         if proc is None or proc.returncode is not None:
             return
+        if sys.platform == "win32":
+            pid = getattr(proc, "pid", None)
+            if isinstance(pid, int) and pid > 0:
+                try:
+                    res = subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        timeout=3.0,
+                        check=False,
+                    )
+                    if res.returncode == 0:
+                        return
+                except Exception:
+                    pass
         try:
             proc.terminate()
         except ProcessLookupError:
@@ -341,8 +374,9 @@ class OpenCodeClient:
                 pass
 
     def abort(self) -> None:
-        self._aborted = True
-        self._terminate_proc(self._active_proc)
+        self._abort_epoch += 1
+        for proc in tuple(self._active_procs):
+            self._terminate_proc(proc)
 
     async def aclose(self) -> None:
         self.abort()

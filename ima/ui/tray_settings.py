@@ -677,7 +677,7 @@ class SettingsDialog(QDialog):
     def set_diagnostic(self, message: str) -> None:
         clean = (message or "").strip()
         self._diagnostic = clean
-        if clean and not self._connected:
+        if clean:
             self.diagnostic_label.setText(clean)
             self.diagnostic_label.setVisible(True)
         else:
@@ -1182,6 +1182,7 @@ class TrayController(QObject):
         self._tray: QSystemTrayIcon | None = None
         self._menu: QMenu | None = None
         self._uptime_action: QAction | None = None
+        self._hotkey_action: QAction | None = None
         self._theme_action: QAction | None = None
         self._privacy_action: QAction | None = None
         self._autostart_action: QAction | None = None
@@ -1194,6 +1195,8 @@ class TrayController(QObject):
 
             self._uptime_action = self._menu.addAction("Colab Session: Offline (00:00)")
             self._uptime_action.setEnabled(False)
+            self._hotkey_action = self._menu.addAction("Hotkeys: —")
+            self._hotkey_action.setEnabled(False)
             self._menu.addSeparator()
 
             chat_act = self._menu.addAction("Chat with IMA")
@@ -1284,6 +1287,24 @@ class TrayController(QObject):
                 QSystemTrayIcon.MessageIcon.Information,
                 4000,
             )
+
+    def show_warning_toast(self, title: str, message: str) -> None:
+        if self._tray is not None:
+            self._tray.showMessage(
+                title,
+                message,
+                QSystemTrayIcon.MessageIcon.Warning,
+                6000,
+            )
+
+    def set_hotkey_status(self, wake_label: str | None, kill_label: str | None) -> None:
+        wake = (wake_label or "").strip() or "Unavailable"
+        kill = (kill_label or "").strip() or "Unavailable"
+        status_text = f"Hotkeys: Wake {wake} · Kill {kill}"
+        if self._hotkey_action is not None:
+            self._hotkey_action.setText(status_text)
+        if self._tray is not None:
+            self._tray.setToolTip(f"IMA · Desktop Companion\n{status_text}")
 
     def cleanup(self) -> None:
         self.hide()

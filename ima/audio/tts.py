@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
+import concurrent.futures
 import copy
 import importlib.util
 import inspect
@@ -72,7 +73,36 @@ def _to_float32_mono(samples: Any) -> Any:
     return arr.astype(np.float32, copy=False)
 
 
-def _stream_pcm_chunks(chunks: Iterable[Any], sample_rate: int, stop_event: threading.Event) -> None:
+_first_audio_tls = threading.local()
+
+
+def _wrap_first_audio(cb: Callable[[], None] | None) -> Callable[[], None] | None:
+    """Wrap ``on_first_audio`` so it fires at most once and never raises into playback."""
+    if cb is None:
+        return None
+    lock = threading.Lock()
+    fired = False
+
+    def _once() -> None:
+        nonlocal fired
+        with lock:
+            if fired:
+                return
+            fired = True
+        try:
+            cb()
+        except Exception:
+            log.debug("on_first_audio callback raised", exc_info=True)
+
+    return _once
+
+
+def _stream_pcm_chunks(
+    chunks: Iterable[Any],
+    sample_rate: int,
+    stop_event: threading.Event,
+    on_first_audio: Callable[[], None] | None = None,
+) -> None:
     """Stream float32/int16 PCM chunks through ONE continuous sounddevice OutputStream (<20 ms barge-in)."""
     import numpy as np
     import sounddevice as sd
@@ -80,6 +110,8 @@ def _stream_pcm_chunks(chunks: Iterable[Any], sample_rate: int, stop_event: thre
     if stop_event.is_set() or sample_rate <= 0:
         return
 
+    first_audio_cb = on_first_audio if on_first_audio is not None else getattr(_first_audio_tls, "callback", None)
+    first_audio_fired = False
     block_size = max(160, int(round(sample_rate * 0.02)))  # 20 ms blocks
     fade_samples = min(block_size, max(32, int(round(sample_rate * 0.004))))  # 4 ms anti-pop fade
     stream: Any = None
@@ -111,6 +143,13 @@ def _stream_pcm_chunks(chunks: Iterable[Any], sample_rate: int, stop_event: thre
                     return
                 piece = np.ascontiguousarray(arr[pos : pos + block_size], dtype=np.float32).reshape(-1, 1)
                 stream.write(piece)
+                if not first_audio_fired:
+                    first_audio_fired = True
+                    if first_audio_cb is not None:
+                        try:
+                            first_audio_cb()
+                        except Exception:
+                            log.debug("on_first_audio callback raised", exc_info=True)
         if stream is not None:
             if stop_event.is_set():
                 stream.abort()
@@ -446,31 +485,90 @@ class EdgeNeuralBackend:
     name = "edge"
 
     def __init__(self, voice: str = "en-US-AvaMultilingualNeural", speed: float = 1.0) -> None:
-        import edge_tts  # noqa: F401
+        import edge_tts
         import miniaudio  # noqa: F401
 
         self._voice = (voice or "en-US-AvaMultilingualNeural").strip() or "en-US-AvaMultilingualNeural"
         self._speed = max(0.5, min(2.0, float(speed)))
+        try:
+            self._accepts_pitch = "pitch" in inspect.signature(edge_tts.Communicate).parameters
+        except (TypeError, ValueError):
+            self._accepts_pitch = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._loop_lock = threading.Lock()
 
-    async def _synth_mp3(self, text: str, stop_event: threading.Event) -> bytes:
+    def _ensure_loop(self) -> asyncio.AbstractEventLoop:
+        with self._loop_lock:
+            if (
+                self._loop is not None
+                and not self._loop.is_closed()
+                and self._loop_thread is not None
+                and self._loop_thread.is_alive()
+            ):
+                return self._loop
+            ready = threading.Event()
+            holder: dict[str, asyncio.AbstractEventLoop] = {}
+
+            def _loop_main() -> None:
+                loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(loop)
+                holder["loop"] = loop
+                ready.set()
+                try:
+                    loop.run_forever()
+                finally:
+                    try:
+                        pending = asyncio.all_tasks(loop)
+                        for task in pending:
+                            task.cancel()
+                        if pending:
+                            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+                        loop.run_until_complete(loop.shutdown_asyncgens())
+                    except Exception:
+                        pass
+                    loop.close()
+
+            t = threading.Thread(target=_loop_main, name="ima-edge-loop", daemon=True)
+            t.start()
+            ready.wait(timeout=2.0)
+            loop = holder.get("loop")
+            if loop is None:
+                raise RuntimeError("Failed to start Edge TTS event loop")
+            self._loop = loop
+            self._loop_thread = t
+            return loop
+
+    def close(self) -> None:
+        """Stop the persistent background asyncio loop cleanly."""
+        with self._loop_lock:
+            loop, thread = self._loop, self._loop_thread
+            self._loop = None
+            self._loop_thread = None
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except RuntimeError:
+                pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _build_communicate(self, text: str) -> Any:
         import edge_tts
 
         prosody = infer_speech_style(text)
         rate = _edge_rate_str(self._speed, delta_pct=prosody.edge_rate_delta)
-        try:
-            sig = inspect.signature(edge_tts.Communicate)
-            accepts_pitch = "pitch" in sig.parameters
-        except (TypeError, ValueError):
-            accepts_pitch = False
-        if accepts_pitch:
-            comm = edge_tts.Communicate(
+        if getattr(self, "_accepts_pitch", False):
+            return edge_tts.Communicate(
                 text,
                 voice=self._voice,
                 rate=rate,
                 pitch=prosody.edge_pitch,
             )
-        else:
-            comm = edge_tts.Communicate(text, voice=self._voice, rate=rate)
+        return edge_tts.Communicate(text, voice=self._voice, rate=rate)
+
+    async def _synth_mp3(self, text: str, stop_event: threading.Event) -> bytes:
+        comm = self._build_communicate(text)
         buf = bytearray()
         async for msg in comm.stream():
             if stop_event.is_set():
@@ -478,6 +576,162 @@ class EdgeNeuralBackend:
             if msg.get("type") == "audio":
                 buf.extend(msg.get("data") or b"")
         return bytes(buf)
+
+    def _run_mp3_coro(self, text: str, stop_event: threading.Event) -> bytes:
+        fut = asyncio.run_coroutine_threadsafe(self._synth_mp3(text, stop_event), self._ensure_loop())
+        while not stop_event.is_set():
+            try:
+                return fut.result(timeout=0.05)
+            except concurrent.futures.TimeoutError:
+                continue
+        fut.cancel()
+        return b""
+
+    def stream_pcm(self, text: str, stop_event: threading.Event) -> Iterator[tuple[Any, int]]:
+        """Yield PCM chunks incrementally from Edge MP3 stream, falling back to buffered decode."""
+        import miniaudio
+        import numpy as np
+
+        if stop_event.is_set() or not text.strip():
+            return
+
+        sample_rate = 24000
+        can_stream = (
+            hasattr(miniaudio, "stream_any")
+            and hasattr(miniaudio, "StreamableSource")
+            and hasattr(miniaudio, "FileFormat")
+            and hasattr(miniaudio.SampleFormat, "SIGNED16")
+            and hasattr(miniaudio.FileFormat, "MP3")
+        )
+        if not can_stream:
+            res = self.synthesize_pcm(text, stop_event)
+            if res is not None and not stop_event.is_set():
+                yield res
+            return
+
+        byte_q: queue.Queue[bytes | None] = queue.Queue(maxsize=64)
+        stream_err: list[BaseException] = []
+
+        async def _pump() -> None:
+            try:
+                comm = self._build_communicate(text)
+                async for msg in comm.stream():
+                    if stop_event.is_set():
+                        return
+                    if msg.get("type") == "audio":
+                        chunk = msg.get("data") or b""
+                        if chunk:
+                            while not stop_event.is_set():
+                                try:
+                                    byte_q.put(bytes(chunk), timeout=0.05)
+                                    break
+                                except queue.Full:
+                                    continue
+            except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError):
+                    stream_err.append(exc)
+            finally:
+                try:
+                    byte_q.put_nowait(None)
+                except queue.Full:
+                    while not stop_event.is_set():
+                        try:
+                            byte_q.put(None, timeout=0.05)
+                            break
+                        except queue.Full:
+                            continue
+
+        class _QueuedByteSource(miniaudio.StreamableSource):  # type: ignore[misc]
+            def __init__(self) -> None:
+                self._buf = bytearray()
+                self._eof = False
+                self.capture: bytearray | None = bytearray()
+
+            def disable_capture(self) -> None:
+                self.capture = None
+
+            def read(self, num_bytes: int) -> bytes:
+                if num_bytes <= 0:
+                    return b""
+                while not self._buf:
+                    if self._eof or stop_event.is_set():
+                        return b""
+                    try:
+                        item = byte_q.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        self._eof = True
+                        return b""
+                    self._buf.extend(item)
+                    if self.capture is not None:
+                        self.capture.extend(item)
+                out = bytes(self._buf[:num_bytes])
+                del self._buf[:num_bytes]
+                return out
+
+            def drain_capture(self) -> bytes:
+                data = bytearray(self.capture) if self.capture is not None else bytearray()
+                if not self._eof:
+                    while not stop_event.is_set():
+                        try:
+                            item = byte_q.get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            self._eof = True
+                            break
+                        data.extend(item)
+                return bytes(data)
+
+        source = _QueuedByteSource()
+        fut = asyncio.run_coroutine_threadsafe(_pump(), self._ensure_loop())
+        yielded_any = False
+        fallback_needed = False
+        try:
+            gen = miniaudio.stream_any(
+                source,
+                source_format=miniaudio.FileFormat.MP3,
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=1,
+                sample_rate=sample_rate,
+                frames_to_read=1024,
+            )
+            for pcm_arr in gen:
+                if stop_event.is_set():
+                    return
+                arr = np.asarray(pcm_arr, dtype=np.int16).copy()
+                if arr.size == 0:
+                    continue
+                if not yielded_any:
+                    yielded_any = True
+                    source.disable_capture()
+                yield arr, sample_rate
+        except Exception:
+            if yielded_any or stop_event.is_set():
+                raise
+            fallback_needed = True
+        finally:
+            if not fallback_needed and not fut.done():
+                fut.cancel()
+
+        if stream_err and not stop_event.is_set():
+            raise stream_err[0]
+        if fallback_needed and not stop_event.is_set():
+            mp3_bytes = source.drain_capture()
+            if stream_err and not stop_event.is_set():
+                raise stream_err[0]
+            if not mp3_bytes:
+                return
+            decoded = miniaudio.decode(
+                mp3_bytes,
+                output_format=miniaudio.SampleFormat.FLOAT32,
+                nchannels=1,
+                sample_rate=sample_rate,
+            )
+            pcm = np.asarray(decoded.samples, dtype=np.float32)
+            if pcm.size > 0:
+                yield pcm, int(decoded.sample_rate)
 
     def synthesize_pcm(
         self,
@@ -494,7 +748,7 @@ class EdgeNeuralBackend:
         if loop is not None:
             mp3_bytes = loop.run_until_complete(self._synth_mp3(text, stop_event))
         else:
-            mp3_bytes = asyncio.run(self._synth_mp3(text, stop_event))
+            mp3_bytes = self._run_mp3_coro(text, stop_event)
         if stop_event.is_set() or not mp3_bytes:
             return None
         decoded = miniaudio.decode(
@@ -513,11 +767,20 @@ class EdgeNeuralBackend:
             return
         sentences = _split_sentences(text)
         if len(text) <= 90 or len(sentences) <= 1:
-            synthesized = self.synthesize_pcm(text, stop_event)
-            if stop_event.is_set() or synthesized is None:
+            gen = self.stream_pcm(text, stop_event)
+            first_pair = next(gen, None)
+            if first_pair is None or stop_event.is_set():
                 return
-            pcm, rate = synthesized
-            _stream_pcm_chunks([pcm], rate, stop_event)
+            first_samples, first_rate = first_pair
+
+            def _iter_single() -> Iterator[Any]:
+                yield first_samples
+                for sub_samples, _sr in gen:
+                    if stop_event.is_set():
+                        break
+                    yield sub_samples
+
+            _stream_pcm_chunks(_iter_single(), first_rate, stop_event)
             return
 
         # Pre-synthesize upcoming sentences concurrently while speaking sentence 1.
@@ -532,12 +795,11 @@ class EdgeNeuralBackend:
                     continue
 
         def _producer() -> None:
-            loop = asyncio.new_event_loop()
             try:
                 for idx, sent in enumerate(sentences):
                     if stop_event.is_set():
                         break
-                    res = self.synthesize_pcm(sent, stop_event, loop=loop)
+                    res = self.synthesize_pcm(sent, stop_event)
                     if stop_event.is_set() or res is None:
                         break
                     samples, rate = res
@@ -551,10 +813,7 @@ class EdgeNeuralBackend:
             except Exception as exc:
                 _put(("err", exc))
             finally:
-                try:
-                    loop.close()
-                finally:
-                    _put(("done", None))
+                _put(("done", None))
 
         prod = threading.Thread(target=_producer, name="ima-edge-pre", daemon=True)
         prod.start()
@@ -1465,10 +1724,18 @@ def _sapi_factory() -> TTSBackend | None:
 class SpeechStream:
     """Real-time progressive speech handle bound to a single ``LocalTTS`` utterance."""
 
-    def __init__(self, tts: "LocalTTS", event: threading.Event, *, active: bool = True) -> None:
+    def __init__(
+        self,
+        tts: "LocalTTS",
+        event: threading.Event,
+        *,
+        active: bool = True,
+        on_first_audio: Callable[[], None] | None = None,
+    ) -> None:
         self._tts = tts
         self._event = event
         self._active = active
+        self._on_first_audio = _wrap_first_audio(on_first_audio)
         self._text_queue: queue.Queue[str | None] = queue.Queue()
         self._closed = not active
         self._state_lock = threading.Lock()
@@ -1805,12 +2072,12 @@ class LocalTTS:
         if not enabled:
             self.stop()
 
-    def open_stream(self) -> SpeechStream:
+    def open_stream(self, on_first_audio: Callable[[], None] | None = None) -> SpeechStream:
         """Open a progressive speech stream (cancelling any currently speaking utterance)."""
         if not self.enabled:
             ev = threading.Event()
             ev.set()
-            return SpeechStream(self, ev, active=False)
+            return SpeechStream(self, ev, active=False, on_first_audio=on_first_audio)
         event = threading.Event()
         with self._lock:
             previous, hook = self._current_event, self._hook_if_speaking()
@@ -1820,12 +2087,13 @@ class LocalTTS:
             previous.set()
             if hook:
                 hook()
-        return SpeechStream(self, event, active=True)
+        return SpeechStream(self, event, active=True, on_first_audio=on_first_audio)
 
-    async def speak(self, text: str) -> None:
+    async def speak(self, text: str, on_first_audio: Callable[[], None] | None = None) -> None:
         """Speak ``text`` (interrupting any current utterance); returns when done or stopped."""
         if not self.enabled or not text or not text.strip():
             return
+        once_cb = _wrap_first_audio(on_first_audio)
         event = threading.Event()
         with self._lock:
             previous, hook = self._current_event, self._hook_if_speaking()
@@ -1836,7 +2104,7 @@ class LocalTTS:
             if hook:
                 hook()
         try:
-            await asyncio.to_thread(self._speak_blocking, text.strip(), event)
+            await asyncio.to_thread(self._speak_blocking, text.strip(), event, on_first_audio=once_cb)
         except asyncio.CancelledError:
             event.set()
             with self._lock:
@@ -2060,6 +2328,8 @@ class LocalTTS:
                             d_idx, d_backend, d_text = int(item[1]), item[2], str(item[3])
                             while not event.is_set():
                                 try:
+                                    if stream._on_first_audio is not None:
+                                        stream._on_first_audio()
                                     d_backend.speak(d_text, event)
                                     break
                                 except Exception:
@@ -2098,7 +2368,15 @@ class LocalTTS:
                                     yield nxt_item[1]
 
                             try:
-                                _stream_pcm_chunks(_iter_same_rate(), target_rate, event)
+                                if stream._on_first_audio is not None:
+                                    _stream_pcm_chunks(
+                                        _iter_same_rate(),
+                                        target_rate,
+                                        event,
+                                        on_first_audio=stream._on_first_audio,
+                                    )
+                                else:
+                                    _stream_pcm_chunks(_iter_same_rate(), target_rate, event)
                             except Exception as exc:
                                 log.warning("Audio output playback error: %s", exc)
                                 return
@@ -2112,6 +2390,8 @@ class LocalTTS:
             while chunk_text is not None and not event.is_set():
                 while not event.is_set():
                     try:
+                        if stream._on_first_audio is not None:
+                            stream._on_first_audio()
                         cur_backend.speak(chunk_text, event)
                         break
                     except Exception:
@@ -2122,7 +2402,13 @@ class LocalTTS:
                         cur_idx, cur_backend = nxt
                 chunk_text = self._poll_text_chunk(stream._text_queue, event)
 
-    def _speak_blocking(self, text: str, event: threading.Event) -> None:
+    def _speak_blocking(
+        self,
+        text: str,
+        event: threading.Event,
+        *,
+        on_first_audio: Callable[[], None] | None = None,
+    ) -> None:
         with self._play_lock:
             for index in range(len(self._chain)):
                 if event.is_set():
@@ -2136,11 +2422,29 @@ class LocalTTS:
                         continue
                     self._active_backend = backend
                     self._name = backend.name
+                uses_pcm_stream = (
+                    callable(getattr(backend, "stream_pcm", None))
+                    or callable(getattr(backend, "synthesize_pcm", None))
+                    or isinstance(backend, PiperBackend)
+                )
+                prev_cb = getattr(_first_audio_tls, "callback", None)
                 try:
+                    if on_first_audio is not None:
+                        if uses_pcm_stream:
+                            _first_audio_tls.callback = on_first_audio
+                        else:
+                            on_first_audio()
                     backend.speak(text, event)
                     return
                 except Exception:
                     log.exception("TTS backend %s failed; trying next", backend.name)
+                finally:
+                    if on_first_audio is not None and uses_pcm_stream:
+                        if prev_cb is None:
+                            if hasattr(_first_audio_tls, "callback"):
+                                delattr(_first_audio_tls, "callback")
+                        else:
+                            _first_audio_tls.callback = prev_cb
             with self._lock:
                 self._active_backend = None
                 self._name = "none"

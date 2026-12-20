@@ -13,10 +13,13 @@ import io
 import ntpath
 import os
 import sys
+import threading
 import time
+import types
 from collections.abc import Callable
 from ctypes import wintypes
 from pathlib import Path
+from typing import Any
 
 from PIL import Image
 
@@ -30,12 +33,15 @@ __all__ = [
     "PrivacyBlockedError",
     "ScreenCapturer",
     "exclude_window_from_capture",
+    "extract_ui_for_capture",
     "get_foreground_window",
     "screenshot_path_for",
     "window_info_from_hwnd",
     "MAX_EDGE",
     "WEBP_QUALITY",
 ]
+
+_tls = threading.local()
 
 MAX_EDGE = 1440
 WEBP_QUALITY = 85
@@ -347,32 +353,84 @@ def get_foreground_window() -> WindowInfo:
     return info
 
 
+def _close_mss_quietly(handle: Any) -> None:
+    close_fn = getattr(handle, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _is_real_mss_factory(mss_mod: Any, factory: Any) -> bool:
+    return isinstance(mss_mod, types.ModuleType) and getattr(factory, "__module__", "").startswith("mss")
+
+
+def _grab_with_sct(sct: Any, rect: tuple[int, int, int, int]) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    left, top, right, bottom = rect
+    vdesk = sct.monitors[0]
+    v_left = int(vdesk["left"])
+    v_top = int(vdesk["top"])
+    v_right = v_left + int(vdesk["width"])
+    v_bottom = v_top + int(vdesk["height"])
+    c_left = max(left, v_left)
+    c_top = max(top, v_top)
+    c_right = min(right, v_right)
+    c_bottom = min(bottom, v_bottom)
+    if c_right - c_left <= 0 or c_bottom - c_top <= 0:
+        raise CaptureError("Window lies completely outside desktop capture bounds")
+    cw = c_right - c_left
+    ch = c_bottom - c_top
+    shot = sct.grab({"left": c_left, "top": c_top, "width": cw, "height": ch})
+    img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
+    return img, (c_left, c_top, cw, ch)
+
+
 def _mss_grab_with_rect(rect: tuple[int, int, int, int]) -> tuple[Image.Image, tuple[int, int, int, int]]:
     import mss
 
-    left, top, right, bottom = rect
+    factory = mss.mss
+    use_cached = _is_real_mss_factory(mss, factory)
     try:
-        with mss.mss() as sct:  # mss handles are thread-affine: open per call
-            vdesk = sct.monitors[0]
-            v_left = int(vdesk["left"])
-            v_top = int(vdesk["top"])
-            v_right = v_left + int(vdesk["width"])
-            v_bottom = v_top + int(vdesk["height"])
-            c_left = max(left, v_left)
-            c_top = max(top, v_top)
-            c_right = min(right, v_right)
-            c_bottom = min(bottom, v_bottom)
-            if c_right - c_left <= 0 or c_bottom - c_top <= 0:
-                raise CaptureError("Window lies completely outside desktop capture bounds")
-            cw = c_right - c_left
-            ch = c_bottom - c_top
-            shot = sct.grab({"left": c_left, "top": c_top, "width": cw, "height": ch})
-        img = Image.frombuffer("RGB", shot.size, shot.bgra, "raw", "BGRX", 0, 1)
-        return img, (c_left, c_top, cw, ch)
+        if use_cached:
+            sct = getattr(_tls, "mss_ctx", None)
+            if sct is None or getattr(_tls, "mss_factory", None) is not factory:
+                if sct is not None:
+                    _close_mss_quietly(sct)
+                    _tls.mss_ctx = None
+                    _tls.mss_factory = None
+                sct = factory()
+                _tls.mss_ctx = sct
+                _tls.mss_factory = factory
+            return _grab_with_sct(sct, rect)
+
+        prev = getattr(_tls, "mss_ctx", None)
+        if prev is not None:
+            _close_mss_quietly(prev)
+            _tls.mss_ctx = None
+            _tls.mss_factory = None
+        with factory() as sct:
+            return _grab_with_sct(sct, rect)
     except CaptureError:
         raise
     except Exception as exc:
+        if use_cached:
+            stale = getattr(_tls, "mss_ctx", None)
+            if stale is not None:
+                _close_mss_quietly(stale)
+                _tls.mss_ctx = None
+                _tls.mss_factory = None
         raise CaptureError(f"Screen grab failed: {exc}") from exc
+
+
+def extract_ui_for_capture(capture: CaptureResult) -> list[Any] | None:
+    """Lazily extract UI automation elements for a previously captured window."""
+    if not capture.window or not capture.window.hwnd:
+        return None
+    try:
+        return extract_ui_elements(capture.window.hwnd, window_rect=capture.window_rect)
+    except Exception:
+        return None
 
 
 def _mss_grab(rect: tuple[int, int, int, int]) -> Image.Image:
@@ -415,7 +473,7 @@ class ScreenCapturer:
     def get_foreground_window(self) -> WindowInfo:
         return self._window_provider()
 
-    def capture_foreground(self, save: bool = True) -> CaptureResult:
+    def capture_foreground(self, save: bool = True, extract_ui: bool = True) -> CaptureResult:
         window = self._window_provider()
         blocked, reason = self._guard.check_window(window)  # metadata only - no pixels yet
         if blocked:
@@ -436,20 +494,29 @@ class ScreenCapturer:
                 max(1, int(bottom) - int(top)),
             )
         if self._window_provider is get_foreground_window:
-            try:
-                post_window = get_foreground_window()
-            except CaptureError:
-                post_window = None
-            if post_window is not None:
-                post_blocked, post_reason = self._guard.check_window(post_window)
-                if post_blocked:
-                    raise PrivacyBlockedError(post_reason or "Privacy Shield blocked capture", post_window)
-                if post_window.hwnd != window.hwnd:
-                    raise CaptureError("Foreground window changed during capture")
+            same_fg = False
+            if sys.platform == "win32" and window.hwnd:
+                try:
+                    import win32gui
+
+                    same_fg = int(win32gui.GetForegroundWindow()) == int(window.hwnd)
+                except Exception:
+                    same_fg = False
+            if not same_fg:
+                try:
+                    post_window = get_foreground_window()
+                except CaptureError:
+                    post_window = None
+                if post_window is not None:
+                    post_blocked, post_reason = self._guard.check_window(post_window)
+                    if post_blocked:
+                        raise PrivacyBlockedError(post_reason or "Privacy Shield blocked capture", post_window)
+                    if post_window.hwnd != window.hwnd:
+                        raise CaptureError("Foreground window changed during capture")
 
         if image.mode != "RGB":
             image = image.convert("RGB")
-        native_image = image.copy()
+        native_image = image
         image = self._resize(image)
         data, mime = self._encode(image)
 
@@ -463,7 +530,7 @@ class ScreenCapturer:
 
         dpi_scale = _dpi_scale_for_hwnd(window.hwnd)
         ui_elements = None
-        if self._window_provider is get_foreground_window:
+        if extract_ui and self._window_provider is get_foreground_window:
             try:
                 ui_elements = extract_ui_elements(window.hwnd, window_rect=window_rect)
             except Exception:
@@ -488,7 +555,7 @@ class ScreenCapturer:
             return image
         scale = self._max_edge / longest
         size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
-        return image.resize(size, Image.Resampling.LANCZOS)
+        return image.resize(size, Image.Resampling.BILINEAR)
 
     def _encode(self, image: Image.Image) -> tuple[bytes, str]:
         buf = io.BytesIO()

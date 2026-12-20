@@ -200,6 +200,16 @@ class SafetySheet(QWidget):
         self._refresh_styles()
         self.update()
 
+    def set_kill_hotkey_label(self, label: str) -> None:
+        """Update the kill button text and tooltip to reflect the active global hotkey."""
+        clean = (label or "").strip()
+        if clean:
+            self.kill_btn.setText(f"{clean} Kill")
+            self.kill_btn.setToolTip(f"Press {clean} anywhere to stop IMA immediately")
+        else:
+            self.kill_btn.setText("Kill")
+            self.kill_btn.setToolTip("Global kill hotkey unavailable")
+
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
 

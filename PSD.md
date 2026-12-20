@@ -1,6 +1,6 @@
 # IMA — Product & System Design Specification (`PSD.md`)
 
-**Version:** 1.0  
+**Version:** 1.0 (v2.0.0 delta noted inline)  
 **Status:** Ready for Spec Review  
 **Platform:** Windows 11 Desktop Client (`PySide6`) + Google AI Pro Colab GPU Gateway  
 **Project Root:** `D:\Project\IMA`
@@ -18,7 +18,7 @@
    - The client talks to a standard **OpenAI-compatible HTTP/SSE contract**, making Colab L4, Colab A100, standard vs. abliterated Hugging Face checkpoints, or a fallback endpoint a single-line configuration swap.
 2. **Ask-Every-Time Deterministic Local Safety Gate:**
    - **Read on summon** (active-window capture + privacy check) happens automatically when you call IMA.
-   - **Write / Act** (pasting text into a window, running a shell command, opening a URL/app) **always** blocks behind a crisp approval sheet showing the exact target window and payload until you explicitly press `Enter` (Approve) or `Esc` (Cancel). Guardrails live in deterministic local Python code—never in model self-policing.
+   - **Write / Act** (pasting text into a window, running a shell command, opening a URL, or launching non-allowlisted apps) blocks behind a crisp approval sheet showing the exact target window and payload until you explicitly press `Enter` (Approve) or `Esc` (Cancel). Guardrails live in deterministic local Python code—never in model self-policing. In **v2.0.0**, low-risk `COPY_TO_CLIPBOARD` and allowlisted bare benign `OPEN_APP` targets auto-approve by default (configurable in `config.py`), while exact local control commands execute without invoking the LLM.
 3. **Apple Liquid Glass Restraint (`$apple-design`):**
    - A sculpted purple magnifying-glass mascot orb floats gracefully above the Windows taskbar and reacts to voice, tap, or drag with real damped-spring physics.
    - The Screen Q&A speech bubble displays **only what IMA is saying** plus a single-row copy/paste action bar—zero telemetry badges, dashboard clutter, or multi-color "pill soup."
@@ -37,7 +37,9 @@ flowchart LR
     subgraph Laptop["Windows 11 Laptop (D:\\Project\\IMA\\ima)"]
         Wake["Wake Word Engine<br/>(openWakeWord ONNX + Mic)"] --> AudioRec["Audio Recorder<br/>(VAD + WAV)"]
         Orb["Floating Mascot Orb & HUD<br/>(PySide6 Liquid Glass + Spring Physics)"] --> Vision["Screen Capture & Privacy Guard<br/>(mss + Win32 Window Filter)"]
-        AudioRec --> Mem["3-Layer Memory Engine<br/>(SQLite + FTS5 + Visual Notes)"]
+        AudioRec --> LocalSTT["Offline STT (v2)<br/>(sherpa-onnx Whisper INT8, cloud fallback)"]
+        LocalSTT --> Mem["3-Layer Memory Engine<br/>(SQLite + FTS5 + Visual Notes)"]
+        AudioRec --> Mem
         Vision --> Mem
         Mem --> GwClient["Gateway Client<br/>(httpx Async + SSE + Bearer Auth)"]
         GwClient --> Output["Dual-Channel Output<br/>(Markdown HUD + Speech Filter + Local TTS)"]
@@ -91,6 +93,7 @@ D:\Project\IMA\
 │   │   ├── __init__.py
 │   │   ├── wake_word.py                # Always-on low-CPU openWakeWord detector + global hotkey fallback
 │   │   ├── recorder.py                 # sounddevice 16kHz mono capture with energy/Silero VAD endpointing
+│   │   ├── stt.py                      # v2: offline sherpa-onnx Whisper INT8 STT (cloud STT fallback)
 │   │   ├── speech_filter.py            # Strips code blocks, URLs, tables, and Markdown noise before TTS
 │   │   └── tts.py                      # Local offline TTS playback (kokoro-onnx primary, piper-tts fallback, barge-in)
 │   ├── vision/
@@ -105,6 +108,7 @@ D:\Project\IMA\
 │   ├── actions/
 │   │   ├── __init__.py
 │   │   ├── policy.py                   # Deterministic 4-tier classifier & Tier-3 hard denylist validator
+│   │   ├── instant.py                  # v2: ~1 ms local command & control-phrase fast-path router
 │   │   ├── executor.py                 # Safe execution (HWND-verified paste with clipboard restore, scoped shell, URL open)
 │   │   ├── kill_switch.py              # Global F12 hardware kill switch aborting in-flight actions/TTS/requests
 │   │   └── audit.py                    # Append-only audit writer to SQLite audit_log and data/logs/audit.jsonl
@@ -138,7 +142,7 @@ D:\Project\IMA\
 | Layer | Libraries | Role |
 | :--- | :--- | :--- |
 | **Desktop UI & Async Loop** | `PySide6`, `qasync`, `pywin32`, `keyboard` | Translucent top-most windows, DWM Acrylic/blur-behind on Windows 11, Win32 foreground HWND queries, global hotkeys (`Alt+Space`, `F12`) |
-| **Audio & Local Speech** | `openwakeword`, `sounddevice`, `numpy`, `kokoro-onnx` (fallback `piper-tts`) | ~1% CPU wake-word spotting (`"Hey IMA"`), 16 kHz mono mic recording, crisp local TTS with instant stop |
+| **Audio & Local Speech** | `openwakeword`, `sherpa-onnx`, `sounddevice`, `numpy`, `kokoro-onnx` (fallback `piper-tts`) | ~1% CPU wake-word spotting (`"Hey IMA"`), offline Whisper INT8 STT (`base.en` / `tiny.en`, cloud fallback), 16 kHz mono mic recording, crisp local TTS with instant stop |
 | **Screen Vision** | `mss`, `Pillow` | Sub-25 ms active-window capture, Lanczos resize (max 1440 px longest edge) to WebP/PNG |
 | **Network & Validation** | `httpx`, `pydantic` | Async SSE streaming over TLS, strict tool-call schema validation |
 | **Persistence** | `sqlite3` (stdlib with FTS5) | Zero-dependency local 3-layer memory, pins, transcript search, and audit log |
@@ -299,9 +303,11 @@ Because IMA can see arbitrary on-screen text (including untrusted web pages and 
 | Tier | Scope | Examples | Local Gate Behavior |
 | :--- | :--- | :--- | :--- |
 | **Tier 0** | Read-only capture & local display (only on explicit user summon) | Capture foreground window (post-privacy check), render answer HUD, search local SQLite memory | Automatic on wake word / orb click; logged to `audit_log` |
-| **Tier 1** | Low-impact desktop handoff | `open_url`, `focus_window`, `copy_to_clipboard` (explicit user trigger) | **Ask-Every-Time Safety Sheet** (`Enter` Approve / `Esc` Cancel) |
+| **Tier 1** | Low-impact desktop handoff | `open_url`, `focus_window`, non-allowlisted `open_app`; v2 auto-approved: `copy_to_clipboard` (`auto_approve_copy=True`) and allowlisted benign `open_app` (`auto_approve_allowlisted_apps=True`: `notepad`, `calc`/`calculator`, `explorer`, `mspaint`/`paint`, `code`/`vscode`) | `copy_to_clipboard` and allowlisted bare benign `open_app` auto-approve under v2 policy; `open_url`, `focus_window`, and non-allowlisted `open_app` require **Ask-Every-Time Safety Sheet** (`Enter` Approve / `Esc` Cancel) |
 | **Tier 2** | State-changing / active app injection | `paste_to_active_window` (into LTspice, VS Code, browser), `run_shell_command` (non-elevated, explicit cwd, 15 s timeout) | **Ask-Every-Time Safety Sheet** + **live Win32 `HWND` & process verification** immediately before keypress synthesis |
 | **Tier 3** | Catastrophic / credential / system paths | **Hard-Blocked (`policy.py`):** Running as Admin/elevated, `C:\Windows\`, registry writes (`reg`, `Set-ItemProperty HKLM:`), disk tools (`format`, `diskpart`, `bcdedit`), `.ssh\`, browser cookie/login SQLite files, `.env` / credential stores, `rm -rf` / `Remove-Item -Recurse` outside explicitly allowlisted project roots, outbound non-gateway `curl`/`Invoke-WebRequest` pipe-to-shell | **Impossible to approve or execute** — immediately rejected in `policy.py`, logged as `blocked_policy`, IMA displays safe refusal |
+
+> **v2.0.0 Runtime Additions:** Exact local control utterances (`stop`, `cancel`, `clear_screen`, `mute`, `unmute`, `new_chat`, `show_history`, `open_settings`, `privacy_on`, `repeat_answer`) are handled locally by `ima/actions/instant.py` with zero LLM calls (`privacy_off` intentionally remains UI-only). Speech-to-text runs offline via `ima/audio/stt.py` (`sherpa-onnx` Whisper INT8 `base.en` / `tiny.en`) when model binaries exist under `data/models/stt/`, falling back gracefully to pooled cloud STT otherwise.
 
 ### 5.2 Indirect Prompt-Injection & Wrong-Window Protections
 

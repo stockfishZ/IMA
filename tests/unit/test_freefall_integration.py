@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 from pathlib import Path
@@ -196,6 +197,8 @@ async def test_instant_command_tier0_and_tier1_bypass_vlm_through_policy(qtbot, 
         tmp_path,
         transport=httpx.MockTransport(fail_if_vlm_called),
     )
+    opened_urls: list[str] = []
+    controller.executor._open_url = lambda url: opened_urls.append(url) or True  # type: ignore[method-assign]
     try:
         # Tier-0: read file executes locally with zero VLM calls
         reply_read = await controller.submit_prompt(f"read {sample_file}", capture_screen=False)
@@ -207,16 +210,27 @@ async def test_instant_command_tier0_and_tier1_bypass_vlm_through_policy(qtbot, 
             await controller._tts_task
         assert any("Reading notes.txt" in s for s in tts_backend.spoken)
 
-        # Tier-1: copy to clipboard opens SafetySheet with zero VLM calls and does not auto-execute
+        # Tier-1 (v2 auto-approve default): copy executes locally with zero VLM calls and no SafetySheet
         reply_copy = await controller.submit_prompt('copy "fast path clip"', capture_screen=False)
         assert reply_copy is not None
         assert vlm_calls == []
+        assert not controller.safety_sheet.isVisible()
+        assert clipboard.text == "fast path clip"
+
+        # Tier-1 (still gated in v2): open URL opens SafetySheet with zero VLM calls and does not auto-execute
+        reply_url = await controller.submit_prompt("open https://example.com", capture_screen=False)
+        assert reply_url is not None
+        assert vlm_calls == []
         assert controller.safety_sheet.isVisible()
-        assert clipboard.text == "orig"
+        assert opened_urls == []
 
         qtbot.keyClick(controller.safety_sheet, Qt.Key.Key_Return)
         assert not controller.safety_sheet.isVisible()
-        assert clipboard.text == "fast path clip"
+        for _ in range(200):
+            if opened_urls == ["https://example.com"]:
+                break
+            await asyncio.sleep(0.01)
+        assert opened_urls == ["https://example.com"]
 
         # Tier-3 blocked by ActionPolicy: open regedit is hard-blocked, never opens SafetySheet
         reply_blocked = await controller.submit_prompt("open regedit", capture_screen=False)
@@ -228,8 +242,8 @@ async def test_instant_command_tier0_and_tier1_bypass_vlm_through_policy(qtbot, 
         # Telemetry recorded fast_path=True turns
         telem_path = controller.settings.data_dir / "logs" / "telemetry.jsonl"
         summary = summarize_telemetry(telem_path)
-        assert summary["count"] == 3
-        assert summary["fast_path_count"] == 3
+        assert summary["count"] == 4
+        assert summary["fast_path_count"] == 4
     finally:
         await controller.aclose()
 

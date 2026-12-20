@@ -335,7 +335,9 @@ class GeminiClient:
         )
         self._health_cache: tuple[float, GatewayHealth] | None = None
         self._abort_event = asyncio.Event()
-        self._active_response: httpx.Response | None = None
+        self._abort_epoch = 0
+        self._abort_waiters: set[asyncio.Event] = set()
+        self._active_responses: set[httpx.Response] = set()
         self._closing_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -381,14 +383,18 @@ class GeminiClient:
 
     def abort(self) -> None:
         """Abort any active SSE chat stream (e.g. from F12 KillSwitch)."""
+        self._abort_epoch += 1
         self._abort_event.set()
-        resp = self._active_response
-        if resp is not None:
+        for waiter in tuple(self._abort_waiters):
+            waiter.set()
+        resps = tuple(self._active_responses)
+        if resps:
             try:
                 loop = asyncio.get_running_loop()
-                task = loop.create_task(self._close_response_safely(resp))
-                self._closing_tasks.add(task)
-                task.add_done_callback(self._closing_tasks.discard)
+                for resp in resps:
+                    task = loop.create_task(self._close_response_safely(resp))
+                    self._closing_tasks.add(task)
+                    task.add_done_callback(self._closing_tasks.discard)
             except RuntimeError:
                 pass
 
@@ -402,13 +408,19 @@ class GeminiClient:
 
     async def _sleep_unless_aborted(self, delay: float) -> bool:
         """Sleep for ``delay`` seconds, returning False early if abort() was triggered."""
-        if self._abort_event.is_set():
-            return False
+        cancel_ev = asyncio.Event()
+        start_epoch = self._abort_epoch
+        self._abort_waiters.add(cancel_ev)
         try:
-            await asyncio.wait_for(self._abort_event.wait(), timeout=delay)
-            return False
-        except asyncio.TimeoutError:
-            return not self._abort_event.is_set()
+            if self._abort_epoch != start_epoch:
+                return False
+            try:
+                await asyncio.wait_for(cancel_ev.wait(), timeout=delay)
+                return False
+            except asyncio.TimeoutError:
+                return self._abort_epoch == start_epoch and not cancel_ev.is_set()
+        finally:
+            self._abort_waiters.discard(cancel_ev)
 
     def _raise_for_status(self, resp: httpx.Response) -> None:
         code = resp.status_code
@@ -583,7 +595,9 @@ class GeminiClient:
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream Gemini SSE chunks translated into GatewayClient-compatible dict events."""
         self._enforce_egress()
-        self._abort_event = asyncio.Event()
+        cancel_ev = asyncio.Event()
+        start_epoch = self._abort_epoch
+        self._abort_waiters.add(cancel_ev)
 
         effective_model = (model or self._model).strip()
         system_instruction, contents = _translate_messages(messages)
@@ -613,267 +627,327 @@ class GeminiClient:
         finish_reason: str | None = None
         usage: dict[str, Any] | None = None
 
-        for attempt in range(len(_RETRY_DELAYS) + 1):
-            try:
-                async with self._client.stream("POST", url, json=body) as resp:
-                    self._active_response = resp
-                    code = resp.status_code
-
-                    if code in _RETRYABLE_STATUS_CODES and not emitted_any and attempt < len(_RETRY_DELAYS):
-                        if await self._sleep_unless_aborted(_RETRY_DELAYS[attempt]):
-                            continue
-                        yield {
-                            "type": "error",
-                            "kind": "aborted",
-                            "retryable": False,
-                            "message": "Stream aborted",
-                        }
-                        return
-
-                    if code in (401, 403):
-                        yield {
-                            "type": "error",
-                            "kind": "auth",
-                            "status": code,
-                            "retryable": False,
-                            "message": f"Gemini authentication failed (HTTP {code})",
-                        }
-                        return
-                    if code in _RETRYABLE_STATUS_CODES:
-                        raw_err = await resp.aread()
-                        detail = _extract_error_detail(raw_err, self._api_key)
-                        msg = (
-                            f"Gemini temporarily unavailable (HTTP {code}): {detail}"
-                            if detail
-                            else f"Gemini temporarily unavailable (HTTP {code})"
-                        )
-                        yield {
-                            "type": "error",
-                            "kind": "unavailable",
-                            "status": code,
-                            "retryable": True,
-                            "message": msg,
-                        }
-                        return
-                    if 300 <= code < 400:
-                        yield {
-                            "type": "error",
-                            "kind": "redirect",
-                            "status": code,
-                            "retryable": True,
-                            "message": f"Gemini redirected unexpectedly (HTTP {code})",
-                        }
-                        return
-                    if code >= 400:
-                        raw_err = await resp.aread()
-                        detail = _extract_error_detail(raw_err, self._api_key)
-                        kind = "server" if code >= 500 else "client"
-                        yield {
-                            "type": "error",
-                            "kind": kind,
-                            "status": code,
-                            "retryable": False,
-                            "message": f"Gemini returned HTTP {code}: {detail}" if detail else f"Gemini returned HTTP {code}",
-                        }
-                        return
-
-                    lines_iter = resp.aiter_lines().__aiter__()
-                    while True:
-                        if self._abort_event.is_set():
-                            yield {
-                                "type": "error",
-                                "kind": "aborted",
-                                "retryable": False,
-                                "message": "Stream aborted",
-                            }
-                            return
-
-                        next_line_task = asyncio.create_task(lines_iter.__anext__())
-                        abort_task = asyncio.create_task(self._abort_event.wait())
-                        done_set, pending = await asyncio.wait(
-                            {next_line_task, abort_task},
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for p in pending:
-                            p.cancel()
-                            try:
-                                await p
-                            except (asyncio.CancelledError, Exception):
-                                pass
-
-                        if abort_task in done_set and self._abort_event.is_set():
-                            if next_line_task in done_set and not next_line_task.cancelled():
-                                try:
-                                    next_line_task.exception()
-                                except Exception:
-                                    pass
-                            yield {
-                                "type": "error",
-                                "kind": "aborted",
-                                "retryable": False,
-                                "message": "Stream aborted",
-                            }
-                            return
-
-                        try:
-                            line = next_line_task.result()
-                        except StopAsyncIteration:
-                            break
-
-                        stripped = line.strip()
-                        if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
-                            continue
-
-                        data_str = stripped[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-
-                        try:
-                            chunk = json.loads(data_str)
-                        except ValueError:
-                            continue
-
-                        if not isinstance(chunk, dict):
-                            continue
-
-                        if chunk.get("error"):
-                            raw_err = chunk["error"]
-                            err_msg = (
-                                str(raw_err.get("message") or raw_err)
-                                if isinstance(raw_err, dict)
-                                else str(raw_err)
-                            )
-                            yield {
-                                "type": "error",
-                                "kind": "gateway",
-                                "retryable": True,
-                                "message": f"Gemini stream error: {self._scrub(err_msg)}",
-                            }
-                            return
-
-                        if isinstance(chunk.get("usageMetadata"), dict):
-                            usage = chunk["usageMetadata"]
-
-                        candidates = chunk.get("candidates")
-                        if not isinstance(candidates, list) or not candidates:
-                            continue
-                        candidate = candidates[0]
-                        if not isinstance(candidate, dict):
-                            continue
-
-                        raw_finish = candidate.get("finishReason")
-                        if isinstance(raw_finish, str) and raw_finish.strip():
-                            finish_reason = "stop" if raw_finish.upper() == "STOP" else raw_finish.lower()
-
-                        content_obj = candidate.get("content") or {}
-                        parts = content_obj.get("parts") or []
-                        for part in parts:
-                            if not isinstance(part, dict):
-                                continue
-                            if part.get("thought") is True:
-                                continue
-                            text_val = part.get("text")
-                            if isinstance(text_val, str) and text_val:
-                                emitted_any = True
-                                yield {"type": "delta", "content": text_val}
-                            fc = part.get("functionCall")
-                            if isinstance(fc, dict):
-                                fn_name = str(fc.get("name") or "").strip()
-                                raw_args = fc.get("args")
-                                if raw_args is None:
-                                    parsed_args: dict[str, Any] = {}
-                                elif isinstance(raw_args, dict):
-                                    parsed_args = raw_args
-                                elif isinstance(raw_args, str):
-                                    try:
-                                        loaded = json.loads(raw_args or "{}")
-                                        if not isinstance(loaded, dict):
-                                            loaded = {"value": loaded}
-                                        parsed_args = loaded
-                                    except ValueError as exc:
-                                        yield {
-                                            "type": "error",
-                                            "kind": "bad_tool_call",
-                                            "retryable": False,
-                                            "message": self._scrub(
-                                                f"Invalid JSON arguments for tool {fn_name!r}: {exc}"
-                                            ),
-                                        }
-                                        return
-                                else:
-                                    parsed_args = {"value": raw_args}
-
-                                raw_id = fc.get("id")
-                                call_id = str(raw_id) if raw_id else f"call_{tool_idx}"
-                                tool_idx += 1
-                                thought_sig = part.get("thoughtSignature") or part.get("thought_signature")
-                                emitted_any = True
-                                tc_event: dict[str, Any] = {
-                                    "type": "tool_call",
-                                    "id": call_id,
-                                    "name": fn_name,
-                                    "arguments": parsed_args,
-                                }
-                                if isinstance(thought_sig, str) and thought_sig:
-                                    tc_event["thought_signature"] = thought_sig
-                                yield tc_event
-
+        try:
+            for attempt in range(len(_RETRY_DELAYS) + 1):
+                if cancel_ev.is_set() or self._abort_epoch != start_epoch:
                     yield {
-                        "type": "done",
-                        "finish_reason": finish_reason or "stop",
-                        "usage": usage,
+                        "type": "error",
+                        "kind": "aborted",
+                        "retryable": False,
+                        "message": "Stream aborted",
                     }
                     return
+                try:
+                    async with self._client.stream("POST", url, json=body) as resp:
+                        self._active_responses.add(resp)
+                        try:
+                            if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                                yield {
+                                    "type": "error",
+                                    "kind": "aborted",
+                                    "retryable": False,
+                                    "message": "Stream aborted",
+                                }
+                                return
+                            code = resp.status_code
 
-            except httpx.ConnectError as exc:
-                if not emitted_any and attempt < len(_RETRY_DELAYS):
-                    if await self._sleep_unless_aborted(_RETRY_DELAYS[attempt]):
-                        continue
-                    yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                            if code in _RETRYABLE_STATUS_CODES and not emitted_any and attempt < len(_RETRY_DELAYS):
+                                if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                                    yield {
+                                        "type": "error",
+                                        "kind": "aborted",
+                                        "retryable": False,
+                                        "message": "Stream aborted",
+                                    }
+                                    return
+                                if await self._sleep_unless_aborted(_RETRY_DELAYS[attempt]) and not (
+                                    cancel_ev.is_set() or self._abort_epoch != start_epoch
+                                ):
+                                    continue
+                                yield {
+                                    "type": "error",
+                                    "kind": "aborted",
+                                    "retryable": False,
+                                    "message": "Stream aborted",
+                                }
+                                return
+
+                            if code in (401, 403):
+                                yield {
+                                    "type": "error",
+                                    "kind": "auth",
+                                    "status": code,
+                                    "retryable": False,
+                                    "message": f"Gemini authentication failed (HTTP {code})",
+                                }
+                                return
+                            if code in _RETRYABLE_STATUS_CODES:
+                                raw_err = await resp.aread()
+                                detail = _extract_error_detail(raw_err, self._api_key)
+                                msg = (
+                                    f"Gemini temporarily unavailable (HTTP {code}): {detail}"
+                                    if detail
+                                    else f"Gemini temporarily unavailable (HTTP {code})"
+                                )
+                                yield {
+                                    "type": "error",
+                                    "kind": "unavailable",
+                                    "status": code,
+                                    "retryable": True,
+                                    "message": msg,
+                                }
+                                return
+                            if 300 <= code < 400:
+                                yield {
+                                    "type": "error",
+                                    "kind": "redirect",
+                                    "status": code,
+                                    "retryable": True,
+                                    "message": f"Gemini redirected unexpectedly (HTTP {code})",
+                                }
+                                return
+                            if code >= 400:
+                                raw_err = await resp.aread()
+                                detail = _extract_error_detail(raw_err, self._api_key)
+                                kind = "server" if code >= 500 else "client"
+                                yield {
+                                    "type": "error",
+                                    "kind": kind,
+                                    "status": code,
+                                    "retryable": False,
+                                    "message": f"Gemini returned HTTP {code}: {detail}" if detail else f"Gemini returned HTTP {code}",
+                                }
+                                return
+
+                            lines_iter = resp.aiter_lines().__aiter__()
+                            abort_task = asyncio.create_task(cancel_ev.wait())
+                            next_line_task: asyncio.Task[str] | None = None
+                            try:
+                                while True:
+                                    if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                                        yield {
+                                            "type": "error",
+                                            "kind": "aborted",
+                                            "retryable": False,
+                                            "message": "Stream aborted",
+                                        }
+                                        return
+
+                                    next_line_task = asyncio.create_task(lines_iter.__anext__())
+                                    done_set, _ = await asyncio.wait(
+                                        {next_line_task, abort_task},
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+
+                                    if abort_task in done_set or cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                                        if next_line_task not in done_set:
+                                            next_line_task.cancel()
+                                            try:
+                                                await next_line_task
+                                            except (asyncio.CancelledError, Exception):
+                                                pass
+                                        elif not next_line_task.cancelled():
+                                            try:
+                                                next_line_task.exception()
+                                            except Exception:
+                                                pass
+                                        next_line_task = None
+                                        yield {
+                                            "type": "error",
+                                            "kind": "aborted",
+                                            "retryable": False,
+                                            "message": "Stream aborted",
+                                        }
+                                        return
+
+                                    try:
+                                        line = next_line_task.result()
+                                    except StopAsyncIteration:
+                                        next_line_task = None
+                                        break
+                                    next_line_task = None
+
+                                    stripped = line.strip()
+                                    if not stripped or stripped.startswith(":") or not stripped.startswith("data:"):
+                                        continue
+
+                                    data_str = stripped[5:].strip()
+                                    if data_str == "[DONE]":
+                                        break
+
+                                    try:
+                                        chunk = json.loads(data_str)
+                                    except ValueError:
+                                        continue
+
+                                    if not isinstance(chunk, dict):
+                                        continue
+
+                                    if chunk.get("error"):
+                                        raw_err = chunk["error"]
+                                        err_msg = (
+                                            str(raw_err.get("message") or raw_err)
+                                            if isinstance(raw_err, dict)
+                                            else str(raw_err)
+                                        )
+                                        yield {
+                                            "type": "error",
+                                            "kind": "gateway",
+                                            "retryable": True,
+                                            "message": f"Gemini stream error: {self._scrub(err_msg)}",
+                                        }
+                                        return
+
+                                    if isinstance(chunk.get("usageMetadata"), dict):
+                                        usage = chunk["usageMetadata"]
+
+                                    candidates = chunk.get("candidates")
+                                    if not isinstance(candidates, list) or not candidates:
+                                        continue
+                                    candidate = candidates[0]
+                                    if not isinstance(candidate, dict):
+                                        continue
+
+                                    raw_finish = candidate.get("finishReason")
+                                    if isinstance(raw_finish, str) and raw_finish.strip():
+                                        finish_reason = "stop" if raw_finish.upper() == "STOP" else raw_finish.lower()
+
+                                    content_obj = candidate.get("content") or {}
+                                    parts = content_obj.get("parts") or []
+                                    for part in parts:
+                                        if not isinstance(part, dict):
+                                            continue
+                                        if part.get("thought") is True:
+                                            continue
+                                        text_val = part.get("text")
+                                        if isinstance(text_val, str) and text_val:
+                                            emitted_any = True
+                                            yield {"type": "delta", "content": text_val}
+                                        fc = part.get("functionCall")
+                                        if isinstance(fc, dict):
+                                            fn_name = str(fc.get("name") or "").strip()
+                                            raw_args = fc.get("args")
+                                            if raw_args is None:
+                                                parsed_args: dict[str, Any] = {}
+                                            elif isinstance(raw_args, dict):
+                                                parsed_args = raw_args
+                                            elif isinstance(raw_args, str):
+                                                try:
+                                                    loaded = json.loads(raw_args or "{}")
+                                                    if not isinstance(loaded, dict):
+                                                        loaded = {"value": loaded}
+                                                    parsed_args = loaded
+                                                except ValueError as exc:
+                                                    yield {
+                                                        "type": "error",
+                                                        "kind": "bad_tool_call",
+                                                        "retryable": False,
+                                                        "message": self._scrub(
+                                                            f"Invalid JSON arguments for tool {fn_name!r}: {exc}"
+                                                        ),
+                                                    }
+                                                    return
+                                            else:
+                                                parsed_args = {"value": raw_args}
+
+                                            raw_id = fc.get("id")
+                                            call_id = str(raw_id) if raw_id else f"call_{tool_idx}"
+                                            tool_idx += 1
+                                            thought_sig = part.get("thoughtSignature") or part.get("thought_signature")
+                                            emitted_any = True
+                                            tc_event: dict[str, Any] = {
+                                                "type": "tool_call",
+                                                "id": call_id,
+                                                "name": fn_name,
+                                                "arguments": parsed_args,
+                                            }
+                                            if isinstance(thought_sig, str) and thought_sig:
+                                                tc_event["thought_signature"] = thought_sig
+                                            yield tc_event
+                            finally:
+                                if next_line_task is not None and not next_line_task.done():
+                                    next_line_task.cancel()
+                                    try:
+                                        await next_line_task
+                                    except (asyncio.CancelledError, Exception):
+                                        pass
+                                if not abort_task.done():
+                                    abort_task.cancel()
+                                    try:
+                                        await abort_task
+                                    except (asyncio.CancelledError, Exception):
+                                        pass
+
+                            yield {
+                                "type": "done",
+                                "finish_reason": finish_reason or "stop",
+                                "usage": usage,
+                            }
+                            return
+                        finally:
+                            self._active_responses.discard(resp)
+
+                except httpx.ConnectError as exc:
+                    if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                        yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                        return
+                    if not emitted_any and attempt < len(_RETRY_DELAYS):
+                        if await self._sleep_unless_aborted(_RETRY_DELAYS[attempt]) and not (
+                            cancel_ev.is_set() or self._abort_epoch != start_epoch
+                        ):
+                            continue
+                        yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                        return
+                    yield {
+                        "type": "error",
+                        "kind": "unreachable",
+                        "retryable": True,
+                        "message": self._scrub(f"Gemini unreachable: {exc}"),
+                    }
                     return
-                yield {
-                    "type": "error",
-                    "kind": "unreachable",
-                    "retryable": True,
-                    "message": self._scrub(f"Gemini unreachable: {exc}"),
-                }
-                return
-            except httpx.TimeoutException as exc:
-                if not emitted_any and attempt < len(_RETRY_DELAYS):
-                    if await self._sleep_unless_aborted(_RETRY_DELAYS[attempt]):
-                        continue
-                    yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                except httpx.TimeoutException as exc:
+                    if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                        yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                        return
+                    if not emitted_any and attempt < len(_RETRY_DELAYS):
+                        if await self._sleep_unless_aborted(_RETRY_DELAYS[attempt]) and not (
+                            cancel_ev.is_set() or self._abort_epoch != start_epoch
+                        ):
+                            continue
+                        yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                        return
+                    yield {
+                        "type": "error",
+                        "kind": "timeout",
+                        "retryable": True,
+                        "message": self._scrub(f"Gemini timed out: {exc}"),
+                    }
                     return
-                yield {
-                    "type": "error",
-                    "kind": "timeout",
-                    "retryable": True,
-                    "message": self._scrub(f"Gemini timed out: {exc}"),
-                }
-                return
-            except (httpx.RemoteProtocolError, httpx.StreamError, httpx.ReadError) as exc:
-                if self._abort_event.is_set():
-                    yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                except (httpx.RemoteProtocolError, httpx.StreamError, httpx.ReadError) as exc:
+                    if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                        yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                        return
+                    if not emitted_any and attempt < len(_RETRY_DELAYS):
+                        if await self._sleep_unless_aborted(_RETRY_DELAYS[attempt]) and not (
+                            cancel_ev.is_set() or self._abort_epoch != start_epoch
+                        ):
+                            continue
+                        yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                        return
+                    yield {
+                        "type": "error",
+                        "kind": "stream_interrupted",
+                        "retryable": True,
+                        "message": self._scrub(f"Stream interrupted: {exc}"),
+                    }
                     return
-                if not emitted_any and attempt < len(_RETRY_DELAYS):
-                    if await self._sleep_unless_aborted(_RETRY_DELAYS[attempt]):
-                        continue
-                    yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                except httpx.HTTPError as exc:
+                    yield {
+                        "type": "error",
+                        "kind": "unreachable",
+                        "retryable": True,
+                        "message": self._scrub(f"Transport error: {exc}"),
+                    }
                     return
-                yield {
-                    "type": "error",
-                    "kind": "stream_interrupted",
-                    "retryable": True,
-                    "message": self._scrub(f"Stream interrupted: {exc}"),
-                }
-                return
-            except httpx.HTTPError as exc:
-                yield {
-                    "type": "error",
-                    "kind": "unreachable",
-                    "retryable": True,
-                    "message": self._scrub(f"Transport error: {exc}"),
-                }
-                return
-            finally:
-                self._active_response = None
+        finally:
+            self._abort_waiters.discard(cancel_ev)
