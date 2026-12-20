@@ -2,6 +2,32 @@
 
 All notable changes to **IMA** are documented in this file.
 
+## [2.1.0] - 2026-12-20
+
+Branch: `v2.1` · Tests: `669 passed in 68.36s` (670 total; 1 Windows NTFS/timer jitter: `test_controller_offline_control_dispatch_fast_path` `7.40 ms` vs `5.0 ms` under full-suite load, passed in isolation)
+
+### Added
+- **Drive + Background UIA Hands (`ima/actions/input_win32.py`, `ima/vision/ui_elements.py`, `ima/actions/executor.py`):**
+  - Pure-`ctypes` Win32 `SendInput` driver (`Win32InputDriver`) with 40-byte `_INPUT` structs, `IMA_EVENT_TAG` stamping (`0x494D4131`), negative-origin multi-monitor virtual-desktop normalization, surrogate-pair-safe UTF-16 typing (1 unit per call with abort and focus-drift stops), drag abort rollback + `finally` button release, reverse hotkey release, and `SendInputError(likely_uipi=...)`.
+  - Background UIA-first execution for `ui_press`, `ui_set_value`, and `click(prefer_uia=True)`, falling back to `SendInput` only on `unsupported_pattern` (never on `stale` or `blocked_password`).
+  - Pre-flight guards blocking elevated/UIPI targets (`blocked_uipi`), IMA's own windows (`blocked_self_hit`), password fields (`blocked_password`), and privacy-blocked windows (`blocked_privacy`), with SQLite `audit_log` CHECK-safe decision recording.
+- **Cross-Process `ActingLock` (`ima/actions/acting_lock.py`):** Non-blocking `msvcrt.locking` / `fcntl.flock` exclusive file lock preventing concurrent agent input collisions.
+- **Human Takeover Guard & `Esc×2` Kill Switch (`ima/actions/takeover.py`):** `TakeoverDetector` and background `WH_KEYBOARD_LL` / `WH_MOUSE_LL` `TakeoverMonitor` ignoring `IMA_EVENT_TAG` events, detecting double-tap `Esc` within 1 s (auto-repeat safe), debouncing physical mouse motion (3 moves > 3 px in 0.25 s), pausing immediately on physical key/click input, disarming during SafetySheet prompts, releasing stuck inputs, and cancelling continuous live mic.
+- **Cloud Cursor (`design/assets/cursor_blob.svg`, `ima/ui/guide_overlay.py`):** Branded `#2563EB` vector cursor asset (`data-hotspot-x="14.48"`, `data-hotspot-y="15.55"`), smooth glide animation, click bounce + expanding ripple, theme-aware action pill (`Dark` / `Light`), physical-to-logical mapping, and idle animation timer shutdown.
+- **Buddy vs. Work Modes (`ima/models.py`, `ima/config.py`, `ima/ui/hud_window.py`, `ima/ui/tray_settings.py`, `ima/memory/context_builder.py`, `ima/main.py`):**
+  - `AssistantMode.BUDDY` (conversational chat + screen guide) and `AssistantMode.WORK` (silent autonomous `see -> act -> verify` loop suppressing Q&A card and TTS, showing compact top-center status pills, halting after 3 identical no-op actions, and highlighting elevated UIPI targets via `GuideOverlay` instead of retrying).
+  - Mode switches via HUD `Buddy`/`Work` pill button, system tray menu, and local voice/text commands (`work_mode`, `buddy_mode`).
+- **Continuous Live Mic (`ima/ui/hud_window.py`, `ima/actions/instant.py`, `ima/main.py`):** Glowing cobalt mic button, pill-level `pill_mic_btn` stop control, automatic re-listen looping after TTS/turn completion, and zero-LLM control phrases (`live_mic_on`, `live_mic_off` including `"I'm done"`).
+- **v2.1 Test Suite (`tests/unit/test_v2_1_hands_and_modes.py`):** Comprehensive coverage of `input_win32`, `acting_lock`, `takeover`, GUI `policy` tiers, `executor` guards/SQLite CHECK audit rows, negative multi-monitor `guide_grammar` pixel coords, `GuideOverlay` Cloud Cursor, and `ImaController` mode/loop/UIPI/takeover/live-mic flows.
+
+### Changed
+- **Tier-1 GUI Auto-Approval Default (`ima/actions/policy.py`, `ima/config.py`):** Low-impact GUI actions (`click`, `double_click`, `right_click`, `move_mouse`, `drag`, `scroll`, `ui_press`, safe navigation hotkeys) auto-approve by default (`agent_tier1_auto = True`, opt-out available). `type_text`, `ui_set_value`, risky button labels (`Send`, `Delete`, `Buy`, `Pay`, etc.), non-navigation hotkeys (`Alt+F4`, `Ctrl+V`, `Enter`), and terminal windows remain Tier-2 behind the Safety Sheet; admin consoles (`taskmgr.exe`, `regedit.exe`), elevated targets, password fields, and terminal Tier-3 strings stay hard-blocked.
+- **Multi-Monitor Negative Coordinates (`ima/ui/guide_grammar.py`):** Preserves negative virtual-desktop coordinates in `space="pixels"` parsing (bounded to `±16384`).
+- **Local Control Commands (`ima/actions/instant.py`, `tests/unit/test_v2_optimizations.py`):** Expanded zero-LLM local control phrases from 10 to 14 kinds (`work_mode`, `buddy_mode`, `live_mic_on`, `live_mic_off`).
+- **Version & Docs:** Bumped version to `2.1.0` in `pyproject.toml` and `ima/__init__.py`; updated `README.md`, `PSD.md`, and `CHANGELOG.md`.
+
+---
+
 ## [2.0.0] - 2026-12-20
 
 Branch: `v2` · Tag: `v2.0.0` · Tests: `647 passed in 60.69s` (up from `617 passed` on `v1.1.0`)

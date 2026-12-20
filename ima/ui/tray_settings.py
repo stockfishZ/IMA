@@ -1242,6 +1242,7 @@ class TrayController(QObject):
     """System tray icon, menu actions, Dark/Light studio theme toggle, and CCU uptime tracker."""
 
     theme_changed = Signal(object)  # GlassTheme
+    mode_toggle_requested = Signal(str)
     chat_requested = Signal()
     voice_requested = Signal()
     gateway_updated = Signal(str, str)
@@ -1263,6 +1264,11 @@ class TrayController(QObject):
         super().__init__(parent)
         self._settings = settings or ImaSettings()
         self._theme = self._settings.glass_theme
+        self._assistant_mode: str = (
+            "work"
+            if str(getattr(self._settings, "assistant_mode", "buddy") or "buddy").strip().lower() == "work"
+            else "buddy"
+        )
         self._dialog = SettingsDialog(self._settings)
         self._dialog.gateway_updated.connect(self.gateway_updated.emit)
         self._dialog.settings_updated.connect(self.settings_updated.emit)
@@ -1276,6 +1282,7 @@ class TrayController(QObject):
         self._uptime_action: QAction | None = None
         self._hotkey_action: QAction | None = None
         self._theme_action: QAction | None = None
+        self._mode_action: QAction | None = None
         self._privacy_action: QAction | None = None
         self._autostart_action: QAction | None = None
 
@@ -1296,6 +1303,12 @@ class TrayController(QObject):
 
             voice_act = self._menu.addAction("Talk to IMA (Voice)")
             voice_act.triggered.connect(self.voice_requested.emit)
+
+            mode_label = (
+                "Switch to Buddy Mode" if self._assistant_mode == "work" else "Switch to Work Mode"
+            )
+            self._mode_action = self._menu.addAction(mode_label)
+            self._mode_action.triggered.connect(self._on_mode_action_triggered)
             self._menu.addSeparator()
 
             connect_act = self._menu.addAction("Settings…")
@@ -1363,6 +1376,20 @@ class TrayController(QObject):
             self._privacy_action.blockSignals(True)
             self._privacy_action.setChecked(bool(enabled))
             self._privacy_action.blockSignals(False)
+
+    def set_assistant_mode(self, mode: str) -> None:
+        """Sync tray mode label ('buddy' or 'work') without emitting."""
+        normalized = "work" if str(mode or "").strip().lower() == "work" else "buddy"
+        self._assistant_mode = normalized
+        if self._mode_action is not None:
+            self._mode_action.setText(
+                "Switch to Buddy Mode" if normalized == "work" else "Switch to Work Mode"
+            )
+
+    def _on_mode_action_triggered(self) -> None:
+        next_mode = "buddy" if self._assistant_mode == "work" else "work"
+        self.set_assistant_mode(next_mode)
+        self.mode_toggle_requested.emit(next_mode)
 
     def set_autostart_checked(self, enabled: bool) -> None:
         if self._autostart_action is not None:

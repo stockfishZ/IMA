@@ -343,6 +343,9 @@ def _parse_float(tok: Any) -> float | None:
     return val
 
 
+_PIXEL_COORD_BOUND = 16384.0
+
+
 def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
@@ -350,7 +353,7 @@ def _clamp(val: float, lo: float, hi: float) -> float:
 def _clamp_point(x: float, y: float, space: str) -> tuple[float, float]:
     if space == "norm1000":
         return (_clamp(x, 0.0, float(GRID_MAX)), _clamp(y, 0.0, float(GRID_MAX)))
-    return (max(0.0, x), max(0.0, y))
+    return (_clamp(x, -_PIXEL_COORD_BOUND, _PIXEL_COORD_BOUND), _clamp(y, -_PIXEL_COORD_BOUND, _PIXEL_COORD_BOUND))
 
 
 def _clamp_rect(x: float, y: float, w: float, h: float, space: str) -> tuple[float, float, float, float]:
@@ -360,12 +363,17 @@ def _clamp_rect(x: float, y: float, w: float, h: float, space: str) -> tuple[flo
         cw = _clamp(w, 1.0, float(GRID_MAX) - cx)
         ch = _clamp(h, 1.0, float(GRID_MAX) - cy)
         return (cx, cy, cw, ch)
-    return (max(0.0, x), max(0.0, y), max(1.0, w), max(1.0, h))
+    return (
+        _clamp(x, -_PIXEL_COORD_BOUND, _PIXEL_COORD_BOUND),
+        _clamp(y, -_PIXEL_COORD_BOUND, _PIXEL_COORD_BOUND),
+        _clamp(w, 1.0, _PIXEL_COORD_BOUND * 2.0),
+        _clamp(h, 1.0, _PIXEL_COORD_BOUND * 2.0),
+    )
 
 
 def _clamp_circle(x: float, y: float, r: float, space: str) -> tuple[float, float, float]:
     cx, cy = _clamp_point(x, y, space)
-    cr = _clamp(r, 1.0, float(GRID_MAX)) if space == "norm1000" else max(1.0, r)
+    cr = _clamp(r, 1.0, float(GRID_MAX)) if space == "norm1000" else _clamp(r, 1.0, _PIXEL_COORD_BOUND)
     return (cx, cy, cr)
 
 
@@ -702,7 +710,8 @@ def parse_annotation_dict(
         if not label:
             return None
         if box_rect is not None:
-            cx, cy = _clamp_point(box_rect[0], max(0.0, box_rect[1] - 18.0), item_space)
+            label_y = max(0.0, box_rect[1] - 18.0) if item_space == "norm1000" else box_rect[1] - 18.0
+            cx, cy = _clamp_point(box_rect[0], label_y, item_space)
         elif pt_2d is not None:
             cx, cy = pt_2d
         else:
@@ -1165,8 +1174,13 @@ def resolve_element_annotations(
             r = max(14.0, max(dw, dh) * 0.65)
             resolved.append(replace(ann, x=cx, y=cy, r=r, space="screen"))
         elif ann.kind == AnnotationKind.ARROW:
-            sx = max(4.0, dx - 36.0)
-            sy = max(4.0, dy + dh + 28.0) if dy < 80.0 else max(4.0, dy - 32.0)
+            sx = dx - 36.0 if dx < 0.0 else max(4.0, dx - 36.0)
+            if dy < 0.0:
+                sy = dy + dh + 28.0
+            elif dy < 80.0:
+                sy = max(4.0, dy + dh + 28.0)
+            else:
+                sy = max(4.0, dy - 32.0)
             resolved.append(replace(ann, x1=sx, y1=sy, x2=cx, y2=cy, space="screen"))
         elif ann.kind == AnnotationKind.LABEL:
             ly = dy + dh + 6.0 if dy < 36.0 else dy - 26.0

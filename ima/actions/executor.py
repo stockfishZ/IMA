@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import fnmatch
 import functools
+import json
 import ntpath
 import os
 import shutil
@@ -24,7 +25,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ima.actions.audit import AuditLogger
-from ima.actions.policy import ActionPolicy, _is_sensitive_file_path, _is_terminal_window
+from ima.actions.policy import ActionPolicy, _GUI_ACTIONS, _is_sensitive_file_path, _is_terminal_window
 from ima.models import ActionProposal, ActionResult, ActionType, PermissionTier, WindowInfo
 from ima.vision.capture import window_info_from_hwnd
 
@@ -60,6 +61,249 @@ class ClipboardBackend(Protocol):
 
 class KeyboardBackend(Protocol):
     def send_ctrl_v(self) -> None: ...
+
+
+class PointerBackend(Protocol):
+    def move_to(self, x: int, y: int) -> None: ...
+    def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None: ...
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        button: str = "left",
+        abort_event: threading.Event | None = None,
+    ) -> None: ...
+    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> None: ...
+    def type_text(
+        self,
+        text: str,
+        *,
+        abort_event: threading.Event | None = None,
+    ) -> None: ...
+    def press_key(self, keys: str | list[str]) -> None: ...
+
+
+class UiaActionBackend(Protocol):
+    def press(
+        self,
+        hwnd: int | None,
+        *,
+        element_name: str = "",
+        element_role: str = "",
+        rect: tuple[int, int, int, int] | None = None,
+    ) -> str: ...
+    def set_value(
+        self,
+        hwnd: int | None,
+        value: str,
+        *,
+        element_name: str = "",
+        element_role: str = "",
+        rect: tuple[int, int, int, int] | None = None,
+    ) -> str: ...
+
+
+class _DefaultPointerBackend:
+    """Lazy-importing Win32 pointer/keyboard adapter backed by ``ima.actions.input_win32``."""
+
+    def __init__(self) -> None:
+        self._driver: Any = None
+
+    def _get_driver(self) -> Any:
+        if self._driver is None:
+            from ima.actions.input_win32 import Win32InputDriver
+
+            self._driver = Win32InputDriver()
+        return self._driver
+
+    def move_to(self, x: int, y: int) -> None:
+        self._get_driver().move_to(x, y)
+
+    def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None:
+        self._get_driver().click(x, y, button=button, clicks=clicks)
+
+    def drag(
+        self,
+        x1: int,
+        y1: int,
+        x2: int,
+        y2: int,
+        *,
+        button: str = "left",
+        abort_event: threading.Event | None = None,
+    ) -> None:
+        self._get_driver().drag(x1, y1, x2, y2, button=button, abort_event=abort_event)
+
+    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> None:
+        self._get_driver().scroll(x, y, dx=dx, dy=dy)
+
+    def type_text(
+        self,
+        text: str,
+        *,
+        abort_event: threading.Event | None = None,
+    ) -> None:
+        self._get_driver().type_text(text, abort_event=abort_event)
+
+    def press_key(self, keys: str | list[str]) -> None:
+        self._get_driver().press_hotkey(keys)
+
+
+class _DefaultUiaActionBackend:
+    """Lazy-importing UIA action adapter backed by ``ima.vision.ui_elements``."""
+
+    @staticmethod
+    def _to_status(res: Any) -> str:
+        if isinstance(res, str):
+            return res
+        if getattr(res, "ok", False):
+            return "uia_invoked"
+        if getattr(res, "blocked_password", False):
+            return "blocked_password"
+        if getattr(res, "stale", False):
+            return "stale"
+        return str(getattr(res, "error", "") or "input_failed")
+
+    def press(
+        self,
+        hwnd: int | None,
+        *,
+        element_name: str = "",
+        element_role: str = "",
+        rect: tuple[int, int, int, int] | None = None,
+    ) -> str:
+        from ima.vision import ui_elements
+
+        if rect is None:
+            return "unsupported_pattern"
+        res = ui_elements.uia_press_element(
+            rect,
+            hwnd=int(hwnd or 0),
+            expected_name=element_name,
+            expected_role=element_role,
+        )
+        return self._to_status(res)
+
+    def set_value(
+        self,
+        hwnd: int | None,
+        value: str,
+        *,
+        element_name: str = "",
+        element_role: str = "",
+        rect: tuple[int, int, int, int] | None = None,
+    ) -> str:
+        from ima.vision import ui_elements
+
+        if rect is None:
+            return "unsupported_pattern"
+        res = ui_elements.uia_set_value(
+            rect,
+            value,
+            hwnd=int(hwnd or 0),
+            expected_name=element_name,
+            expected_role=element_role,
+        )
+        return self._to_status(res)
+
+
+def _default_is_uipi_blocked(hwnd: int) -> bool:
+    try:
+        from ima.actions.input_win32 import is_uipi_blocked
+    except Exception:
+        return False
+    try:
+        return bool(is_uipi_blocked(hwnd))
+    except Exception:
+        return False
+
+
+def _default_window_root_at_point(x: int, y: int) -> int | None:
+    try:
+        from ima.actions.input_win32 import window_root_at_point
+    except Exception:
+        if sys.platform != "win32":
+            return None
+        try:
+            import ctypes.wintypes as wt
+
+            user32 = ctypes.windll.user32
+            hwnd = user32.WindowFromPoint(wt.POINT(int(x), int(y)))
+            if not hwnd:
+                return None
+            root = user32.GetAncestor(hwnd, 2)  # GA_ROOT
+            return int(root or hwnd)
+        except Exception:
+            return None
+    try:
+        hit = window_root_at_point(x, y)
+        return int(hit) if hit else None
+    except Exception:
+        return None
+
+
+def _default_password_check(x: int | None, y: int | None) -> bool:
+    try:
+        from ima.actions import input_win32
+    except Exception:
+        return False
+    try:
+        if x is not None and y is not None and bool(input_win32.is_password_element_at(x, y)):
+            return True
+        return bool(input_win32.is_focused_element_password())
+    except Exception:
+        return False
+
+
+def _default_own_window(_hwnd: int) -> bool:
+    return False
+
+
+def _is_send_input_error(exc: BaseException) -> bool:
+    if type(exc).__name__ == "SendInputError":
+        return True
+    try:
+        from ima.actions.input_win32 import SendInputError
+
+        return isinstance(exc, SendInputError)
+    except Exception:
+        return False
+
+
+def _parse_int_coord(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_rect(raw: Any) -> tuple[int, int, int, int] | None:
+    if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+        return None
+    vals = [_parse_int_coord(v) for v in raw]
+    if any(v is None for v in vals):
+        return None
+    left, top, width, height = vals  # type: ignore[misc]
+    if width <= 0 or height <= 0:
+        return None
+    return (left, top, width, height)
+
+
+def _parse_action_json(payload: str) -> dict[str, Any]:
+    raw = (payload or "").strip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
 
 
 class _Win32Clipboard:
@@ -181,7 +425,11 @@ class _Win32Keyboard:
             _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_V, dwFlags=KEYEVENTF_KEYUP))),
             _INPUT(type=INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=VK_CONTROL, dwFlags=KEYEVENTF_KEYUP))),
         )
-        _user32_exec().SendInput(4, events, ctypes.sizeof(_INPUT))
+        sent = _user32_exec().SendInput(len(events), events, ctypes.sizeof(_INPUT))
+        if sent != len(events):
+            raise RuntimeError(
+                f"SendInput sent {sent}/{len(events)} events (possible UIPI block)"
+            )
 
 
 def _default_is_elevated() -> bool:
@@ -317,6 +565,14 @@ class ActionExecutor:
         verify_foreground_fn: Callable[[WindowInfo], WindowInfo | None] | None = None,
         clipboard: ClipboardBackend | None = None,
         keyboard: KeyboardBackend | None = None,
+        pointer_backend: PointerBackend | None = None,
+        uia_backend: UiaActionBackend | None = None,
+        elevated_check_fn: Callable[[int], bool] | None = None,
+        window_at_point_fn: Callable[[int, int], int | None] | None = None,
+        password_check_fn: Callable[[int | None, int | None], bool] | None = None,
+        own_window_fn: Callable[[int], bool] | None = None,
+        cursor_callback: Callable[[int, int, bool, str], None] | None = None,
+        abort_event: threading.Event | None = None,
         sleep_fn: Callable[[float], None] | None = None,
         is_elevated_fn: Callable[[], bool] | None = None,
         open_url_fn: Callable[[str], bool] | None = None,
@@ -329,6 +585,14 @@ class ActionExecutor:
         self._verify_fg = verify_foreground_fn or _default_verify_foreground
         self._clipboard = clipboard or _Win32Clipboard()
         self._keyboard = keyboard or _Win32Keyboard()
+        self._pointer = pointer_backend or _DefaultPointerBackend()
+        self._uia = uia_backend or _DefaultUiaActionBackend()
+        self._elevated_check = elevated_check_fn or _default_is_uipi_blocked
+        self._window_at_point = window_at_point_fn or _default_window_root_at_point
+        self._password_check = password_check_fn or _default_password_check
+        self._own_window = own_window_fn or _default_own_window
+        self._cursor_callback = cursor_callback
+        self._abort_event = abort_event
         self._sleep = sleep_fn or time.sleep
         self._is_elevated = is_elevated_fn or _default_is_elevated
         self._open_url = open_url_fn or webbrowser.open
@@ -370,7 +634,14 @@ class ActionExecutor:
             )
         )
 
-    def execute(self, proposal: ActionProposal, approved: bool, session_id: str = "default") -> ActionResult:
+    def execute(
+        self,
+        proposal: ActionProposal,
+        approved: bool,
+        session_id: str = "default",
+        *,
+        abort_event: threading.Event | None = None,
+    ) -> ActionResult:
         decision = self._policy.evaluate(proposal)
         if not decision.allowed:
             self._audit_entry(
@@ -437,8 +708,354 @@ class ActionExecutor:
             )
         if action == ActionType.RUN_SHELL_COMMAND:
             return self._execute_shell(proposal, decision.tier, session_id)
+        if action in _GUI_ACTIONS:
+            return self._execute_gui(proposal, decision.tier, session_id, abort_event=abort_event)
 
         return ActionResult(ok=False, decision="blocked_policy", error=f"Unknown action: {action}")
+
+    def _emit_cursor(self, x: int | None, y: int | None, clicking: bool, label: str) -> None:
+        if self._cursor_callback is None or x is None or y is None:
+            return
+        try:
+            self._cursor_callback(int(x), int(y), bool(clicking), label)
+        except Exception:
+            pass
+
+    def _resolve_gui_window(self, proposal: ActionProposal) -> WindowInfo | None:
+        target = proposal.target_window
+        if target is not None:
+            if self._verify_fg is not _default_verify_foreground:
+                actual = self._verify_fg(target)
+                return actual if actual is not None else target
+            if sys.platform == "win32" and target.hwnd:
+                info = window_info_from_hwnd(target.hwnd)
+                if info is not None:
+                    return info
+            return target
+        if sys.platform == "win32":
+            try:
+                import win32gui
+
+                fg_hwnd = win32gui.GetForegroundWindow()
+                if fg_hwnd:
+                    return window_info_from_hwnd(fg_hwnd)
+            except Exception:
+                return None
+        return None
+
+    def _execute_gui(
+        self,
+        proposal: ActionProposal,
+        tier: PermissionTier,
+        session_id: str,
+        *,
+        abort_event: threading.Event | None = None,
+    ) -> ActionResult:
+        action = proposal.action_type
+        data = _parse_action_json(proposal.payload)
+        rect = _parse_rect(data.get("rect"))
+        x = _parse_int_coord(data.get("x", data.get("x1")))
+        y = _parse_int_coord(data.get("y", data.get("y1")))
+        if (x is None or y is None) and rect is not None:
+            x = rect[0] + rect[2] // 2
+            y = rect[1] + rect[3] // 2
+        x2 = _parse_int_coord(data.get("x2", data.get("end_x")))
+        y2 = _parse_int_coord(data.get("y2", data.get("end_y")))
+        dx = _parse_int_coord(data.get("dx")) or 0
+        dy = _parse_int_coord(data.get("dy", data.get("amount"))) or 0
+        raw_button = str(data.get("button") or ("right" if action == ActionType.RIGHT_CLICK else "left")).lower()
+        button = raw_button if raw_button in ("left", "right", "middle") else "left"
+        clicks_default = 2 if action == ActionType.DOUBLE_CLICK else 1
+        clicks = max(1, _parse_int_coord(data.get("clicks")) or clicks_default)
+        element_name = str(data.get("element_name") or "")
+        if not element_name and not data and action == ActionType.UI_PRESS:
+            element_name = (proposal.payload or "").strip()
+        element_role = str(data.get("element_role") or "")
+        prefer_uia = bool(data.get("prefer_uia", False))
+        if "text" in data:
+            text_val = str(data.get("text") or "")
+        elif data:
+            text_val = str(data.get("value") or "")
+        else:
+            text_val = proposal.payload or ""
+        keys_val = data.get("keys", data.get("key", "")) if data else (proposal.payload or "")
+        label = element_name or str(data.get("label") or proposal.label or action.value)
+
+        eff_abort = abort_event if abort_event is not None else self._abort_event
+        if eff_abort is not None and eff_abort.is_set():
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="aborted"
+            )
+            return ActionResult(ok=False, decision="killed", error="Aborted by kill switch or user takeover")
+        if eff_abort is None:
+            self._killed_event.clear()
+            pass_abort = self._killed_event
+        else:
+            pass_abort = eff_abort
+
+        # 2. Target window PrivacyGuard check
+        active_win = self._resolve_gui_window(proposal)
+        if active_win is not None:
+            blocked, privacy_reason = self._policy._privacy.check_window(active_win)
+            if blocked:
+                self._audit_entry(
+                    proposal,
+                    session_id=session_id,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    decision="blocked_privacy",
+                    result_status=privacy_reason or "privacy_blocked",
+                )
+                return ActionResult(
+                    ok=False,
+                    decision="blocked_privacy",
+                    error=privacy_reason or "Target window is privacy-blocked",
+                )
+        hwnd = active_win.hwnd if active_win is not None else (
+            proposal.target_window.hwnd if proposal.target_window is not None else None
+        )
+
+        # 3. UIPI / elevated target check
+        if hwnd and self._elevated_check(hwnd):
+            self._audit_entry(
+                proposal,
+                session_id=session_id,
+                tier=PermissionTier.HARD_BLOCKED,
+                decision="blocked_policy",
+                result_status="blocked_uipi",
+            )
+            return ActionResult(
+                ok=False,
+                decision="blocked_uipi",
+                error=f"Target window hwnd={hwnd} is elevated / UIPI-blocked",
+            )
+
+        # 4. Self-hit check on target point(s) (+ UIPI check on resolved hit window)
+        points_to_check: list[tuple[int, int]] = []
+        if x is not None and y is not None:
+            points_to_check.append((x, y))
+        if action == ActionType.DRAG and x2 is not None and y2 is not None:
+            points_to_check.append((x2, y2))
+        for px, py in points_to_check:
+            hit_hwnd = self._window_at_point(px, py)
+            if not hit_hwnd:
+                continue
+            if self._own_window(hit_hwnd):
+                self._audit_entry(
+                    proposal,
+                    session_id=session_id,
+                    tier=tier,
+                    decision="cancelled",
+                    result_status="blocked_self_hit",
+                )
+                return ActionResult(
+                    ok=False,
+                    decision="blocked_self_hit",
+                    error="Action refused: target point hits IMA's own window",
+                )
+            if hit_hwnd != hwnd and self._elevated_check(hit_hwnd):
+                self._audit_entry(
+                    proposal,
+                    session_id=session_id,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    decision="blocked_policy",
+                    result_status="blocked_uipi",
+                )
+                return ActionResult(
+                    ok=False,
+                    decision="blocked_uipi",
+                    error=f"Target window hwnd={hit_hwnd} at ({px}, {py}) is elevated / UIPI-blocked",
+                )
+
+        # 5. Password field guard for text entry / UIA set value
+        if action in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE):
+            is_pw = self._password_check(x, y)
+            if is_pw:
+                self._audit_entry(
+                    proposal,
+                    session_id=session_id,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    decision="blocked_privacy",
+                    result_status="blocked_password",
+                )
+                return ActionResult(
+                    ok=False,
+                    decision="blocked_password",
+                    error="Refused to enter text into a password field",
+                )
+
+        cursor_emitted = False
+
+        # 6. UIA-first execution for UI_PRESS / UI_SET_VALUE (and CLICK when prefer_uia=True)
+        try_uia = action in (ActionType.UI_PRESS, ActionType.UI_SET_VALUE) or (
+            action == ActionType.CLICK and prefer_uia and rect is not None and bool(element_name)
+        )
+        if try_uia:
+            self._emit_cursor(x, y, True, label)
+            cursor_emitted = x is not None and y is not None
+            try:
+                if action == ActionType.UI_SET_VALUE:
+                    uia_status = self._uia.set_value(
+                        hwnd,
+                        text_val,
+                        element_name=element_name,
+                        element_role=element_role,
+                        rect=rect,
+                    )
+                else:
+                    uia_status = self._uia.press(
+                        hwnd,
+                        element_name=element_name,
+                        element_role=element_role,
+                        rect=rect,
+                    )
+            except Exception as exc:
+                self._audit_entry(
+                    proposal, session_id=session_id, tier=tier, decision="approved", result_status="input_failed"
+                )
+                return ActionResult(ok=False, decision="input_failed", error=f"UIA action failed: {exc}")
+
+            status_norm = str(uia_status or "").strip().lower()
+            if status_norm in ("ok", "uia_invoked"):
+                self._audit_entry(
+                    proposal, session_id=session_id, tier=tier, decision="approved", result_status="uia_invoked"
+                )
+                return ActionResult(ok=True, decision="approved", output=f"UIA {action.value}: {label}")
+            if status_norm == "blocked_password":
+                self._audit_entry(
+                    proposal,
+                    session_id=session_id,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    decision="blocked_privacy",
+                    result_status="blocked_password",
+                )
+                return ActionResult(
+                    ok=False,
+                    decision="blocked_password",
+                    error="UIA refused to interact with a password field",
+                )
+            if status_norm == "stale":
+                self._audit_entry(
+                    proposal, session_id=session_id, tier=tier, decision="cancelled", result_status="stale"
+                )
+                return ActionResult(
+                    ok=False,
+                    decision="stale",
+                    error=f"Target UI element {label!r} is stale or no longer present",
+                )
+            if status_norm != "unsupported_pattern" or action == ActionType.UI_SET_VALUE or x is None or y is None:
+                res_status = status_norm or "input_failed"
+                self._audit_entry(
+                    proposal, session_id=session_id, tier=tier, decision="cancelled", result_status=res_status
+                )
+                return ActionResult(
+                    ok=False,
+                    decision=res_status,
+                    error=f"UIA action {action.value} returned {res_status!r}",
+                )
+            # Fall through gracefully to Drive SendInput click for unsupported_pattern on UI_PRESS / CLICK
+
+        if pass_abort.is_set() or self._killed_event.is_set():
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="aborted"
+            )
+            return ActionResult(ok=False, decision="killed", error="Aborted by kill switch or user takeover")
+
+        # 7. Drive SendInput execution
+        try:
+            if action == ActionType.MOVE_MOUSE:
+                if x is None or y is None:
+                    return self._gui_invalid_payload(proposal, tier, session_id, "move_mouse requires x and y")
+                if not cursor_emitted:
+                    self._emit_cursor(x, y, False, label)
+                self._pointer.move_to(x, y)
+                output = f"Moved mouse to ({x}, {y})"
+            elif action in (ActionType.CLICK, ActionType.UI_PRESS):
+                if x is None or y is None:
+                    return self._gui_invalid_payload(proposal, tier, session_id, f"{action.value} requires x and y")
+                if not cursor_emitted:
+                    self._emit_cursor(x, y, True, label)
+                self._pointer.click(x, y, button=button, clicks=1 if action == ActionType.UI_PRESS else clicks)
+                output = f"Clicked ({x}, {y}) [{button} x{1 if action == ActionType.UI_PRESS else clicks}]"
+            elif action == ActionType.DOUBLE_CLICK:
+                if x is None or y is None:
+                    return self._gui_invalid_payload(proposal, tier, session_id, "double_click requires x and y")
+                if not cursor_emitted:
+                    self._emit_cursor(x, y, True, label)
+                self._pointer.click(x, y, button=button, clicks=2)
+                output = f"Double-clicked ({x}, {y}) [{button}]"
+            elif action == ActionType.RIGHT_CLICK:
+                if x is None or y is None:
+                    return self._gui_invalid_payload(proposal, tier, session_id, "right_click requires x and y")
+                if not cursor_emitted:
+                    self._emit_cursor(x, y, True, label)
+                self._pointer.click(x, y, button="right", clicks=1)
+                output = f"Right-clicked ({x}, {y})"
+            elif action == ActionType.DRAG:
+                if x is None or y is None or x2 is None or y2 is None:
+                    return self._gui_invalid_payload(proposal, tier, session_id, "drag requires x, y, x2, and y2")
+                if not cursor_emitted:
+                    self._emit_cursor(x, y, True, label)
+                self._pointer.drag(x, y, x2, y2, button=button, abort_event=pass_abort)
+                if pass_abort.is_set() or self._killed_event.is_set():
+                    self._audit_entry(
+                        proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="aborted"
+                    )
+                    return ActionResult(ok=False, decision="killed", error="Drag aborted by kill switch or user takeover")
+                self._emit_cursor(x2, y2, False, label)
+                output = f"Dragged ({x}, {y}) -> ({x2}, {y2})"
+            elif action == ActionType.SCROLL:
+                if x is None or y is None:
+                    return self._gui_invalid_payload(proposal, tier, session_id, "scroll requires x and y")
+                if not cursor_emitted:
+                    self._emit_cursor(x, y, False, label)
+                self._pointer.scroll(x, y, dx=dx, dy=dy)
+                output = f"Scrolled at ({x}, {y}) dx={dx} dy={dy}"
+            elif action == ActionType.TYPE_TEXT:
+                if not text_val:
+                    return self._gui_invalid_payload(proposal, tier, session_id, "type_text requires non-empty text")
+                if not cursor_emitted and x is not None and y is not None:
+                    self._emit_cursor(x, y, False, label)
+                self._pointer.type_text(text_val, abort_event=pass_abort)
+                if pass_abort.is_set() or self._killed_event.is_set():
+                    self._audit_entry(
+                        proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="aborted"
+                    )
+                    return ActionResult(
+                        ok=False, decision="killed", error="Typing aborted by kill switch or user takeover"
+                    )
+                output = f"Typed {len(text_val)} characters"
+            elif action == ActionType.PRESS_KEY:
+                if not keys_val:
+                    return self._gui_invalid_payload(proposal, tier, session_id, "press_key requires keys")
+                self._pointer.press_key(keys_val)
+                output = f"Pressed key {keys_val!r}"
+            else:
+                return ActionResult(ok=False, decision="blocked_policy", error=f"Unsupported GUI action: {action}")
+        except Exception as exc:
+            if _is_send_input_error(exc) and bool(getattr(exc, "likely_uipi", False)):
+                self._audit_entry(
+                    proposal,
+                    session_id=session_id,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    decision="blocked_policy",
+                    result_status="blocked_uipi",
+                )
+                return ActionResult(ok=False, decision="blocked_uipi", error=str(exc))
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="approved", result_status="input_failed"
+            )
+            return ActionResult(ok=False, decision="input_failed", error=str(exc))
+
+        self._audit_entry(proposal, session_id=session_id, tier=tier, decision="approved", result_status="ok")
+        return ActionResult(ok=True, decision="approved", output=output)
+
+    def _gui_invalid_payload(
+        self, proposal: ActionProposal, tier: PermissionTier, session_id: str, reason: str
+    ) -> ActionResult:
+        self._audit_entry(
+            proposal, session_id=session_id, tier=tier, decision="cancelled", result_status="invalid_payload"
+        )
+        return ActionResult(ok=False, decision="invalid_payload", error=reason)
 
     def _verify_safe_actual_window(
         self, proposal: ActionProposal, actual: WindowInfo | None, tier: PermissionTier, session_id: str

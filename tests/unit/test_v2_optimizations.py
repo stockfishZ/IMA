@@ -365,6 +365,10 @@ def test_match_control_all_ten_kinds_negatives_and_last_match_preserved(tmp_path
         "open_settings",
         "privacy_on",
         "repeat_answer",
+        "work_mode",
+        "buddy_mode",
+        "live_mic_on",
+        "live_mic_off",
     }
     assert set(_LOCAL_CONTROL_PHRASES.keys()) == expected_kinds
     assert "privacy_off" not in _LOCAL_CONTROL_PHRASES

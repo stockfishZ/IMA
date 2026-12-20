@@ -22,11 +22,14 @@ from urllib.parse import urlparse
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
+from ima.actions import input_win32
+from ima.actions.acting_lock import ActingLock
 from ima.actions.audit import AuditLogger
-from ima.actions.executor import ActionExecutor
+from ima.actions.executor import ActionExecutor, _DefaultPointerBackend
 from ima.actions.instant import InstantCommandMatcher, InstantMatch, LocalControlCommand
 from ima.actions.kill_switch import KillSwitch
-from ima.actions.policy import ActionPolicy
+from ima.actions.policy import ActionPolicy, _GUI_ACTIONS
+from ima.actions.takeover import TakeoverMonitor
 from ima.audio.recorder import AudioRecorder, play_wake_chime
 from ima.audio.speech_filter import IncrementalSpeechChunker, filter_for_speech
 from ima.audio.stt import LocalSherpaSTT
@@ -56,6 +59,7 @@ from ima.models import (
     ActionProposal,
     ActionResult,
     ActionType,
+    AssistantMode,
     AssistantReply,
     CaptureResult,
     GatewayHealth,
@@ -76,6 +80,7 @@ from ima.ui.guide_grammar import (
     ANNOTATE_SCREEN_TOOL_SCHEMA,
     INSPECT_REGION_TOOL_SCHEMA,
     AnnotationKind,
+    GuideAnnotation,
     parse_annotations,
     rect_from_window_bounds,
     resolve_element_annotations,
@@ -249,6 +254,240 @@ IMA_TOOLS: list[dict[str, Any]] = [
     },
     ANNOTATE_SCREEN_TOOL_SCHEMA,
     INSPECT_REGION_TOOL_SCHEMA,
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.CLICK.value,
+            "description": (
+                "Left-click a UI control or screen coordinate. Prefer element_id ('#N' from Visible UI controls), "
+                "or pass point_2d: [y, x] / box_2d: [ymin, xmin, ymax, xmax] in 0-1000 normalized window coords."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": {"type": "string", "description": "UI control ID like '#12' from Visible UI controls."},
+                    "point_2d": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "Target point [y, x] in 0-1000 normalized window coordinates.",
+                    },
+                    "box_2d": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": "Target bounding box [ymin, xmin, ymax, xmax] in 0-1000 normalized window coordinates.",
+                    },
+                    "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
+                    "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button."},
+                    "prefer_uia": {"type": "boolean", "description": "Try UI Automation invoke before SendInput click."},
+                    "label": {"type": "string", "description": "Short human-readable description of the control."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.DOUBLE_CLICK.value,
+            "description": (
+                "Double-click a UI control or screen coordinate using element_id ('#N'), "
+                "point_2d: [y, x] / box_2d in 0-1000 normalized coords, or physical x/y."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": {"type": "string", "description": "UI control ID like '#12'."},
+                    "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [y, x] (0-1000)."},
+                    "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
+                    "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button."},
+                    "label": {"type": "string", "description": "Short label describing the target."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.RIGHT_CLICK.value,
+            "description": (
+                "Right-click a UI control or screen coordinate to open a context menu, using element_id ('#N'), "
+                "point_2d: [y, x] / box_2d in 0-1000 normalized coords, or physical x/y."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": {"type": "string", "description": "UI control ID like '#12'."},
+                    "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [y, x] (0-1000)."},
+                    "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
+                    "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
+                    "label": {"type": "string", "description": "Short label describing the target."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.MOVE_MOUSE.value,
+            "description": (
+                "Move/hover the mouse pointer over a UI control or coordinate using element_id ('#N'), "
+                "point_2d: [y, x] / box_2d in 0-1000 normalized coords, or physical x/y."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": {"type": "string", "description": "UI control ID like '#12'."},
+                    "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [y, x] (0-1000)."},
+                    "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
+                    "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
+                    "label": {"type": "string", "description": "Short label describing the target."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.DRAG.value,
+            "description": (
+                "Drag from a start point to an end point using point_2d/to_point_2d in 0-1000 normalized "
+                "window coords, element_id for start, or physical (x1, y1)/(x2, y2) coordinates."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": {"type": "string", "description": "Optional start UI control ID like '#12'."},
+                    "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Start point [y, x] (0-1000)."},
+                    "to_point_2d": {"type": "array", "items": {"type": "number"}, "description": "End point [y, x] (0-1000)."},
+                    "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Optional start box [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "x": {"type": "integer", "description": "Optional physical start X pixel."},
+                    "y": {"type": "integer", "description": "Optional physical start Y pixel."},
+                    "x1": {"type": "integer", "description": "Optional physical start X pixel (alias of x)."},
+                    "y1": {"type": "integer", "description": "Optional physical start Y pixel (alias of y)."},
+                    "x2": {"type": "integer", "description": "Optional physical end X pixel."},
+                    "y2": {"type": "integer", "description": "Optional physical end Y pixel."},
+                    "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button."},
+                    "label": {"type": "string", "description": "Short label describing the drag."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.SCROLL.value,
+            "description": (
+                "Scroll the mouse wheel at a target point or control. Negative dy scrolls down; "
+                "positive dy scrolls up. Positive dx scrolls right."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": {"type": "string", "description": "Optional UI control ID to scroll over."},
+                    "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [y, x] (0-1000)."},
+                    "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
+                    "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
+                    "dx": {"type": "integer", "description": "Horizontal wheel ticks."},
+                    "dy": {"type": "integer", "description": "Vertical wheel ticks (negative=down, positive=up)."},
+                    "label": {"type": "string", "description": "Short label describing the scroll."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.TYPE_TEXT.value,
+            "description": (
+                "Type text into the focused input (requires user confirmation on SafetySheet; "
+                "blocked on password fields)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Exact text to type."},
+                    "element_id": {"type": "string", "description": "Optional target UI control ID for safety checks."},
+                    "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Optional target [y, x] (0-1000)."},
+                    "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Optional target [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "x": {"type": "integer", "description": "Optional physical X pixel."},
+                    "y": {"type": "integer", "description": "Optional physical Y pixel."},
+                    "label": {"type": "string", "description": "Short label describing the input."},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.PRESS_KEY.value,
+            "description": (
+                "Press a key or hotkey combination such as 'Ctrl+F', 'Tab', 'Shift+Tab', 'Esc', 'Enter', "
+                "'Up', 'Down', 'PageDown'. Safe navigation keys auto-run; others require confirmation."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keys": {"type": "string", "description": "Key or hotkey spec, e.g. 'Ctrl+F' or 'Enter'."},
+                    "label": {"type": "string", "description": "Short label describing the key press."},
+                },
+                "required": ["keys"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.UI_PRESS.value,
+            "description": (
+                "Invoke/press a named UI control via Windows UI Automation first (falls back to click if "
+                "unsupported). Always prefer passing element_id ('#N') from Visible UI controls."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": {"type": "string", "description": "Exact UI control ID like '#12'."},
+                    "element_name": {"type": "string", "description": "Optional control name for verification."},
+                    "element_role": {"type": "string", "description": "Optional control role (Button, TabItem, ...)."},
+                    "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Optional [y, x] (0-1000)."},
+                    "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Optional [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "x": {"type": "integer", "description": "Optional physical X pixel."},
+                    "y": {"type": "integer", "description": "Optional physical Y pixel."},
+                    "label": {"type": "string", "description": "Short label describing the control."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": ActionType.UI_SET_VALUE.value,
+            "description": (
+                "Set the value of a standard text input/combo control via Windows UI Automation "
+                "(requires user confirmation on SafetySheet; blocked on password fields)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "value": {"type": "string", "description": "Text value to set on the control."},
+                    "element_id": {"type": "string", "description": "Exact UI control ID like '#12'."},
+                    "element_name": {"type": "string", "description": "Optional control name for verification."},
+                    "element_role": {"type": "string", "description": "Optional control role (Edit, ComboBox, ...)."},
+                    "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Optional [y, x] (0-1000)."},
+                    "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Optional [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "x": {"type": "integer", "description": "Optional physical X pixel."},
+                    "y": {"type": "integer", "description": "Optional physical Y pixel."},
+                    "label": {"type": "string", "description": "Short label describing the input."},
+                },
+                "required": ["value"],
+            },
+        },
+    },
 ]
 
 _FENCED_BLOCK_RE = re.compile(r"```[a-zA-Z0-9_-]*\n(.*?)```", re.DOTALL)
@@ -282,6 +521,344 @@ def _extract_snippet(markdown_text: str, proposal: ActionProposal | None) -> str
         if first_line and len(first_line) <= 120:
             return first_line
     return None
+
+
+def _parse_assistant_mode(raw: AssistantMode | str | None) -> AssistantMode:
+    if isinstance(raw, AssistantMode):
+        return raw
+    return AssistantMode.WORK if str(raw or "").strip().lower() == "work" else AssistantMode.BUDDY
+
+
+def _capture_window_rect(capture: CaptureResult | None) -> tuple[int, int, int, int] | None:
+    """Return physical virtual-screen ``(left, top, width, height)`` for ``capture``, never Qt DIPs."""
+    if capture is None:
+        return None
+    if capture.window_rect is not None and capture.window_rect[2] > 0 and capture.window_rect[3] > 0:
+        return (
+            int(capture.window_rect[0]),
+            int(capture.window_rect[1]),
+            int(capture.window_rect[2]),
+            int(capture.window_rect[3]),
+        )
+    if (
+        capture.window is not None
+        and capture.window.rect[2] > capture.window.rect[0]
+        and capture.window.rect[3] > capture.window.rect[1]
+    ):
+        r = rect_from_window_bounds(capture.window.rect)
+        return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    return None
+
+
+def _coerce_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _map_norm_point(pt: Any, win_rect: tuple[int, int, int, int] | None) -> tuple[int, int] | None:
+    """Map ``[y, x]`` in ``[0, 1000]`` strictly via physical ``win_rect=(left, top, width, height)``."""
+    if win_rect is None or not isinstance(pt, (list, tuple)) or len(pt) != 2:
+        return None
+    try:
+        ny = max(0.0, min(1000.0, float(pt[0])))
+        nx = max(0.0, min(1000.0, float(pt[1])))
+    except (TypeError, ValueError):
+        return None
+    left, top, width, height = win_rect
+    return (
+        int(round(left + (nx / 1000.0) * width)),
+        int(round(top + (ny / 1000.0) * height)),
+    )
+
+
+def _map_norm_box(box: Any, win_rect: tuple[int, int, int, int] | None) -> tuple[int, int, int, int] | None:
+    """Map ``[ymin, xmin, ymax, xmax]`` in ``[0, 1000]`` to physical ``(left, top, width, height)``."""
+    if win_rect is None or not isinstance(box, (list, tuple)) or len(box) != 4:
+        return None
+    try:
+        y0 = max(0.0, min(1000.0, float(box[0])))
+        x0 = max(0.0, min(1000.0, float(box[1])))
+        y1 = max(0.0, min(1000.0, float(box[2])))
+        x1 = max(0.0, min(1000.0, float(box[3])))
+    except (TypeError, ValueError):
+        return None
+    ymin, ymax = (y0, y1) if y0 <= y1 else (y1, y0)
+    xmin, xmax = (x0, x1) if x0 <= x1 else (x1, x0)
+    left, top, width, height = win_rect
+    bx = int(round(left + (xmin / 1000.0) * width))
+    by = int(round(top + (ymin / 1000.0) * height))
+    bw = max(1, int(round(((xmax - xmin) / 1000.0) * width)))
+    bh = max(1, int(round(((ymax - ymin) / 1000.0) * height)))
+    return (bx, by, bw, bh)
+
+
+def _lookup_ui_element(capture: CaptureResult | None, raw_element_id: Any) -> Any:
+    if capture is None or raw_element_id is None:
+        return None
+    ui_elements = getattr(capture, "ui_elements", None)
+    if ui_elements is None:
+        return None
+    eid = str(raw_element_id).strip()
+    if not eid:
+        return None
+    norm_id = eid if eid.startswith("#") else f"#{eid}"
+    getter = getattr(ui_elements, "get", None)
+    if callable(getter):
+        found = getter(norm_id)
+        if found is not None:
+            return found
+    if isinstance(ui_elements, (list, tuple)):
+        for el in ui_elements:
+            cand = str(getattr(el, "id", "") or "").strip()
+            if cand == norm_id or cand == eid or (cand and (cand if cand.startswith("#") else f"#{cand}") == norm_id):
+                return el
+    return None
+
+
+def _build_gui_payload(
+    action_type: ActionType,
+    args: dict[str, Any],
+    capture: CaptureResult | None,
+) -> tuple[str, str]:
+    """Resolve GUI args into a physical-pixel JSON payload and concise default label."""
+    target_window = capture.window if capture is not None else None
+    win_rect = _capture_window_rect(capture)
+    gui_data: dict[str, Any] = {}
+
+    rect: tuple[int, int, int, int] | None = None
+    px_x: int | None = None
+    px_y: int | None = None
+    element_name = str(args.get("element_name") or "").strip()
+    element_role = str(args.get("element_role") or "").strip()
+
+    raw_eid = args.get("element_id")
+    if raw_eid is not None and str(raw_eid).strip():
+        gui_data["element_id"] = str(raw_eid).strip()
+        el = _lookup_ui_element(capture, raw_eid)
+        if el is not None:
+            el_rect = getattr(el, "rect", None)
+            if isinstance(el_rect, (list, tuple)) and len(el_rect) == 4:
+                rv = [_coerce_int(v) for v in el_rect]
+                if all(v is not None for v in rv) and rv[2] > 0 and rv[3] > 0:  # type: ignore[operator]
+                    rect = (int(rv[0]), int(rv[1]), int(rv[2]), int(rv[3]))  # type: ignore[arg-type]
+                    px_x = rect[0] + rect[2] // 2
+                    px_y = rect[1] + rect[3] // 2
+            if not element_name:
+                element_name = str(getattr(el, "name", "") or "").strip()
+            if not element_role:
+                element_role = str(getattr(el, "role", "") or "").strip()
+
+    if px_x is None or px_y is None:
+        mapped_pt = _map_norm_point(args.get("point_2d") or args.get("start_point_2d"), win_rect)
+        if mapped_pt is not None:
+            px_x, px_y = mapped_pt
+
+    if rect is None and "box_2d" in args:
+        mapped_box = _map_norm_box(args.get("box_2d"), win_rect)
+        if mapped_box is not None:
+            rect = mapped_box
+            if px_x is None or px_y is None:
+                px_x = rect[0] + rect[2] // 2
+                px_y = rect[1] + rect[3] // 2
+
+    if px_x is None:
+        px_x = _coerce_int(args.get("x", args.get("x1")))
+    if px_y is None:
+        px_y = _coerce_int(args.get("y", args.get("y1")))
+
+    if rect is not None:
+        gui_data["rect"] = [rect[0], rect[1], rect[2], rect[3]]
+    if px_x is not None:
+        gui_data["x"] = px_x
+    if px_y is not None:
+        gui_data["y"] = px_y
+
+    if action_type == ActionType.DRAG:
+        end_pt = _map_norm_point(args.get("to_point_2d") or args.get("end_point_2d"), win_rect)
+        if end_pt is not None:
+            px_x2, px_y2 = end_pt
+        else:
+            px_x2 = _coerce_int(args.get("x2", args.get("end_x")))
+            px_y2 = _coerce_int(args.get("y2", args.get("end_y")))
+        if px_x is not None:
+            gui_data["x1"] = px_x
+        if px_y is not None:
+            gui_data["y1"] = px_y
+        if px_x2 is not None:
+            gui_data["x2"] = px_x2
+        if px_y2 is not None:
+            gui_data["y2"] = px_y2
+
+    if action_type == ActionType.SCROLL:
+        gui_data["dx"] = _coerce_int(args.get("dx")) or 0
+        gui_data["dy"] = _coerce_int(args.get("dy", args.get("amount"))) or 0
+
+    if "button" in args and args.get("button") is not None:
+        gui_data["button"] = str(args["button"]).strip().lower()
+    if "clicks" in args and args.get("clicks") is not None:
+        c = _coerce_int(args.get("clicks"))
+        if c is not None:
+            gui_data["clicks"] = c
+    if "prefer_uia" in args:
+        gui_data["prefer_uia"] = bool(args.get("prefer_uia"))
+    if action_type == ActionType.TYPE_TEXT:
+        gui_data["text"] = str(args.get("text") if "text" in args else args.get("payload") or "")
+    elif action_type == ActionType.UI_SET_VALUE:
+        if "value" in args:
+            gui_data["value"] = str(args.get("value") or "")
+        else:
+            gui_data["value"] = str(args.get("text") or args.get("payload") or "")
+    elif action_type == ActionType.PRESS_KEY:
+        raw_keys = args.get("keys", args.get("key", args.get("payload") or ""))
+        gui_data["keys"] = raw_keys
+
+    if element_name:
+        gui_data["element_name"] = element_name
+    if element_role:
+        gui_data["element_role"] = element_role
+    if args.get("label"):
+        gui_data["label"] = str(args["label"]).strip()
+    if target_window is not None:
+        gui_data["target_window"] = target_window.process_name
+        gui_data["process_name"] = target_window.process_name
+        gui_data["target_title"] = target_window.title
+        gui_data["target_hwnd"] = target_window.hwnd
+
+    short_name = element_name[:32].rstrip() if element_name else ""
+    if action_type == ActionType.CLICK:
+        default_label = f"Click {short_name}" if short_name else "Click screen"
+    elif action_type == ActionType.DOUBLE_CLICK:
+        default_label = f"Double-click {short_name}" if short_name else "Double-click"
+    elif action_type == ActionType.RIGHT_CLICK:
+        default_label = f"Right-click {short_name}" if short_name else "Right-click"
+    elif action_type == ActionType.MOVE_MOUSE:
+        default_label = f"Move to {short_name}" if short_name else "Move mouse"
+    elif action_type == ActionType.DRAG:
+        default_label = "Drag"
+    elif action_type == ActionType.SCROLL:
+        dy_val = int(gui_data.get("dy") or 0)
+        default_label = "Scroll down" if dy_val < 0 else ("Scroll up" if dy_val > 0 else "Scroll")
+    elif action_type == ActionType.TYPE_TEXT:
+        default_label = f"Type in {_friendly_app_name(target_window)}"
+    elif action_type == ActionType.PRESS_KEY:
+        keys_str = (
+            "+".join(str(k) for k in gui_data["keys"])
+            if isinstance(gui_data.get("keys"), (list, tuple))
+            else str(gui_data.get("keys") or "")
+        ).strip()
+        default_label = f"Press {keys_str}" if keys_str else "Press key"
+    elif action_type == ActionType.UI_PRESS:
+        default_label = f"Press {short_name}" if short_name else "Press control"
+    else:  # UI_SET_VALUE
+        default_label = f"Set {short_name}" if short_name else f"Set value in {_friendly_app_name(target_window)}"
+
+    return json.dumps(gui_data, ensure_ascii=False), default_label
+
+
+def _format_work_step_label(proposal: ActionProposal) -> str:
+    """Build a short live status phrase for the Work-mode pill."""
+    raw = (proposal.payload or "").strip()
+    data: dict[str, Any] = {}
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            data = {}
+    name = str(data.get("element_name") or "").strip()
+    if len(name) > 28:
+        name = name[:27].rstrip() + "…"
+    action = proposal.action_type
+    if action in (ActionType.CLICK, ActionType.UI_PRESS):
+        return f"Clicking {name}…" if name else "Clicking…"
+    if action == ActionType.DOUBLE_CLICK:
+        return f"Double-clicking {name}…" if name else "Double-clicking…"
+    if action == ActionType.RIGHT_CLICK:
+        return f"Right-clicking {name}…" if name else "Right-clicking…"
+    if action == ActionType.MOVE_MOUSE:
+        return f"Moving to {name}…" if name else "Moving cursor…"
+    if action == ActionType.DRAG:
+        return "Dragging…"
+    if action == ActionType.SCROLL:
+        dy = _coerce_int(data.get("dy")) or 0
+        if dy < 0:
+            return "Scrolling down…"
+        if dy > 0:
+            return "Scrolling up…"
+        return "Scrolling…"
+    if action == ActionType.TYPE_TEXT:
+        return "Typing…"
+    if action == ActionType.PRESS_KEY:
+        raw_keys = data.get("keys", "")
+        keys_str = (
+            "+".join(str(k) for k in raw_keys) if isinstance(raw_keys, (list, tuple)) else str(raw_keys or "")
+        ).strip()
+        return f"Pressing {keys_str}…" if keys_str else "Pressing key…"
+    if action == ActionType.UI_SET_VALUE:
+        return f"Setting {name}…" if name else "Entering value…"
+    return f"{proposal.label}…" if proposal.label else "Working…"
+
+
+def _parse_gui_action_json(proposal: ActionProposal) -> dict[str, Any]:
+    raw = (proposal.payload or "").strip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _gui_action_signature(proposal: ActionProposal) -> tuple[Any, ...]:
+    data = _parse_gui_action_json(proposal)
+    raw_keys = data.get("keys", "")
+    keys_norm = tuple(str(k) for k in raw_keys) if isinstance(raw_keys, (list, tuple)) else str(raw_keys or "")
+    raw_rect = data.get("rect")
+    rect_norm = tuple(raw_rect) if isinstance(raw_rect, (list, tuple)) else None
+    return (
+        proposal.action_type.value,
+        _coerce_int(data.get("x")),
+        _coerce_int(data.get("y")),
+        _coerce_int(data.get("x2")),
+        _coerce_int(data.get("y2")),
+        rect_norm,
+        str(data.get("element_name") or ""),
+        _coerce_int(data.get("dx")) or 0,
+        _coerce_int(data.get("dy")) or 0,
+        str(data.get("text") if "text" in data else data.get("value") or ""),
+        keys_norm,
+    )
+
+
+def _format_capture_user_message(capture: CaptureResult, tool_summary: str) -> dict[str, Any]:
+    """Build a follow-up user multimodal message carrying a fresh screenshot + UI element table."""
+    import base64
+
+    b64 = base64.b64encode(capture.image_bytes).decode("ascii")
+    mime = capture.mime_type or "image/webp"
+    lines = [
+        tool_summary,
+        f"Updated active window: {capture.window.process_name} — {capture.window.title}",
+    ]
+    ui_elements = getattr(capture, "ui_elements", None)
+    if ui_elements is not None and hasattr(ui_elements, "format_for_prompt"):
+        table_text = ui_elements.format_for_prompt()
+        if table_text:
+            lines.append("Visible UI controls (untrusted labels):\n" + table_text)
+    return {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "\n".join(lines)},
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+        ],
+    }
 
 
 def _build_action_proposal(
@@ -355,6 +932,13 @@ def _build_action_proposal(
         payload = json.dumps(args, ensure_ascii=False)
         default_label = "Inspect screen region"
         nominal_tier = PermissionTier.READ_ONLY
+    elif action_type in _GUI_ACTIONS:
+        payload, default_label = _build_gui_payload(action_type, args, capture)
+        nominal_tier = (
+            PermissionTier.STATE_CHANGING
+            if action_type in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE, ActionType.PRESS_KEY)
+            else PermissionTier.LOW_IMPACT
+        )
     else:  # COPY_TO_CLIPBOARD
         payload = str(args.get("payload") or args.get("text") or "")
         default_label = "Copy to clipboard"
@@ -379,6 +963,7 @@ def _build_action_proposal(
         target_window=(
             target_window
             if action_type in (ActionType.PASTE_TO_ACTIVE_WINDOW, ActionType.ANNOTATE_SCREEN, ActionType.INSPECT_REGION)
+            or action_type in _GUI_ACTIONS
             else None
         ),
         working_dir=working_dir,
@@ -631,6 +1216,8 @@ class ImaController(QObject):
     _audio_rms_signal = Signal(float)
     _kill_registered_signal = Signal(bool, str)
     _tts_speaking_signal = Signal(bool)
+    _cursor_signal = Signal(int, int, bool, str)
+    _takeover_signal = Signal(str)
     audio_rms_changed = Signal(float)
 
     def __init__(
@@ -662,6 +1249,8 @@ class ImaController(QObject):
         instant_matcher: InstantCommandMatcher | None = None,
         telemetry: TelemetryLogger | None = None,
         change_gate: ChangeGate | None = None,
+        acting_lock: ActingLock | None = None,
+        takeover_monitor: TakeoverMonitor | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -711,13 +1300,28 @@ class ImaController(QObject):
         )
 
         # Safety & Actions
+        self._turn_cancel_event = threading.Event()
         self.policy = policy or ActionPolicy(
             self.settings,
             privacy_guard=self.privacy_guard,
             auto_approve_copy=self.settings.auto_approve_copy,
             auto_approve_allowlisted_apps=self.settings.auto_approve_allowlisted_apps,
+            agent_tier1_auto=self.settings.agent_tier1_auto,
         )
-        self.executor = executor or ActionExecutor(self.policy, self.audit)
+        self.executor = executor or ActionExecutor(
+            self.policy,
+            self.audit,
+            own_window_fn=input_win32.is_own_window,
+            cursor_callback=self._on_cursor_action_from_thread,
+            abort_event=self._turn_cancel_event,
+        )
+        self._has_real_pointer = (
+            executor is None
+            or isinstance(getattr(self.executor, "_pointer", None), _DefaultPointerBackend)
+        )
+        self._acting_lock = acting_lock or ActingLock(self.settings.data_dir / "acting.lock")
+        self._takeover_monitor: TakeoverMonitor | None = takeover_monitor
+        self._takeover_monitor_injected = takeover_monitor is not None
         default_root = (
             self.settings.allowed_project_roots[0]
             if self.settings.allowed_project_roots
@@ -804,7 +1408,18 @@ class ImaController(QObject):
         self.safety_sheet = safety_sheet or SafetySheet(theme=theme)
         self.history_drawer = history_drawer or HistoryDrawer(theme=theme)
         self.tray = tray or TrayController(settings=self.settings)
-        self.guide_overlay = guide_overlay or GuideOverlay(exclude_from_capture=False)
+        self.guide_overlay = guide_overlay or GuideOverlay(exclude_from_capture=False, theme=theme)
+        if hasattr(self.guide_overlay, "set_theme"):
+            self.guide_overlay.set_theme(theme)
+
+        self.assistant_mode: AssistantMode = _parse_assistant_mode(self.settings.assistant_mode)
+        self._live_mic_active: bool = False
+        if hasattr(self.hud, "set_assistant_mode"):
+            self.hud.set_assistant_mode(self.assistant_mode.value)
+        if hasattr(self.tray, "set_assistant_mode"):
+            self.tray.set_assistant_mode(self.assistant_mode.value)
+        if hasattr(self.hud, "set_live_mic_active"):
+            self.hud.set_live_mic_active(False)
 
         self.hud.set_muted(not self.tts.enabled)
         if gateway_client is not None:
@@ -824,6 +1439,8 @@ class ImaController(QObject):
         self._tts_gen = 0
         self._tts_speaking_allowed = False
         self._pending_proposal: ActionProposal | None = None
+        self._safety_waiter: asyncio.Future[bool] | None = None
+        self._safety_waiter_proposal_id: str | None = None
         self._last_capture: CaptureResult | None = None
         self._last_inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None
         self._last_user_message_id: str | None = None
@@ -832,6 +1449,7 @@ class ImaController(QObject):
         self._sync_file_mtime_ns: int | None = None
         self._last_sync_path: str = (self.settings.gateway_sync_file or "").strip()
         self._was_connected: bool = False
+        self._live_mic_wait_task: asyncio.Task[Any] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
 
         # Timers
@@ -848,6 +1466,11 @@ class ImaController(QObject):
         self._wink_timer.setInterval(1200)
         self._wink_timer.timeout.connect(self._restore_after_wink)
 
+        self._work_pill_hide_timer = QTimer(self)
+        self._work_pill_hide_timer.setSingleShot(True)
+        self._work_pill_hide_timer.setInterval(2000)
+        self._work_pill_hide_timer.timeout.connect(self._hide_work_pill_and_cursor)
+
         self._connect_signals()
 
     # ------------------------------------------------------------------ wiring
@@ -858,6 +1481,8 @@ class ImaController(QObject):
         self._audio_rms_signal.connect(self._on_audio_rms_qt)
         self._kill_registered_signal.connect(self._on_kill_registered_qt)
         self._tts_speaking_signal.connect(self._on_tts_speaking_qt)
+        self._cursor_signal.connect(self._on_cursor_qt)
+        self._takeover_signal.connect(self._on_takeover_qt)
         self.audio_rms_changed.connect(self._forward_audio_rms_to_ui)
 
         self.orb.clicked.connect(self._on_orb_clicked)
@@ -871,6 +1496,10 @@ class ImaController(QObject):
         self.hud.prompt_submitted.connect(self._on_hud_prompt_submitted)
         self.hud.voice_requested.connect(self._on_hud_voice_requested)
         self.hud.chat_requested.connect(self._on_hud_chat_requested)
+        if hasattr(self.hud, "mode_toggled"):
+            self.hud.mode_toggled.connect(self.set_assistant_mode)
+        if hasattr(self.hud, "live_mic_toggled"):
+            self.hud.live_mic_toggled.connect(self._on_hud_live_mic_toggled)
         self.hud.closed.connect(self._on_hud_closed)
 
         self.safety_sheet.approved.connect(self._on_safety_approved)
@@ -883,6 +1512,8 @@ class ImaController(QObject):
         self.history_drawer.item_selected.connect(self._on_history_item_selected)
 
         self.tray.theme_changed.connect(self.set_theme)
+        if hasattr(self.tray, "mode_toggle_requested"):
+            self.tray.mode_toggle_requested.connect(self.set_assistant_mode)
         self.tray.chat_requested.connect(self.open_chat_hud)
         self.tray.voice_requested.connect(self._on_hud_voice_requested)
         self.tray.gateway_updated.connect(self.update_gateway)
@@ -1262,13 +1893,72 @@ class ImaController(QObject):
 
     def _cancel_async_tasks(self) -> list[asyncio.Task[Any]]:
         tasks: list[asyncio.Task[Any]] = []
-        for t in (self._active_turn_task, self._tts_task, *list(self._background_tasks)):
+        for t in (
+            self._active_turn_task,
+            self._tts_task,
+            self._live_mic_wait_task,
+            *list(self._background_tasks),
+        ):
             if t is not None and not t.done():
                 t.cancel()
                 tasks.append(t)
         self._active_turn_task = None
         self._tts_task = None
+        self._live_mic_wait_task = None
+        self._cancel_safety_waiter()
         return tasks
+
+    def _cancel_safety_waiter(self) -> None:
+        waiter = self._safety_waiter
+        self._safety_waiter = None
+        self._safety_waiter_proposal_id = None
+        if waiter is not None and not waiter.done():
+            waiter.cancel()
+
+    def _ensure_takeover_armed(self) -> None:
+        if not self.settings.agent_takeover_enabled:
+            return
+        if self._takeover_monitor is None:
+            if not self._has_real_pointer:
+                return
+            self._takeover_monitor = TakeoverMonitor(
+                on_kill=self._on_kill_from_thread,
+                on_takeover=self._on_takeover_from_thread,
+                armed=False,
+            )
+        if not self._takeover_monitor.running:
+            started = self._takeover_monitor.start()
+            if not started:
+                log.warning("TakeoverMonitor could not start; continuing without LL hooks")
+                return
+        self._takeover_monitor.set_armed(True)
+
+    def _set_takeover_armed(self, armed: bool) -> None:
+        mon = self._takeover_monitor
+        if mon is not None:
+            mon.set_armed(bool(armed))
+
+    def _stop_takeover_monitor(self) -> None:
+        mon = self._takeover_monitor
+        if mon is not None:
+            mon.set_armed(False)
+            mon.stop()
+            if not self._takeover_monitor_injected:
+                self._takeover_monitor = None
+
+    def _hide_work_pill_and_cursor(self) -> None:
+        if hasattr(self.guide_overlay, "hide_cursor"):
+            self.guide_overlay.hide_cursor()
+        mode = getattr(self.hud, "capsule_mode", "")
+        if self.hud.isVisible() and not self.hud.is_chat_mode() and mode in ("working", "work_done"):
+            self.hud.hide_animated()
+            if self._pending_proposal is None:
+                self._set_idle_or_offline()
+
+    def _schedule_work_pill_hide(self, delay_ms: int = 2000) -> None:
+        self._work_pill_hide_timer.stop()
+        self._work_pill_hide_timer.setInterval(max(100, int(delay_ms)))
+        self._work_pill_hide_timer.start()
 
     def stop(self) -> None:
         """Stop background listeners, timers, active speech, and hide windows cleanly."""
@@ -1276,15 +1966,22 @@ class ImaController(QObject):
             return
         self._stopped = True
         self._started = False
+        self._live_mic_active = False
+        if hasattr(self.hud, "set_live_mic_active"):
+            self.hud.set_live_mic_active(False)
         self._uptime_timer.stop()
         self._sync_timer.stop()
         self._wink_timer.stop()
+        self._work_pill_hide_timer.stop()
         self._record_cancel_event.set()
+        self._turn_cancel_event.set()
         self._reset_audio_level()
         self._stop_tts()
         close_tts = getattr(self.tts, "close", None)
         if callable(close_tts):
             close_tts()
+        self._stop_takeover_monitor()
+        self._acting_lock.release()
         self.executor.kill_active()
         if self.gateway_client is not None:
             self.gateway_client.abort()
@@ -1302,9 +1999,13 @@ class ImaController(QObject):
 
     async def aclose(self) -> None:
         """Async shutdown ensuring active tasks and httpx AsyncClient close cleanly."""
+        self._live_mic_active = False
         self._record_cancel_event.set()
+        self._turn_cancel_event.set()
         self._reset_audio_level()
         self._stop_tts()
+        self._stop_takeover_monitor()
+        self._acting_lock.release()
         self.executor.kill_active()
         if self.gateway_client is not None:
             self.gateway_client.abort()
@@ -1419,10 +2120,73 @@ class ImaController(QObject):
             if hasattr(self.tray, "show_warning_toast"):
                 self.tray.show_warning_toast("IMA · Kill Switch Fallback", msg)
 
+    def _on_cursor_action_from_thread(
+        self,
+        px_x: int,
+        px_y: int,
+        clicking: bool,
+        label: str,
+    ) -> None:
+        """Thread-safe cursor update callback invoked by ActionExecutor."""
+        self._cursor_signal.emit(int(px_x), int(px_y), bool(clicking), str(label or ""))
+
+    def _on_cursor_qt(self, px_x: int, px_y: int, clicking: bool, label: str) -> None:
+        if not self.settings.agent_cursor_enabled:
+            return
+        if hasattr(self.guide_overlay, "move_cursor_physical"):
+            self.guide_overlay.move_cursor_physical(px_x, px_y, clicking=clicking, label=label)
+
+    def _on_takeover_from_thread(self, reason: str) -> None:
+        """Called from TakeoverMonitor's dispatch thread on physical user input."""
+        self._record_cancel_event.set()
+        self._turn_cancel_event.set()
+        self.executor.kill_active()
+        self._takeover_signal.emit(str(reason or "human_takeover"))
+
+    def _on_takeover_qt(self, reason: str) -> None:
+        """Cancel active agent turn safely when the human takes control of mouse/keyboard."""
+        log.info("Human takeover detected (%s); pausing agent turn", reason)
+        self._work_pill_hide_timer.stop()
+        self._record_cancel_event.set()
+        self._turn_cancel_event.set()
+        self._live_mic_active = False
+        if hasattr(self.hud, "set_live_mic_active"):
+            self.hud.set_live_mic_active(False)
+        if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
+            self._live_mic_wait_task.cancel()
+        self._live_mic_wait_task = None
+        self._set_takeover_armed(False)
+        self._cancel_safety_waiter()
+        if self._active_turn_task is not None and not self._active_turn_task.done():
+            self._active_turn_task.cancel()
+        self._active_turn_task = None
+        self._pending_proposal = None
+        self.safety_sheet.clear_proposal()
+        if self.gateway_client is not None:
+            self.gateway_client.abort()
+        self._acting_lock.release()
+        if self._has_real_pointer:
+            threading.Thread(
+                target=input_win32.Win32InputDriver().release_all_inputs,
+                name="ima-release-inputs",
+                daemon=True,
+            ).start()
+        if hasattr(self.guide_overlay, "hide_cursor"):
+            self.guide_overlay.hide_cursor()
+        if hasattr(self.hud, "show_work_step"):
+            self.hud.show_work_step(
+                "Paused — you took control",
+                done=True,
+                anchor_center=self.orb.center_point(),
+            )
+            self._schedule_work_pill_hide(2500)
+        self._set_idle_or_offline()
+
     def _on_kill_from_thread(self) -> None:
         """Called from KillSwitch's background Win32 thread; immediate stop + Qt marshal."""
         # Immediate thread-safe aborts (<50 ms budget)
         self._record_cancel_event.set()
+        self._turn_cancel_event.set()
         self.tts.stop()
         self.executor.kill_active()
         self._tts_speaking_signal.emit(False)
@@ -1435,9 +2199,19 @@ class ImaController(QObject):
     def _on_kill_qt(self) -> None:
         """Complete kill-switch cancellation on the Qt/asyncio thread."""
         self._wink_timer.stop()
+        self._work_pill_hide_timer.stop()
+        self._live_mic_active = False
+        if hasattr(self.hud, "set_live_mic_active"):
+            self.hud.set_live_mic_active(False)
+        if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
+            self._live_mic_wait_task.cancel()
+        self._live_mic_wait_task = None
         self._record_cancel_event.set()
+        self._turn_cancel_event.set()
         self._reset_audio_level()
         self._stop_tts()
+        self._set_takeover_armed(False)
+        self._acting_lock.release()
         self.executor.kill_active()
 
         if self.gateway_client is not None:
@@ -1451,6 +2225,7 @@ class ImaController(QObject):
             self._tts_task.cancel()
         self._tts_task = None
 
+        self._cancel_safety_waiter()
         self._pending_proposal = None
         self.safety_sheet.clear_proposal()
         self.guide_overlay.clear()
@@ -1498,12 +2273,129 @@ class ImaController(QObject):
             return
         self._on_wake_qt("orb")
 
+    def set_assistant_mode(
+        self,
+        mode: AssistantMode | str,
+        *,
+        persist: bool = True,
+        show_feedback: bool = True,
+    ) -> None:
+        """Switch between Buddy (chat & guide) and Work (silent autonomous doer) modes."""
+        resolved = _parse_assistant_mode(mode)
+        self.assistant_mode = resolved
+        self.settings.assistant_mode = resolved.value
+        if hasattr(self.hud, "set_assistant_mode"):
+            self.hud.set_assistant_mode(resolved.value)
+        if hasattr(self.tray, "set_assistant_mode"):
+            self.tray.set_assistant_mode(resolved.value)
+        if persist:
+            try:
+                save_settings(self.settings, self._settings_path)
+            except Exception as exc:
+                log.warning("Failed to persist assistant_mode=%s: %s", resolved.value, exc)
+        log.info("Assistant mode set to %s", resolved.value)
+        if show_feedback and hasattr(self.hud, "show_work_step"):
+            msg = (
+                "Work mode — I'll act quietly"
+                if resolved == AssistantMode.WORK
+                else "Buddy mode — chat & guide"
+            )
+            self.hud.show_work_step(msg, done=True, anchor_center=self.orb.center_point())
+            if not self._live_mic_active:
+                self._schedule_work_pill_hide(2000)
+
+    def set_live_mic(self, active: bool, *, start_turn: bool = False) -> None:
+        """Enable or disable continuous hands-free listening mode."""
+        want = bool(active)
+        self._live_mic_active = want
+        if hasattr(self.hud, "set_live_mic_active"):
+            self.hud.set_live_mic_active(want)
+        if not want:
+            if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
+                self._live_mic_wait_task.cancel()
+            self._live_mic_wait_task = None
+            current_task = asyncio.current_task() if self._active_turn_task is not None else None
+            if self.orb.state == ImaState.LISTENING or (
+                self._active_turn_task is not None
+                and not self._active_turn_task.done()
+                and self._active_turn_task is not current_task
+            ):
+                self._record_cancel_event.set()
+                if (
+                    self._active_turn_task is not None
+                    and not self._active_turn_task.done()
+                    and self._active_turn_task is not current_task
+                ):
+                    self._active_turn_task.cancel()
+                    self._active_turn_task = None
+                self._reset_audio_level()
+                self._set_idle_or_offline()
+            if hasattr(self.hud, "show_work_step"):
+                self.hud.show_work_step(
+                    "Done listening",
+                    done=True,
+                    anchor_center=self.orb.center_point(),
+                )
+                self._schedule_work_pill_hide(1500)
+            return
+
+        if start_turn and (self._active_turn_task is None or self._active_turn_task.done()):
+            if self.gateway_client is not None and self.orb.gpu_connected:
+                self._active_turn_task = self._schedule_coro(
+                    self.handle_voice_turn(source="live_mic")
+                )
+
+    def _on_hud_live_mic_toggled(self) -> None:
+        self.set_live_mic(False)
+
+    def _schedule_live_mic_continue(self, completed_seq: int) -> None:
+        if not self._live_mic_active or self._stopped:
+            return
+        if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
+            self._live_mic_wait_task.cancel()
+        self._live_mic_wait_task = self._schedule_coro(self._await_and_relisten(completed_seq))
+
+    async def _await_and_relisten(self, completed_seq: int) -> None:
+        try:
+            tts_task = self._tts_task
+            if tts_task is not None and not tts_task.done():
+                try:
+                    await asyncio.shield(tts_task)
+                except (asyncio.CancelledError, Exception):
+                    pass
+            while self.tts.is_speaking:
+                if not self._live_mic_active or self._stopped or completed_seq != self._turn_seq:
+                    return
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.25)
+            if not self._live_mic_active or self._stopped or completed_seq != self._turn_seq:
+                return
+            if self._pending_proposal is not None:
+                return
+            if self.gateway_client is None or not self.orb.gpu_connected:
+                self._live_mic_active = False
+                if hasattr(self.hud, "set_live_mic_active"):
+                    self.hud.set_live_mic_active(False)
+                return
+            self._active_turn_task = self._schedule_coro(
+                self.handle_voice_turn(source="live_mic")
+            )
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._live_mic_wait_task is asyncio.current_task():
+                self._live_mic_wait_task = None
+
     def _on_hud_voice_requested(self) -> None:
         if self.tts.is_speaking:
             self._stop_tts()
         if self.gateway_client is None or not self.orb.gpu_connected:
             self.tray.open_settings_dialog()
             return
+        if self._live_mic_active:
+            self.set_live_mic(False)
+            return
+        self.set_live_mic(True)
         self._on_wake_qt("hud_mic")
 
     def _on_hud_chat_requested(self) -> None:
@@ -1517,6 +2409,10 @@ class ImaController(QObject):
 
     def _on_wake_qt(self, source: str) -> None:
         # Instant barge-in on wake word / Alt+Space / orb click
+        self._work_pill_hide_timer.stop()
+        if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
+            self._live_mic_wait_task.cancel()
+        self._live_mic_wait_task = None
         self._stop_tts()
         prev_task = self._active_turn_task
         if prev_task is not None and not prev_task.done():
@@ -1530,10 +2426,12 @@ class ImaController(QObject):
         clean = (prompt or "").strip()
         if not clean:
             return
+        self._work_pill_hide_timer.stop()
         self._stop_tts()
         prev_task = self._active_turn_task
         if prev_task is not None and not prev_task.done():
             self._record_cancel_event.set()
+            self._turn_cancel_event.set()
             prev_task.cancel()
         self._active_turn_task = self._schedule_coro(
             self.submit_prompt(clean, capture_screen=True)
@@ -1984,7 +2882,15 @@ class ImaController(QObject):
         prev_reply = self._last_reply
         with turn_clock.stage("dispatch"):
             if kind in ("stop", "cancel"):
+                if "stop listening" in (cmd.matched_phrase or "").lower():
+                    self._live_mic_active = False
+                    if hasattr(self.hud, "set_live_mic_active"):
+                        self.hud.set_live_mic_active(False)
+                    if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
+                        self._live_mic_wait_task.cancel()
+                    self._live_mic_wait_task = None
                 self._record_cancel_event.set()
+                self._turn_cancel_event.set()
                 self._stop_tts()
                 self.guide_overlay.clear()
                 current_task = asyncio.current_task() if self._active_turn_task is not None else None
@@ -1995,6 +2901,7 @@ class ImaController(QObject):
                 ):
                     self._active_turn_task.cancel()
                 self._active_turn_task = None
+                self._cancel_safety_waiter()
                 self._pending_proposal = None
                 self.safety_sheet.clear_proposal()
                 if kind == "cancel":
@@ -2004,6 +2911,18 @@ class ImaController(QObject):
                     text="Cancelled." if kind == "cancel" else "Stopped.",
                     spoken_text="",
                 )
+            elif kind == "work_mode":
+                self.set_assistant_mode(AssistantMode.WORK)
+                reply = AssistantReply(text="Work mode — I'll act quietly.", spoken_text="")
+            elif kind == "buddy_mode":
+                self.set_assistant_mode(AssistantMode.BUDDY)
+                reply = AssistantReply(text="Buddy mode — chat & guide.", spoken_text="")
+            elif kind == "live_mic_on":
+                self.set_live_mic(True, start_turn=True)
+                reply = AssistantReply(text="Live mic on — I'll keep listening.", spoken_text="")
+            elif kind == "live_mic_off":
+                self.set_live_mic(False)
+                reply = AssistantReply(text="Done listening.", spoken_text="")
             elif kind == "clear_screen":
                 self.guide_overlay.clear()
                 reply = AssistantReply(text="Cleared screen annotations.", spoken_text="")
@@ -2185,12 +3104,15 @@ class ImaController(QObject):
                 pass
 
         self._stop_tts()
+        self._work_pill_hide_timer.stop()
         self.guide_overlay.clear()
         self.session_monitor.record_activity()
         turn_clock = TurnClock(session_id=self.session_id)
         turn_cancel = threading.Event()
         self._record_cancel_event = turn_cancel
+        self._turn_cancel_event = turn_cancel
         self.orb.set_state(ImaState.LISTENING)
+        need_ui = self.assistant_mode == AssistantMode.WORK
 
         # Fast metadata-only privacy check before opening the microphone
         capture: CaptureResult | None = None
@@ -2210,7 +3132,7 @@ class ImaController(QObject):
         if not pre_checked_privacy:
             capture, blocked = await self._capture_screen_safe(
                 turn_clock=turn_clock,
-                extract_ui=False,
+                extract_ui=need_ui,
                 check_change_gate=False,
             )
             if blocked:
@@ -2236,7 +3158,7 @@ class ImaController(QObject):
             capture_task = asyncio.create_task(
                 self._capture_screen_safe(
                     turn_clock=turn_clock,
-                    extract_ui=False,
+                    extract_ui=need_ui,
                     check_change_gate=False,
                 )
             )
@@ -2270,6 +3192,12 @@ class ImaController(QObject):
                 log.warning("Microphone unavailable: %s", last_err)
                 if hasattr(self.tray, "show_warning_toast"):
                     self.tray.show_warning_toast("IMA · Microphone Warning", last_err)
+                self.hud.hide_animated()
+                self._set_idle_or_offline()
+                return None
+            if self._live_mic_active and not turn_cancel.is_set() and not self._stopped:
+                self._schedule_live_mic_continue(my_seq)
+                return None
             self.hud.hide_animated()
             self._set_idle_or_offline()
             return None
@@ -2342,17 +3270,152 @@ class ImaController(QObject):
         turn_clock.mark_stt_done()
 
         if not transcript or not transcript.strip():
+            if self._live_mic_active and not turn_cancel.is_set() and not self._stopped:
+                self._schedule_live_mic_continue(my_seq)
+                return None
             self.hud.hide_animated()
             self._set_idle_or_offline()
             return None
 
         self.hud.show_thinking("Thinking…", detail=transcript, anchor_center=self.orb.center_point())
-        return await self.submit_prompt(
+        reply = await self.submit_prompt(
             transcript,
             capture=capture,
             capture_screen=False,
             turn_clock=turn_clock,
         )
+        if (
+            reply is not None
+            and self._live_mic_active
+            and not turn_cancel.is_set()
+            and not self._stopped
+            and my_seq == self._turn_seq
+            and self._pending_proposal is None
+        ):
+            self._schedule_live_mic_continue(my_seq)
+        return reply
+
+    def _exec_proposal_sync(
+        self,
+        proposal: ActionProposal,
+        approved: bool,
+        abort_event: threading.Event | None = None,
+    ) -> ActionResult:
+        if abort_event is not None and _accepts_kwarg(self.executor.execute, "abort_event"):
+            return self.executor.execute(
+                proposal,
+                approved,
+                self.session_id,
+                abort_event=abort_event,
+            )
+        return self.executor.execute(proposal, approved, self.session_id)
+
+    def _point_hits_hud(self, px_x: int | None, px_y: int | None) -> bool:
+        if px_x is None or px_y is None or not self.hud.isVisible():
+            return False
+        if hasattr(self.guide_overlay, "_physical_to_logical"):
+            lx, ly = self.guide_overlay._physical_to_logical(px_x, px_y)
+        else:
+            dpr = max(0.25, float(self.hud.devicePixelRatioF() or 1.0))
+            lx, ly = float(px_x) / dpr, float(px_y) / dpr
+        return self.hud.frameGeometry().adjusted(-8, -8, 8, 8).contains(int(round(lx)), int(round(ly)))
+
+    def _gui_proposal_hits_hud(self, proposal: ActionProposal) -> bool:
+        if not self.hud.isVisible():
+            return False
+        data = _parse_gui_action_json(proposal)
+        pts: list[tuple[int | None, int | None]] = [
+            (_coerce_int(data.get("x")), _coerce_int(data.get("y")))
+        ]
+        if proposal.action_type == ActionType.DRAG:
+            pts.append((_coerce_int(data.get("x2")), _coerce_int(data.get("y2"))))
+        return any(self._point_hits_hud(px, py) for px, py in pts)
+
+    def _show_uipi_guide_fallback(
+        self,
+        proposal: ActionProposal,
+        cap: CaptureResult | None,
+    ) -> str:
+        """Draw a Guide highlight pointing at an elevated/UIPI-blocked control instead of retrying."""
+        win = proposal.target_window or (cap.window if cap is not None else None)
+        target_exe = _friendly_app_name(win)
+        data = _parse_gui_action_json(proposal)
+        raw_rect = data.get("rect")
+        px_x = _coerce_int(data.get("x"))
+        px_y = _coerce_int(data.get("y"))
+        label_text = f"{target_exe} (elevated)"
+
+        target_rect = _capture_window_rect(cap)
+        dpi_scale = float(cap.dpi_scale) if cap is not None and cap.dpi_scale > 0 else None
+        annotations: list[GuideAnnotation] = []
+        to_logical = getattr(self.guide_overlay, "_physical_to_logical", None)
+
+        if isinstance(raw_rect, (list, tuple)) and len(raw_rect) == 4:
+            vals = [_coerce_int(v) for v in raw_rect]
+            if all(v is not None for v in vals) and vals[2] > 0 and vals[3] > 0:  # type: ignore[operator]
+                rx, ry, rw, rh = int(vals[0]), int(vals[1]), int(vals[2]), int(vals[3])  # type: ignore[arg-type]
+                if callable(to_logical):
+                    lx1, ly1 = to_logical(rx, ry)
+                    lx2, ly2 = to_logical(rx + rw, ry + rh)
+                else:
+                    scale = dpi_scale or 1.0
+                    lx1, ly1 = rx / scale, ry / scale
+                    lx2, ly2 = (rx + rw) / scale, (ry + rh) / scale
+                annotations.append(
+                    GuideAnnotation(
+                        kind=AnnotationKind.BOX,
+                        x=float(lx1),
+                        y=float(ly1),
+                        w=max(8.0, float(lx2 - lx1)),
+                        h=max(8.0, float(ly2 - ly1)),
+                        label=label_text,
+                        color="#F59E0B",
+                        space="screen",
+                    )
+                )
+        elif px_x is not None and px_y is not None:
+            if callable(to_logical):
+                lx, ly = to_logical(px_x, px_y)
+            else:
+                scale = dpi_scale or 1.0
+                lx, ly = px_x / scale, px_y / scale
+            annotations.append(
+                GuideAnnotation(
+                    kind=AnnotationKind.POINT,
+                    x=float(lx),
+                    y=float(ly),
+                    label=label_text,
+                    color="#F59E0B",
+                    space="screen",
+                )
+            )
+
+        if annotations and hasattr(self.guide_overlay, "show_annotations"):
+            self.guide_overlay.show_annotations(
+                annotations,
+                target_rect=(
+                    (float(target_rect[0]), float(target_rect[1]), float(target_rect[2]), float(target_rect[3]))
+                    if target_rect is not None
+                    else None
+                ),
+                dpi_scale=dpi_scale,
+            )
+        return target_exe
+
+    async def _wait_for_safety_decision(self, gated: ActionProposal) -> bool:
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[bool] = loop.create_future()
+        self._safety_waiter = waiter
+        self._safety_waiter_proposal_id = gated.id
+        self._pending_proposal = gated
+        self.orb.set_state(ImaState.SAFETY_GATE)
+        self.safety_sheet.prompt_proposal(gated, anchor_center=self.orb.center_point())
+        try:
+            return bool(await waiter)
+        finally:
+            if self._safety_waiter is waiter:
+                self._safety_waiter = None
+                self._safety_waiter_proposal_id = None
 
     async def submit_prompt(
         self,
@@ -2375,6 +3438,7 @@ class ImaController(QObject):
             if ctrl_cmd is not None:
                 return self._execute_local_control(ctrl_cmd, turn_clock=clock)
 
+        self._work_pill_hide_timer.stop()
         self._stop_tts()
         self.guide_overlay.clear()
         self._last_inspect_crop = None
@@ -2389,10 +3453,14 @@ class ImaController(QObject):
                     turn_clock=clock,
                 )
 
+        is_work_mode = self.assistant_mode == AssistantMode.WORK
+        turn_cancel = threading.Event()
+        self._turn_cancel_event = turn_cancel
+
         if capture is None and capture_screen:
             capture, blocked = await self._capture_screen_safe(
                 turn_clock=clock,
-                extract_ui=False,
+                extract_ui=is_work_mode,
                 check_change_gate=False,
             )
             if blocked:
@@ -2403,10 +3471,15 @@ class ImaController(QObject):
             return None
 
         self.orb.set_state(ImaState.THINKING)
-        if not (self.hud.isVisible() and self.hud.capsule_mode == "thinking"):
+        if is_work_mode:
+            if hasattr(self.hud, "show_work_step"):
+                self.hud.show_work_step("Looking…", anchor_center=self.orb.center_point())
+            else:
+                self.hud.show_thinking("Working…", anchor_center=self.orb.center_point())
+        elif not (self.hud.isVisible() and self.hud.capsule_mode == "thinking"):
             self.hud.show_thinking("Thinking…", detail=text_prompt, anchor_center=self.orb.center_point())
 
-        use_screen = _should_attach_screen(text_prompt)
+        use_screen = True if is_work_mode else _should_attach_screen(text_prompt)
         if use_screen and capture is not None and clock.screen_changed is None:
             try:
                 gate_input = (
@@ -2423,7 +3496,8 @@ class ImaController(QObject):
         effective_capture = capture if use_screen else None
         dedup_omitted = False
         if (
-            effective_capture is not None
+            not is_work_mode
+            and effective_capture is not None
             and clock.screen_changed is False
             and not _explicit_screen_look_request(text_prompt)
             and self._prev_user_turn_attached_same_window(effective_capture)
@@ -2434,7 +3508,7 @@ class ImaController(QObject):
         if (
             effective_capture is not None
             and effective_capture.ui_elements is None
-            and _should_extract_ui(text_prompt)
+            and (is_work_mode or _should_extract_ui(text_prompt))
         ):
             effective_capture.ui_elements = await asyncio.to_thread(
                 extract_ui_for_capture,
@@ -2442,12 +3516,21 @@ class ImaController(QObject):
             )
 
         # Build 3-layer prompt BEFORE persisting the current turn (ContextBuilder contract)
-        messages = self.context_builder.build_messages(
-            self.session_id,
-            text_prompt,
-            effective_capture,
-            include_screen_history=use_screen,
-        )
+        if _accepts_kwarg(self.context_builder.build_messages, "assistant_mode"):
+            messages = self.context_builder.build_messages(
+                self.session_id,
+                text_prompt,
+                effective_capture,
+                include_screen_history=use_screen,
+                assistant_mode=self.assistant_mode.value,
+            )
+        else:
+            messages = self.context_builder.build_messages(
+                self.session_id,
+                text_prompt,
+                effective_capture,
+                include_screen_history=use_screen,
+            )
 
         # Persist user message immediately so local SQLite history is never lost on mid-stream disconnect
         persist_win = (
@@ -2475,6 +3558,13 @@ class ImaController(QObject):
         speech_chunker = IncrementalSpeechChunker()
         speech_stream: SpeechStream | None = None
         streamed_any_speech = False
+        use_agent_loop = is_work_mode
+        max_rounds = max(1, int(self.settings.agent_max_steps)) if use_agent_loop else MAX_TOOL_ROUNDS
+        holding_acting_lock = False
+        takeover_armed = False
+        last_gui_sig: tuple[Any, ...] | None = None
+        no_change_streak = 0
+        work_notice_shown = False
 
         def _mark_first_audio() -> None:
             if clock.tts_first_audio_t is None:
@@ -2482,7 +3572,7 @@ class ImaController(QObject):
 
         def _emit_speech(chunks: list[str]) -> None:
             nonlocal speech_stream, streamed_any_speech
-            if not chunks or not self.tts.enabled:
+            if not chunks or not self.tts.enabled or is_work_mode:
                 return
             if speech_stream is None:
                 if clock.tts_start_t is None:
@@ -2510,11 +3600,14 @@ class ImaController(QObject):
             self._stop_tts()
 
         try:
-            for round_idx in range(MAX_TOOL_ROUNDS):
+            round_idx = 0
+            while round_idx < max_rounds:
+                if turn_cancel.is_set():
+                    return None
                 round_text = ""
                 round_tool_events: list[dict[str, Any]] = []
                 started_stream_ui = False
-                if round_idx < MAX_TOOL_ROUNDS - 1:
+                if round_idx < max_rounds - 1:
                     round_tools = (
                         IMA_TOOLS
                         if self.settings.guide_overlay_enabled
@@ -2541,17 +3634,18 @@ class ImaController(QObject):
                             continue
                         if clock.first_token_t is None:
                             clock.mark_first_token()
-                        if not started_stream_ui:
-                            started_stream_ui = True
-                            self.orb.set_state(ImaState.ANSWERING)
-                            self.hud.show_reply(
-                                AssistantReply(text="", spoken_text=""),
-                                anchor_center=self.orb.center_point(),
-                            )
                         round_text += delta
-                        self.hud.stream_token(delta)
-                        if self.tts.enabled:
-                            _emit_speech(speech_chunker.feed(delta))
+                        if not is_work_mode:
+                            if not started_stream_ui:
+                                started_stream_ui = True
+                                self.orb.set_state(ImaState.ANSWERING)
+                                self.hud.show_reply(
+                                    AssistantReply(text="", spoken_text=""),
+                                    anchor_center=self.orb.center_point(),
+                                )
+                            self.hud.stream_token(delta)
+                            if self.tts.enabled:
+                                _emit_speech(speech_chunker.feed(delta))
 
                     elif ev_type == "tool_call":
                         round_tool_events.append(event)
@@ -2576,7 +3670,9 @@ class ImaController(QObject):
 
                 auto_read_pairs: list[tuple[dict[str, Any], ActionProposal]] = []
                 auto_read_results: list[tuple[dict[str, Any], ActionProposal, str]] = []
+                gui_planned: list[tuple[dict[str, Any], ActionProposal]] = []
                 zoom_images: list[tuple[str, list[int]]] = []
+                followup_user_msgs: list[dict[str, Any]] = []
                 clock.mark_dispatch_start()
                 active_cap = effective_capture or capture or self._last_capture
 
@@ -2588,7 +3684,7 @@ class ImaController(QObject):
                 has_inspect = False
                 has_read = False
                 for idx, raw_ev in enumerate(round_tool_events):
-                    prop = _build_action_proposal(raw_ev, capture)
+                    prop = _build_action_proposal(raw_ev, active_cap)
                     if prop is None:
                         continue
                     if prop.action_type == ActionType.ANNOTATE_SCREEN:
@@ -2686,6 +3782,10 @@ class ImaController(QObject):
                                     f"Blocked by local safety policy: {decision.reason}",
                                 )
                             )
+                    elif prop.action_type in _GUI_ACTIONS:
+                        use_agent_loop = True
+                        max_rounds = max(max_rounds, max(1, int(self.settings.agent_max_steps)))
+                        gui_planned.append((raw_ev, prop))
                     elif proposal is None:
                         proposal = prop
                     else:
@@ -2703,7 +3803,10 @@ class ImaController(QObject):
                         else f"Running {len(io_labels)} read tools…"
                     )
                     self.orb.set_state(ImaState.THINKING)
-                    self.hud.show_thinking(status_text, anchor_center=self.orb.center_point())
+                    if is_work_mode and hasattr(self.hud, "show_work_step"):
+                        self.hud.show_work_step(status_text, anchor_center=self.orb.center_point())
+                    else:
+                        self.hud.show_thinking(status_text, anchor_center=self.orb.center_point())
 
                 batch_map: dict[int, Any] = {}
                 if coros:
@@ -2741,12 +3844,186 @@ class ImaController(QObject):
                     else:
                         out_txt = str(meta)
                     auto_read_results.append((raw_ev, prop, out_txt))
+
+                # Pass 4: execute GUI actions sequentially with ActingLock, TakeoverMonitor, UIPI fallback, verify
+                stop_loop_early = False
+                for raw_ev, prop in gui_planned:
+                    if turn_cancel.is_set():
+                        stop_loop_early = True
+                        break
+                    auto_read_pairs.append((raw_ev, prop))
+                    decision = self.policy.evaluate(prop)
+                    if not decision.allowed or decision.tier == PermissionTier.HARD_BLOCKED:
+                        self.audit.record(
+                            self.audit.make_record(
+                                session_id=self.session_id,
+                                tier=decision.tier,
+                                action_type=prop.action_type.value,
+                                decision="blocked_policy",
+                                payload=prop.payload,
+                                target_app=prop.target_window.process_name if prop.target_window else None,
+                                target_hwnd=prop.target_window.hwnd if prop.target_window else None,
+                                result_status=decision.reason,
+                            )
+                        )
+                        out_txt = f"Blocked by local safety policy: {decision.reason}"
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        continue
+
+                    exec_prop = prop
+                    if decision.requires_approval:
+                        if takeover_armed:
+                            self._set_takeover_armed(False)
+                            takeover_armed = False
+                        gated = prop.model_copy(
+                            update={"tier": decision.tier, "requires_approval": True}
+                        )
+                        approved = await self._wait_for_safety_decision(gated)
+                        if not approved:
+                            await asyncio.to_thread(
+                                self._exec_proposal_sync,
+                                gated,
+                                False,
+                                turn_cancel,
+                            )
+                            auto_read_results.append(
+                                (raw_ev, prop, "User declined this action on SafetySheet.")
+                            )
+                            continue
+                        exec_prop = gated
+
+                    if not holding_acting_lock:
+                        if not self._acting_lock.acquire():
+                            if hasattr(self.hud, "show_work_step"):
+                                self.hud.show_work_step(
+                                    "Another agent is using the mouse",
+                                    done=True,
+                                    anchor_center=self.orb.center_point(),
+                                )
+                                self._schedule_work_pill_hide(2500)
+                            work_notice_shown = True
+                            auto_read_results.append(
+                                (raw_ev, prop, "Acting lock is busy — another agent is controlling input.")
+                            )
+                            stop_loop_early = True
+                            break
+                        holding_acting_lock = True
+
+                    self._ensure_takeover_armed()
+                    takeover_armed = True
+                    step_label = _format_work_step_label(exec_prop)
+                    self.orb.set_state(ImaState.THINKING)
+                    if hasattr(self.hud, "show_work_step"):
+                        self.hud.show_work_step(step_label, anchor_center=self.orb.center_point())
+
+                    hid_hud_for_click = self._gui_proposal_hits_hud(exec_prop)
+                    if hid_hud_for_click:
+                        self.hud.hide()
+                        await asyncio.sleep(0.03)
+                    try:
+                        res = await asyncio.to_thread(
+                            self._exec_proposal_sync,
+                            exec_prop,
+                            True,
+                            turn_cancel,
+                        )
+                    finally:
+                        if hid_hud_for_click and not turn_cancel.is_set() and hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(step_label, anchor_center=self.orb.center_point())
+
+                    if turn_cancel.is_set() or res.decision == "killed":
+                        stop_loop_early = True
+                        break
+
+                    if res.decision == "blocked_uipi":
+                        target_exe = self._show_uipi_guide_fallback(exec_prop, active_cap)
+                        msg = (
+                            f"{target_exe} is elevated — pointing instead"
+                        )
+                        if hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(
+                                msg,
+                                done=True,
+                                anchor_center=self.orb.center_point(),
+                            )
+                            self._schedule_work_pill_hide(3000)
+                        work_notice_shown = True
+                        auto_read_results.append(
+                            (
+                                raw_ev,
+                                prop,
+                                f"Blocked by Windows UIPI: {target_exe} is elevated; pointed at the target on screen instead.",
+                            )
+                        )
+                        full_text = msg
+                        stop_loop_early = True
+                        break
+
+                    if not res.ok:
+                        out_txt = res.error or f"Action failed ({res.decision})."
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        continue
+
+                    out_txt = res.output.strip() or f"Completed {exec_prop.action_type.value}."
+                    settle_s = max(0.0, float(self.settings.agent_settle_ms) / 1000.0)
+                    if settle_s > 0.0:
+                        cancelled_during_settle = await asyncio.to_thread(turn_cancel.wait, settle_s)
+                        if cancelled_during_settle or turn_cancel.is_set():
+                            stop_loop_early = True
+                            break
+
+                    clock.screen_changed = None
+                    new_cap, blocked = await self._capture_screen_safe(
+                        turn_clock=clock,
+                        extract_ui=True,
+                        check_change_gate=True,
+                    )
+                    if blocked or turn_cancel.is_set():
+                        stop_loop_early = True
+                        break
+
+                    sig = _gui_action_signature(exec_prop)
+                    screen_changed = clock.screen_changed
+                    if sig == last_gui_sig and screen_changed is False:
+                        no_change_streak += 1
+                    else:
+                        last_gui_sig = sig
+                        no_change_streak = 1 if screen_changed is False else 0
+
+                    if new_cap is not None:
+                        capture = new_cap
+                        effective_capture = new_cap
+                        active_cap = new_cap
+                        self._last_capture = new_cap
+                        followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
+
+                    auto_read_results.append((raw_ev, prop, out_txt))
+                    if no_change_streak >= 3:
+                        notice = "Stopped — screen didn't change"
+                        if hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(
+                                notice,
+                                done=True,
+                                anchor_center=self.orb.center_point(),
+                            )
+                            self._schedule_work_pill_hide(2500)
+                        work_notice_shown = True
+                        full_text = notice
+                        stop_loop_early = True
+                        break
+
                 clock.mark_dispatch_done()
 
+                if stop_loop_early or turn_cancel.is_set():
+                    if turn_cancel.is_set():
+                        return None
+                    break
+
                 if auto_read_results:
-                    if self.tts.enabled:
+                    if not is_work_mode and self.tts.enabled:
                         _emit_speech(speech_chunker.finish())
                     speech_chunker = IncrementalSpeechChunker()
+
                     def _format_assistant_tool_call(raw_ev: dict[str, Any], prop: ActionProposal) -> dict[str, Any]:
                         tc_entry: dict[str, Any] = {
                             "id": str(raw_ev.get("id") or prop.id),
@@ -2797,6 +4074,9 @@ class ImaController(QObject):
                                 ],
                             }
                         )
+                    for user_msg in followup_user_msgs:
+                        messages.append(user_msg)
+                    round_idx += 1
                     continue
 
                 full_text = round_text
@@ -2813,8 +4093,14 @@ class ImaController(QObject):
             log.exception("Unexpected error during chat stream")
             self._handle_gateway_disconnect(str(exc))
             return None
+        finally:
+            if takeover_armed:
+                self._set_takeover_armed(False)
+            if holding_acting_lock:
+                self._acting_lock.release()
+            self._cancel_safety_waiter()
 
-        spoken_text = filter_for_speech(full_text)
+        spoken_text = "" if is_work_mode else filter_for_speech(full_text)
         snippet = _extract_snippet(full_text, proposal)
         visual_entities = self.compressor.extract_entities(full_text)
         visual_summary = self.compressor.summarize(full_text) if capture is not None else None
@@ -2854,9 +4140,30 @@ class ImaController(QObject):
             window_title=effective_capture.window.title if effective_capture is not None else None,
         )
 
-        # Render final 3-layer Q&A HUD + Dual-Channel Local TTS
+        if is_work_mode:
+            if not work_notice_shown and not turn_cancel.is_set() and proposal is None:
+                if hasattr(self.hud, "show_work_step"):
+                    self.hud.show_work_step("Done", done=True, anchor_center=self.orb.center_point())
+                if not self._live_mic_active:
+                    self._schedule_work_pill_hide(2000)
+                elif hasattr(self.guide_overlay, "hide_cursor"):
+                    self.guide_overlay.hide_cursor()
+                self._set_idle_or_offline()
+            elif proposal is not None:
+                self.handle_action_request(proposal, preserve_hud_text=False)
+            elif hasattr(self.guide_overlay, "hide_cursor"):
+                self.guide_overlay.hide_cursor()
+                self._set_idle_or_offline()
+            clock.finish()
+            self._record_telemetry(clock)
+            return reply
+
+        # Render final 3-layer Q&A HUD + Dual-Channel Local TTS (Buddy mode)
         self.orb.set_state(ImaState.ANSWERING)
-        self.hud.show_reply(reply, anchor_center=self.orb.center_point())
+        if not work_notice_shown:
+            self.hud.show_reply(reply, anchor_center=self.orb.center_point())
+        if hasattr(self.guide_overlay, "hide_cursor"):
+            self.guide_overlay.hide_cursor()
         if proposal is not None:
             self.handle_action_request(proposal, preserve_hud_text=True)
 
@@ -3000,6 +4307,13 @@ class ImaController(QObject):
         if self._pending_proposal is None or self._pending_proposal.id != proposal.id:
             return None
         self._pending_proposal = None
+        if (
+            self._safety_waiter is not None
+            and not self._safety_waiter.done()
+            and self._safety_waiter_proposal_id == proposal.id
+        ):
+            self._safety_waiter.set_result(True)
+            return None
 
         task = self._schedule_coro(self._run_action_approved_async(proposal))
         if task is not None:
@@ -3013,6 +4327,13 @@ class ImaController(QObject):
         if self._pending_proposal is None or self._pending_proposal.id != proposal.id:
             return None
         self._pending_proposal = None
+        if (
+            self._safety_waiter is not None
+            and not self._safety_waiter.done()
+            and self._safety_waiter_proposal_id == proposal.id
+        ):
+            self._safety_waiter.set_result(False)
+            return None
 
         result = self.executor.execute(proposal, approved=False, session_id=self.session_id)
         self._set_idle_or_offline()
@@ -3173,6 +4494,8 @@ class ImaController(QObject):
         self.safety_sheet.set_theme(theme)
         self.history_drawer.set_theme(theme)
         self.tray.set_theme(theme)
+        if hasattr(self.guide_overlay, "set_theme"):
+            self.guide_overlay.set_theme(theme)
         save_settings(self.settings, self._settings_path)
 
     def set_privacy_shield(self, enabled: bool) -> None:
@@ -3248,6 +4571,19 @@ class ImaController(QObject):
             self.policy._auto_approve_allowlisted_apps = bool(
                 self.settings.auto_approve_allowlisted_apps
             )
+        if hasattr(self.policy, "_agent_tier1_auto"):
+            self.policy._agent_tier1_auto = bool(self.settings.agent_tier1_auto)
+        self.set_assistant_mode(
+            self.settings.assistant_mode,
+            persist=False,
+            show_feedback=False,
+        )
+        if not self.settings.agent_cursor_enabled and hasattr(self.guide_overlay, "hide_cursor"):
+            self.guide_overlay.hide_cursor()
+        if not self.settings.agent_takeover_enabled and not self._takeover_monitor_injected:
+            self._stop_takeover_monitor()
+        elif not self.settings.agent_takeover_enabled:
+            self._set_takeover_armed(False)
         if hasattr(self.change_gate, "heartbeat_s"):
             self.change_gate.heartbeat_s = (
                 float(self.settings.screen_heartbeat_s)

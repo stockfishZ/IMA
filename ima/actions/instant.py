@@ -312,6 +312,41 @@ _LOCAL_CONTROL_PHRASES: dict[str, tuple[str, ...]] = {
         "repeat your answer",
         "read that again",
     ),
+    "work_mode": (
+        "work mode",
+        "agent mode",
+        "do mode",
+        "work buddy",
+        "silent mode",
+    ),
+    "buddy_mode": (
+        "buddy mode",
+        "chat mode",
+        "talk mode",
+        "interactive mode",
+        "guide mode",
+    ),
+    "live_mic_off": (
+        "i'm done",
+        "im done",
+        "that's all",
+        "thats all",
+        "all done",
+        "done listening",
+        "exit voice mode",
+        "thanks i'm good",
+        "we're done",
+        "were done",
+        "goodbye ima",
+        "bye ima",
+    ),
+    "live_mic_on": (
+        "stay listening",
+        "live voice",
+        "continuous mode",
+        "keep listening",
+        "hands free",
+    ),
 }
 _LOCAL_CONTROL_MAP: dict[str, str] = {
     phrase: kind

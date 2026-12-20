@@ -44,6 +44,13 @@ class GlassTheme(str, Enum):
     LIGHT = "light"
 
 
+class AssistantMode(str, Enum):
+    """Top-level assistant interaction modes."""
+
+    BUDDY = "buddy"
+    WORK = "work"
+
+
 class WindowInfo(BaseModel):
     """Win32 foreground window snapshot bound to captures and actions."""
 
@@ -91,6 +98,16 @@ class ActionType(str, Enum):
     COPY_TO_CLIPBOARD = "copy_to_clipboard"
     ANNOTATE_SCREEN = "annotate_screen"
     INSPECT_REGION = "inspect_region"
+    CLICK = "click"
+    DOUBLE_CLICK = "double_click"
+    RIGHT_CLICK = "right_click"
+    MOVE_MOUSE = "move_mouse"
+    DRAG = "drag"
+    SCROLL = "scroll"
+    TYPE_TEXT = "type_text"
+    PRESS_KEY = "press_key"
+    UI_PRESS = "ui_press"
+    UI_SET_VALUE = "ui_set_value"
 
 
 class ActionProposal(BaseModel):

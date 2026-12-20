@@ -1,0 +1,1116 @@
+"""Comprehensive unit and integration tests for IMA v2.1 hands, modes, and safety."""
+
+from __future__ import annotations
+
+import asyncio
+import ctypes
+import json
+import threading
+import time
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+from PIL import Image
+from PySide6.QtCore import Qt
+
+from ima.actions.acting_lock import ActingLock, ActingLockBusyError
+from ima.actions.audit import AuditLogger
+from ima.actions.executor import ActionExecutor, _Win32Keyboard
+from ima.actions.input_win32 import (
+    IMA_EVENT_TAG,
+    KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE,
+    MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP,
+    VK_CONTROL,
+    VK_ESCAPE,
+    VK_RETURN,
+    VK_SHIFT,
+    VK_TAB,
+    SendInputError,
+    Win32InputDriver,
+    _INPUT,
+    normalize_virtual_desktop,
+    parse_hotkey_spec,
+    utf16_key_units,
+)
+from ima.actions.policy import ActionPolicy
+from ima.actions.takeover import TakeoverDetector
+from ima.audio.tts import LocalTTS
+from ima.audio.wake_word import WakeWordListener
+from ima.config import ImaSettings
+from ima.main import ImaController
+from ima.memory.store import MemoryStore
+from ima.models import (
+    ActionProposal,
+    ActionResult,
+    ActionType,
+    AssistantMode,
+    AssistantReply,
+    CaptureResult,
+    GlassTheme,
+    ImaState,
+    PermissionTier,
+    WindowInfo,
+)
+from ima.ui.guide_grammar import (
+    AnnotationKind,
+    parse_annotation_dict,
+    parse_annotation_line,
+)
+from ima.ui.guide_overlay import (
+    CURSOR_HOTSPOT_X,
+    CURSOR_HOTSPOT_Y,
+    GuideOverlay,
+    _load_cursor_svg_asset,
+)
+from ima.vision.capture import ScreenCapturer
+from ima.vision.change_gate import ChangeGate
+from ima.vision.privacy_guard import PrivacyGuard
+
+
+# ------------------------------------------------------------------- helpers
+
+
+def _make_settings(tmp_path: Path, **overrides: Any) -> ImaSettings:
+    data_dir = tmp_path / "data"
+    base: dict[str, Any] = {
+        "project_root": tmp_path,
+        "data_dir": data_dir,
+        "db_path": data_dir / "ima.db",
+        "screenshots_dir": data_dir / "screenshots",
+        "audit_jsonl_path": data_dir / "logs" / "audit.jsonl",
+        "gateway_url": "https://colab.example.com",
+        "gateway_token": "tok-256",
+        "wake_word_enabled": False,
+        "tts_enabled": False,
+        "wake_chime_enabled": False,
+        "agent_settle_ms": 0,
+        "allowed_project_roots": [str(tmp_path)],
+        "allowed_read_roots": [str(tmp_path)],
+    }
+    base.update(overrides)
+    return ImaSettings(**base)
+
+
+def _make_win(hwnd: int = 4242, proc: str = "notepad.exe", title: str = "notes.txt") -> WindowInfo:
+    return WindowInfo(hwnd=hwnd, process_name=proc, title=title, rect=(0, 0, 800, 600))
+
+
+class _NoopHotkey:
+    def start(self, callback) -> bool:  # noqa: ANN001
+        return True
+
+    def stop(self) -> None:
+        pass
+
+
+class _FakeClipboard:
+    def __init__(self) -> None:
+        self.text: str | None = "orig"
+
+    def snapshot(self) -> str | None:
+        return self.text
+
+    def set_text(self, text: str) -> None:
+        self.text = text
+
+    def restore(self, snap: str | None) -> None:
+        self.text = snap
+
+
+class _FakeKeyboard:
+    def send_ctrl_v(self) -> None:
+        pass
+
+
+class _FakePointer:
+    def __init__(self, *, raise_exc: Exception | None = None) -> None:
+        self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+        self.raise_exc = raise_exc
+
+    def _rec(self, name: str, *args: Any, **kwargs: Any) -> None:
+        self.calls.append((name, args, kwargs))
+        if self.raise_exc is not None:
+            raise self.raise_exc
+
+    def move_to(self, x: int, y: int) -> None:
+        self._rec("move_to", x, y)
+
+    def click(self, x: int, y: int, *, button: str = "left", clicks: int = 1) -> None:
+        self._rec("click", x, y, button=button, clicks=clicks)
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, *, button: str = "left", abort_event=None) -> None:  # noqa: ANN001
+        self._rec("drag", x1, y1, x2, y2, button=button)
+
+    def scroll(self, x: int, y: int, *, dx: int = 0, dy: int = 0) -> None:
+        self._rec("scroll", x, y, dx=dx, dy=dy)
+
+    def type_text(self, text: str, *, abort_event=None) -> None:  # noqa: ANN001
+        self._rec("type_text", text)
+
+    def press_key(self, keys: str | list[str]) -> None:
+        self._rec("press_key", keys)
+
+
+class _FakeUia:
+    def __init__(self, press_status: str = "uia_invoked", value_status: str = "uia_invoked") -> None:
+        self.press_status = press_status
+        self.value_status = value_status
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def press(self, hwnd: int | None, *, element_name: str = "", element_role: str = "", rect=None) -> str:  # noqa: ANN001
+        self.calls.append(("press", {"hwnd": hwnd, "name": element_name, "role": element_role, "rect": rect}))
+        return self.press_status
+
+    def set_value(self, hwnd: int | None, value: str, *, element_name: str = "", element_role: str = "", rect=None) -> str:  # noqa: ANN001
+        self.calls.append(
+            ("set_value", {"hwnd": hwnd, "value": value, "name": element_name, "role": element_role, "rect": rect})
+        )
+        return self.value_status
+
+
+class _ScriptedBackend:
+    def __init__(self, rounds: list[list[dict[str, Any]]]) -> None:
+        self._rounds = list(rounds)
+        self.call_count = 0
+        self.aborted = False
+
+    async def stream_chat(self, messages, tools=None):  # noqa: ANN001
+        idx = self.call_count
+        self.call_count += 1
+        events = self._rounds[idx] if idx < len(self._rounds) else [{"type": "delta", "content": "Done."}, {"type": "done"}]
+        for ev in events:
+            yield ev
+
+    def abort(self) -> None:
+        self.aborted = True
+
+    async def aclose(self) -> None:
+        pass
+
+
+class _ScriptedRecorder:
+    def __init__(self, payloads: list[bytes]) -> None:
+        self._payloads = list(payloads)
+        self.calls = 0
+        self.last_error = ""
+
+    def record_until_silence(self, max_seconds: float = 12.0, cancel_event: threading.Event | None = None) -> bytes:
+        idx = self.calls
+        self.calls += 1
+        if cancel_event is not None and cancel_event.is_set():
+            return b""
+        if idx < len(self._payloads):
+            return self._payloads[idx]
+        return b""
+
+
+class _DummyTTSBackend:
+    name = "dummy"
+
+    def speak(self, text: str, stop_event: threading.Event) -> None:
+        pass
+
+    def stop(self) -> None:
+        pass
+
+
+def _make_executor(
+    tmp_path: Path,
+    *,
+    pointer: Any = None,
+    uia: Any = None,
+    elevated_check_fn=None,  # noqa: ANN001
+    window_at_point_fn=None,  # noqa: ANN001
+    password_check_fn=None,  # noqa: ANN001
+    own_window_fn=None,  # noqa: ANN001
+    cursor_callback=None,  # noqa: ANN001
+    policy_overrides: dict[str, Any] | None = None,
+) -> tuple[ActionExecutor, MemoryStore, ActionPolicy]:
+    settings = _make_settings(tmp_path)
+    settings.ensure_data_dirs()
+    store = MemoryStore(settings.db_path)
+    audit = AuditLogger(store, settings.audit_jsonl_path)
+    privacy = PrivacyGuard(settings)
+    policy = ActionPolicy(settings, privacy_guard=privacy, **(policy_overrides or {}))
+    win = _make_win()
+    executor = ActionExecutor(
+        policy,
+        audit,
+        verify_foreground_fn=lambda _t: win,
+        clipboard=_FakeClipboard(),
+        keyboard=_FakeKeyboard(),
+        pointer_backend=pointer or _FakePointer(),
+        uia_backend=uia or _FakeUia(),
+        elevated_check_fn=elevated_check_fn or (lambda _h: False),
+        window_at_point_fn=window_at_point_fn or (lambda _x, _y: 4242),
+        password_check_fn=password_check_fn or (lambda _x, _y: False),
+        own_window_fn=own_window_fn or (lambda _h: False),
+        cursor_callback=cursor_callback,
+        sleep_fn=lambda _s: None,
+        is_elevated_fn=lambda: False,
+    )
+    return executor, store, policy
+
+
+def _build_controller(
+    qtbot,
+    tmp_path: Path,
+    *,
+    gateway_client: Any,
+    executor: ActionExecutor | None = None,
+    recorder: Any = None,
+    frame_color_box: dict[str, tuple[int, int, int]] | None = None,
+    settings_overrides: dict[str, Any] | None = None,
+) -> tuple[ImaController, MemoryStore]:
+    settings = _make_settings(tmp_path, **(settings_overrides or {}))
+    settings.ensure_data_dirs()
+    store = MemoryStore(settings.db_path)
+    audit = AuditLogger(store, settings.audit_jsonl_path)
+    privacy = PrivacyGuard(settings)
+    policy = ActionPolicy(
+        settings,
+        privacy_guard=privacy,
+        auto_approve_copy=settings.auto_approve_copy,
+        auto_approve_allowlisted_apps=settings.auto_approve_allowlisted_apps,
+        agent_tier1_auto=settings.agent_tier1_auto,
+    )
+    color_box = frame_color_box if frame_color_box is not None else {"color": (32, 64, 128)}
+    win = _make_win()
+    capturer = ScreenCapturer(
+        settings,
+        privacy,
+        window_provider=lambda: win,
+        grab_fn=lambda _rect: Image.new("RGB", (320, 240), color=color_box["color"]),
+    )
+    exec_obj = executor or ActionExecutor(
+        policy,
+        audit,
+        verify_foreground_fn=lambda _t: win,
+        clipboard=_FakeClipboard(),
+        keyboard=_FakeKeyboard(),
+        pointer_backend=_FakePointer(),
+        uia_backend=_FakeUia(),
+        elevated_check_fn=lambda _h: False,
+        window_at_point_fn=lambda _x, _y: 4242,
+        password_check_fn=lambda _x, _y: False,
+        own_window_fn=lambda _h: False,
+        sleep_fn=lambda _s: None,
+        is_elevated_fn=lambda: False,
+    )
+    wake = WakeWordListener(lambda _s: None, settings, hotkey_backend=_NoopHotkey())
+    tts = LocalTTS(enabled=settings.tts_enabled, backends=[_DummyTTSBackend()])
+    controller = ImaController(
+        settings=settings,
+        settings_path=settings.data_dir / "settings.json",
+        store=store,
+        privacy_guard=privacy,
+        capturer=capturer,
+        policy=policy,
+        audit=audit,
+        executor=exec_obj,
+        gateway_client=gateway_client,
+        recorder=recorder,
+        tts=tts,
+        wake_word=wake,
+        change_gate=ChangeGate(),
+    )
+    qtbot.addWidget(controller.orb)
+    qtbot.addWidget(controller.hud)
+    qtbot.addWidget(controller.safety_sheet)
+    qtbot.addWidget(controller.history_drawer)
+    qtbot.addWidget(controller.tray.settings_dialog)
+    qtbot.addWidget(controller.guide_overlay)
+    return controller, store
+
+
+def _audit_rows(store: MemoryStore, session_id: str = "default") -> list[dict[str, Any]]:
+    rows = store.conn.execute(
+        "SELECT tier, action_type, decision, result_status FROM audit_log WHERE session_id = ? ORDER BY rowid",
+        (session_id,),
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+# ------------------------------------------------------------ 1. input_win32
+
+
+def test_input_struct_size_is_40_bytes() -> None:
+    assert ctypes.sizeof(_INPUT) == 40
+
+
+def test_normalize_virtual_desktop_negative_origin() -> None:
+    assert normalize_virtual_desktop(-1920, -1080, -1920, -1080, 3840, 2160) == (0, 0)
+    assert normalize_virtual_desktop(1919, 1079, -1920, -1080, 3840, 2160) == (65535, 65535)
+    nx, ny = normalize_virtual_desktop(0, 0, -1920, -1080, 3840, 2160)
+    assert 32700 <= nx <= 32850
+    assert 32700 <= ny <= 32850
+    # Out-of-bounds clamped to [0, 65535]
+    assert normalize_virtual_desktop(-5000, 99999, -1920, -1080, 3840, 2160) == (0, 65535)
+
+
+def test_parse_hotkey_spec_and_errors() -> None:
+    assert parse_hotkey_spec("Ctrl+Shift+A") == [(VK_CONTROL, False), (VK_SHIFT, False), (ord("A"), False)]
+    assert parse_hotkey_spec("Alt+F4") == [(0x12, False), (0x73, False)]
+    assert parse_hotkey_spec(["win", "tab"]) == [(0x5B, True), (VK_TAB, False)]
+    assert parse_hotkey_spec("Ctrl++") == [(VK_CONTROL, False), (0xBB, False)]
+
+    for bad in ("", "   ", "Ctrl+", "Ctrl+NonExistentKey"):
+        with pytest.raises(ValueError):
+            parse_hotkey_spec(bad)
+
+
+def test_utf16_key_units_surrogates_and_control_chars() -> None:
+    units = utf16_key_units("a\r\n\tb\nc\rd😀")
+    assert units == [
+        ("a", None),
+        ("\n", VK_RETURN),
+        ("\t", VK_TAB),
+        ("b", None),
+        ("\n", VK_RETURN),
+        ("c", None),
+        ("\n", VK_RETURN),
+        ("d", None),
+        ("😀", None),
+    ]
+
+
+def test_send_input_error_uipi_flag() -> None:
+    err_zero = SendInputError(sent=0, expected=2, last_error=5)
+    assert err_zero.likely_uipi is True
+    assert "UIPI" in str(err_zero)
+
+    err_partial = SendInputError(sent=1, expected=2, last_error=0)
+    assert err_partial.likely_uipi is False
+
+    err_forced = SendInputError(sent=1, expected=2, last_error=5, likely_uipi=True)
+    assert err_forced.likely_uipi is True
+
+
+def test_driver_drag_abort_rollback_and_finally_release() -> None:
+    sent_batches: list[list[_INPUT]] = []
+    abort_ev = threading.Event()
+
+    def fake_send(inputs: list[_INPUT]) -> int:
+        sent_batches.append(list(inputs))
+        if len(sent_batches) == 4:
+            # Abort mid-drag after step 2
+            abort_ev.set()
+        return len(inputs)
+
+    drv = Win32InputDriver(
+        send_input_fn=fake_send,
+        virtual_bounds_fn=lambda: (0, 0, 1000, 1000),
+        sleep_fn=lambda _s: None,
+    )
+    ok = drv.drag(100, 200, 800, 600, steps=4, abort_event=abort_ev)
+    assert ok is False
+    # Expect: move(start), LEFTDOWN, move(step1), move(step2), move(rollback start), LEFTUP
+    assert sent_batches[1][0].union.mi.dwFlags == MOUSEEVENTF_LEFTDOWN
+    assert sent_batches[-1][0].union.mi.dwFlags == MOUSEEVENTF_LEFTUP
+    rollback = sent_batches[-2][0].union.mi
+    start = sent_batches[0][0].union.mi
+    assert (rollback.dx, rollback.dy) == (start.dx, start.dy)
+
+    # Exception mid-drag still releases button in finally
+    sent_exc: list[list[_INPUT]] = []
+
+    def flaky_send(inputs: list[_INPUT]) -> int:
+        sent_exc.append(list(inputs))
+        if len(sent_exc) == 3:
+            raise RuntimeError("mid-drag boom")
+        return len(inputs)
+
+    drv2 = Win32InputDriver(
+        send_input_fn=flaky_send,
+        virtual_bounds_fn=lambda: (0, 0, 1000, 1000),
+        sleep_fn=lambda _s: None,
+    )
+    with pytest.raises(RuntimeError, match="mid-drag boom"):
+        drv2.drag(10, 20, 300, 400, steps=3)
+    assert sent_exc[-1][0].union.mi.dwFlags == MOUSEEVENTF_LEFTUP
+
+
+def test_driver_type_text_one_unit_per_call_abort_and_focus_drift() -> None:
+    calls: list[list[_INPUT]] = []
+    drv = Win32InputDriver(
+        send_input_fn=lambda inp: (calls.append(list(inp)), len(inp))[1],
+        sleep_fn=lambda _s: None,
+    )
+    sent = drv.type_text("A😀\n")
+    assert sent == 3
+    assert len(calls) == 3
+    # Emoji surrogate pair: 2 down + 2 up = 4 events in ONE SendInput call
+    emoji_ev = calls[1]
+    assert len(emoji_ev) == 4
+    assert emoji_ev[0].union.ki.dwFlags & KEYEVENTF_UNICODE
+    assert emoji_ev[2].union.ki.dwFlags & KEYEVENTF_KEYUP
+    # All stamped with IMA_EVENT_TAG
+    assert all(ev.union.ki.dwExtraInfo == IMA_EVENT_TAG for batch in calls for ev in batch)
+    assert calls[2][0].union.ki.wVk == VK_RETURN
+
+    # Abort before second char
+    abort_ev = threading.Event()
+    abort_calls: list[list[_INPUT]] = []
+
+    def abort_send(inp: list[_INPUT]) -> int:
+        abort_calls.append(list(inp))
+        abort_ev.set()
+        return len(inp)
+
+    drv_abort = Win32InputDriver(send_input_fn=abort_send, sleep_fn=lambda _s: None)
+    assert drv_abort.type_text("Hello", abort_event=abort_ev) == 1
+    assert len(abort_calls) == 1
+
+    # Focus drift stops typing immediately
+    fg_seq = iter([100, 100, 200])
+    drift_calls: list[list[_INPUT]] = []
+    drv_drift = Win32InputDriver(
+        send_input_fn=lambda inp: (drift_calls.append(list(inp)), len(inp))[1],
+        foreground_fn=lambda: next(fg_seq),
+        sleep_fn=lambda _s: None,
+    )
+    assert drv_drift.type_text("abc", expected_hwnd=100) == 2
+    assert len(drift_calls) == 2
+
+
+def test_driver_press_hotkey_reverse_finally_release() -> None:
+    events: list[tuple[int, bool]] = []
+
+    def record_send(inputs: list[_INPUT]) -> int:
+        for ev in inputs:
+            ki = ev.union.ki
+            events.append((int(ki.wVk), bool(ki.dwFlags & KEYEVENTF_KEYUP)))
+        if inputs[0].union.ki.wVk == ord("C"):
+            raise SendInputError(sent=0, expected=len(inputs), last_error=5, likely_uipi=True)
+        return len(inputs)
+
+    drv = Win32InputDriver(send_input_fn=record_send, sleep_fn=lambda _s: None)
+    with pytest.raises(SendInputError) as exc_info:
+        drv.press_hotkey("Ctrl+Shift+C")
+    assert exc_info.value.likely_uipi is True
+    # Modifiers pressed Ctrl -> Shift, then released Shift -> Ctrl in reverse order
+    assert events == [
+        (VK_CONTROL, False),
+        (VK_SHIFT, False),
+        (ord("C"), False),
+        (ord("C"), True),
+        (VK_SHIFT, True),
+        (VK_CONTROL, True),
+    ]
+
+
+# ------------------------------------------------------------ 2. acting_lock
+
+
+def test_acting_lock_acquire_contention_release_and_context_manager(tmp_path: Path) -> None:
+    lock_path = tmp_path / "acting.lock"
+    lock_a = ActingLock(lock_path)
+    lock_b = ActingLock(lock_path)
+
+    assert lock_a.acquire() is True
+    assert lock_a.is_held is True
+    assert lock_b.acquire() is False
+    with pytest.raises(ActingLockBusyError):
+        lock_b.try_acquire()
+
+    lock_a.release()
+    lock_a.release()  # idempotent
+    assert lock_a.is_held is False
+
+    with lock_b:
+        assert lock_b.is_held is True
+        assert lock_a.acquire() is False
+    assert lock_b.is_held is False
+
+    assert lock_a.acquire() is True
+    lock_a.release()
+
+
+# ------------------------------------------------------------ 3. takeover
+
+
+def test_takeover_detector_esc_motion_tags_and_disarm() -> None:
+    det = TakeoverDetector(esc_window_s=1.0, motion_events=3, motion_window_s=0.25, motion_jitter_px=3)
+
+    # Tagged synthetic events are always ignored
+    assert det.on_key_event(VK_ESCAPE, is_down=True, extra_info=IMA_EVENT_TAG, now=0.0) is None
+    assert det.on_key_event(ord("A"), is_down=True, extra_info=IMA_EVENT_TAG, now=0.1) is None
+    assert det.on_mouse_move(10, 10, extra_info=IMA_EVENT_TAG, now=0.1) is None
+    assert det.on_mouse_button(extra_info=IMA_EVENT_TAG, now=0.1) is None
+
+    # Esc auto-repeat while held must NOT fire kill_esc
+    assert det.on_key_event(VK_ESCAPE, is_down=True, now=1.0) is None
+    assert det.on_key_event(VK_ESCAPE, is_down=True, now=1.1) is None
+    assert det.on_key_event(VK_ESCAPE, is_down=False, now=1.2) is None
+    # Second tap within 1s fires kill_esc
+    assert det.on_key_event(VK_ESCAPE, is_down=True, now=1.6) == "kill_esc"
+    assert det.on_key_event(VK_ESCAPE, is_down=False, now=1.7) is None
+
+    # Second tap outside 1s window does NOT fire
+    assert det.on_key_event(VK_ESCAPE, is_down=True, now=3.0) is None
+    assert det.on_key_event(VK_ESCAPE, is_down=False, now=3.1) is None
+    assert det.on_key_event(VK_ESCAPE, is_down=True, now=4.5) is None
+    assert det.on_key_event(VK_ESCAPE, is_down=False, now=4.6) is None
+
+    # Jitter <= 3px ignored; 3 moves > 3px within 0.25s triggers takeover
+    assert det.on_mouse_move(100, 100, now=5.00) is None
+    assert det.on_mouse_move(102, 101, now=5.02) is None  # jitter
+    assert det.on_mouse_move(103, 100, now=5.04) is None  # jitter
+    assert det.on_mouse_move(120, 100, now=5.06) is None
+    assert det.on_mouse_move(140, 100, now=5.12) == "human_takeover_motion"
+
+    # Motion spread past window does not fire
+    assert det.on_mouse_move(200, 100, now=6.00) is None
+    assert det.on_mouse_move(220, 100, now=6.20) is None
+    assert det.on_mouse_move(240, 100, now=6.40) is None
+
+    # Untagged key & click trigger takeover
+    assert det.on_key_event(ord("X"), is_down=True, now=7.0) == "human_takeover_key"
+    assert det.on_mouse_button(now=7.1) == "human_takeover_click"
+
+    # Reset and disarm clear state and suppress events
+    det.reset()
+    det.set_armed(False)
+    assert det.armed is False
+    assert det.on_key_event(ord("Y"), is_down=True, now=8.0) is None
+    assert det.on_mouse_button(now=8.1) is None
+    assert det.on_mouse_move(500, 500, now=8.2) is None
+
+
+# ------------------------------------------------------------ 4. policy
+
+
+def test_policy_gui_tiers_auto_opt_out_tier2_and_tier3(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    policy_auto = ActionPolicy(settings, agent_tier1_auto=True)
+    policy_manual = ActionPolicy(settings, agent_tier1_auto=False)
+    win = _make_win()
+
+    # Tier-1 auto default
+    click_prop = ActionProposal(
+        id="p1",
+        action_type=ActionType.CLICK,
+        tier=PermissionTier.READ_ONLY,
+        payload=json.dumps({"x": 100, "y": 100, "element_name": "Settings"}),
+        label="Click Settings",
+        target_window=win,
+    )
+    dec_auto = policy_auto.evaluate(click_prop)
+    assert dec_auto.allowed is True
+    assert dec_auto.tier == PermissionTier.LOW_IMPACT
+    assert dec_auto.requires_approval is False
+
+    # Opt-out
+    dec_manual = policy_manual.evaluate(click_prop)
+    assert dec_manual.allowed is True
+    assert dec_manual.tier == PermissionTier.LOW_IMPACT
+    assert dec_manual.requires_approval is True
+
+    # Tier-2 actions
+    for prop in (
+        ActionProposal(
+            id="t2-type",
+            action_type=ActionType.TYPE_TEXT,
+            tier=PermissionTier.READ_ONLY,
+            payload=json.dumps({"text": "hello"}),
+            label="Type text",
+            target_window=win,
+        ),
+        ActionProposal(
+            id="t2-set",
+            action_type=ActionType.UI_SET_VALUE,
+            tier=PermissionTier.READ_ONLY,
+            payload=json.dumps({"value": "hello", "element_name": "Search"}),
+            label="Set search",
+            target_window=win,
+        ),
+        *[
+            ActionProposal(
+                id=f"t2-risky-{lbl}",
+                action_type=ActionType.CLICK,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"x": 10, "y": 10, "element_name": lbl}),
+                label=f"Click {lbl}",
+                target_window=win,
+            )
+            for lbl in ("Send", "Delete", "Buy", "Pay")
+        ],
+        *[
+            ActionProposal(
+                id=f"t2-key-{k}",
+                action_type=ActionType.PRESS_KEY,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"keys": k}),
+                label=f"Press {k}",
+                target_window=win,
+            )
+            for k in ("Alt+F4", "Ctrl+V", "Enter")
+        ],
+        ActionProposal(
+            id="t2-term",
+            action_type=ActionType.CLICK,
+            tier=PermissionTier.LOW_IMPACT,
+            payload=json.dumps({"x": 10, "y": 10, "element_name": "Tab"}),
+            label="Click tab",
+            target_window=_make_win(proc="powershell.exe", title="Windows PowerShell"),
+        ),
+    ):
+        d = policy_auto.evaluate(prop)
+        assert d.allowed is True, prop.id
+        assert d.tier == PermissionTier.STATE_CHANGING, prop.id
+        assert d.requires_approval is True, prop.id
+
+    # Tier-3 hard blocks
+    for prop in (
+        ActionProposal(
+            id="t3-taskmgr",
+            action_type=ActionType.CLICK,
+            tier=PermissionTier.LOW_IMPACT,
+            payload=json.dumps({"x": 10, "y": 10}),
+            label="Click taskmgr",
+            target_window=_make_win(proc="taskmgr.exe", title="Task Manager"),
+        ),
+        ActionProposal(
+            id="t3-regedit",
+            action_type=ActionType.CLICK,
+            tier=PermissionTier.LOW_IMPACT,
+            payload=json.dumps({"x": 10, "y": 10}),
+            label="Click regedit",
+            target_window=_make_win(proc="regedit.exe", title="Registry Editor"),
+        ),
+        ActionProposal(
+            id="t3-elevated",
+            action_type=ActionType.CLICK,
+            tier=PermissionTier.LOW_IMPACT,
+            payload=json.dumps({"x": 10, "y": 10, "target_elevated": True}),
+            label="Click elevated",
+            target_window=win,
+        ),
+        ActionProposal(
+            id="t3-password",
+            action_type=ActionType.TYPE_TEXT,
+            tier=PermissionTier.LOW_IMPACT,
+            payload=json.dumps({"text": "secret", "is_password": True}),
+            label="Type password",
+            target_window=win,
+        ),
+        ActionProposal(
+            id="t3-term-shell",
+            action_type=ActionType.TYPE_TEXT,
+            tier=PermissionTier.LOW_IMPACT,
+            payload=json.dumps({"text": r"reg add HKLM\Software\Bad /v X /d 1"}),
+            label="Type shell",
+            target_window=_make_win(proc="powershell.exe", title="PowerShell"),
+        ),
+    ):
+        d = policy_auto.evaluate(prop)
+        assert d.allowed is False, prop.id
+        assert d.tier == PermissionTier.HARD_BLOCKED, prop.id
+        assert d.requires_approval is False, prop.id
+
+
+# ------------------------------------------------------------ 5. executor
+
+
+def test_executor_win32_sendinput_short_write_caught(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import ima.actions.executor as exec_mod
+
+    fake_user32 = MagicMock()
+    fake_user32.SendInput.return_value = 0
+    monkeypatch.setattr(exec_mod, "_user32_exec", lambda: fake_user32)
+    monkeypatch.setattr(exec_mod.sys, "platform", "win32")
+    kb = _Win32Keyboard()
+    with pytest.raises(RuntimeError, match="SendInput sent 0/4"):
+        kb.send_ctrl_v()
+
+    # Pointer SendInputError (non-UIPI partial write) caught cleanly
+    ptr = _FakePointer(raise_exc=SendInputError(sent=1, expected=2, last_error=0, likely_uipi=False))
+    executor, store, _ = _make_executor(tmp_path, pointer=ptr)
+    try:
+        res = executor.execute(
+            ActionProposal(
+                id="short-write",
+                action_type=ActionType.CLICK,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"x": 50, "y": 60}),
+                label="Click ok",
+                target_window=_make_win(),
+            ),
+            approved=True,
+        )
+        assert res.ok is False
+        assert res.decision == "input_failed"
+        rows = _audit_rows(store)
+        assert rows[-1]["result_status"] == "input_failed"
+        assert rows[-1]["decision"] == "approved"
+    finally:
+        store.close()
+
+
+def test_executor_uia_paths_guards_uipi_and_sqlite_audit_check(tmp_path: Path) -> None:
+    win = _make_win()
+
+    # 1. UIA-first uia_invoked (pointer not called)
+    ptr, uia = _FakePointer(), _FakeUia(press_status="uia_invoked")
+    ex, store, _ = _make_executor(tmp_path / "c1", pointer=ptr, uia=uia)
+    try:
+        res = ex.execute(
+            ActionProposal(
+                id="u1",
+                action_type=ActionType.UI_PRESS,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"x": 100, "y": 100, "rect": [80, 80, 40, 40], "element_name": "OK"}),
+                label="Press OK",
+                target_window=win,
+            ),
+            approved=True,
+        )
+        assert res.ok is True
+        assert ptr.calls == []
+        assert _audit_rows(store)[-1]["result_status"] == "uia_invoked"
+    finally:
+        store.close()
+
+    # 2. unsupported_pattern falls back to SendInput click
+    ptr, uia = _FakePointer(), _FakeUia(press_status="unsupported_pattern")
+    ex, store, _ = _make_executor(tmp_path / "c2", pointer=ptr, uia=uia)
+    try:
+        res = ex.execute(
+            ActionProposal(
+                id="u2",
+                action_type=ActionType.UI_PRESS,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"x": 120, "y": 140, "rect": [100, 120, 40, 40], "element_name": "Tile"}),
+                label="Press Tile",
+                target_window=win,
+            ),
+            approved=True,
+        )
+        assert res.ok is True
+        assert ptr.calls and ptr.calls[0][0] == "click"
+        assert _audit_rows(store)[-1]["decision"] == "approved"
+    finally:
+        store.close()
+
+    # 3. stale & blocked_password must NOT fall back to pointer click
+    for status, expected_audit in (("stale", "cancelled"), ("blocked_password", "blocked_privacy")):
+        ptr, uia = _FakePointer(), _FakeUia(press_status=status)
+        ex, store, _ = _make_executor(tmp_path / f"c-{status}", pointer=ptr, uia=uia)
+        try:
+            res = ex.execute(
+                ActionProposal(
+                    id=f"u-{status}",
+                    action_type=ActionType.UI_PRESS,
+                    tier=PermissionTier.LOW_IMPACT,
+                    payload=json.dumps({"x": 100, "y": 100, "rect": [80, 80, 40, 40], "element_name": "Btn"}),
+                    label="Press Btn",
+                    target_window=win,
+                ),
+                approved=True,
+            )
+            assert res.ok is False
+            assert res.decision == status
+            assert ptr.calls == []
+            row = _audit_rows(store)[-1]
+            assert row["decision"] == expected_audit
+            assert row["result_status"] == status
+        finally:
+            store.close()
+
+    # 4. blocked_uipi pre-flight check
+    ex, store, _ = _make_executor(tmp_path / "c-uipi", elevated_check_fn=lambda _h: True)
+    try:
+        res = ex.execute(
+            ActionProposal(
+                id="g-uipi",
+                action_type=ActionType.CLICK,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"x": 100, "y": 100}),
+                label="Click admin",
+                target_window=win,
+            ),
+            approved=True,
+        )
+        assert res.ok is False and res.decision == "blocked_uipi"
+        assert _audit_rows(store)[-1] == {
+            "tier": int(PermissionTier.HARD_BLOCKED),
+            "action_type": "click",
+            "decision": "blocked_policy",
+            "result_status": "blocked_uipi",
+        }
+    finally:
+        store.close()
+
+    # 5. blocked_self_hit check
+    ex, store, _ = _make_executor(
+        tmp_path / "c-self",
+        window_at_point_fn=lambda _x, _y: 9999,
+        own_window_fn=lambda h: h == 9999,
+    )
+    try:
+        res = ex.execute(
+            ActionProposal(
+                id="g-self",
+                action_type=ActionType.CLICK,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"x": 100, "y": 100}),
+                label="Click self",
+                target_window=win,
+            ),
+            approved=True,
+        )
+        assert res.ok is False and res.decision == "blocked_self_hit"
+        row = _audit_rows(store)[-1]
+        assert row["decision"] == "cancelled"
+        assert row["result_status"] == "blocked_self_hit"
+    finally:
+        store.close()
+
+    # 6. SendInputError(likely_uipi=True) mapped to blocked_uipi + SQLite CHECK-safe audit
+    ptr = _FakePointer(raise_exc=SendInputError(sent=0, expected=2, last_error=5, likely_uipi=True))
+    ex, store, _ = _make_executor(tmp_path / "c-senduipi", pointer=ptr)
+    try:
+        res = ex.execute(
+            ActionProposal(
+                id="g-senduipi",
+                action_type=ActionType.CLICK,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"x": 50, "y": 50}),
+                label="Click blocked",
+                target_window=win,
+            ),
+            approved=True,
+        )
+        assert res.ok is False and res.decision == "blocked_uipi"
+        row = _audit_rows(store)[-1]
+        assert row["decision"] == "blocked_policy"
+        assert row["result_status"] == "blocked_uipi"
+    finally:
+        store.close()
+
+
+# ------------------------------------------------------------ 6. guide_grammar
+
+
+def test_guide_grammar_preserves_negative_multimonitor_pixel_coords() -> None:
+    pt = parse_annotation_dict({"type": "point", "x": -1200, "y": -300, "label": "Left mon"}, space="pixels")
+    assert pt is not None
+    assert (pt.x, pt.y) == (-1200.0, -300.0)
+
+    box = parse_annotation_dict({"type": "box", "x": -1500, "y": -200, "w": 300, "h": 150}, space="pixels")
+    assert box is not None
+    assert (box.x, box.y, box.w, box.h) == (-1500.0, -200.0, 300.0, 150.0)
+
+    arrow = parse_annotation_line("arrow -800 -100 -400 -50", space="pixels")
+    assert arrow is not None
+    assert arrow.kind == AnnotationKind.ARROW
+    assert (arrow.x1, arrow.y1, arrow.x2, arrow.y2) == (-800.0, -100.0, -400.0, -50.0)
+
+    circ = parse_annotation_dict({"type": "circle", "x": -500, "y": -50, "r": 24}, space="pixels")
+    assert circ is not None and (circ.x, circ.y, circ.r) == (-500.0, -50.0, 24.0)
+
+
+# ------------------------------------------------------------ 7. GuideOverlay
+
+
+def test_guide_overlay_cloud_cursor_theme_and_idle_timer_stop(qtbot) -> None:
+    svg_path = Path(__file__).resolve().parents[2] / "design" / "assets" / "cursor_blob.svg"
+    loaded = _load_cursor_svg_asset(str(svg_path.resolve()))
+    assert loaded is not None
+    raw_bytes, hx, hy = loaded
+    assert abs(hx - CURSOR_HOTSPOT_X) < 0.01
+    assert abs(hy - CURSOR_HOTSPOT_Y) < 0.01
+    assert b"#2563EB" in raw_bytes
+
+    overlay = GuideOverlay(theme=GlassTheme.DARK)
+    overlay._reduced_motion = False  # noqa: SLF001
+    qtbot.addWidget(overlay)
+
+    overlay.move_cursor(200, 200, clicking=False, label="Clicking OK")
+    assert overlay._cursor_visible is True  # noqa: SLF001
+    assert overlay._cursor_label == "Clicking OK"  # noqa: SLF001
+
+    overlay.move_cursor_physical(400, 300, clicking=True, label="Clicking Apply")
+    assert overlay._anim_timer.isActive() is True  # noqa: SLF001
+
+    overlay.show_click_ripple(260, 220)
+    assert len(overlay._ripples) >= 1  # noqa: SLF001
+
+    overlay.set_theme(GlassTheme.LIGHT)
+    assert overlay.theme == GlassTheme.LIGHT
+    overlay.set_theme(GlassTheme.DARK)
+    assert overlay.theme == GlassTheme.DARK
+
+    # Advance animation past glide + ripple + fade durations so timer stops cleanly
+    overlay.hide_cursor()
+    qtbot.waitUntil(lambda: not overlay._anim_timer.isActive(), timeout=2000)
+    assert overlay._cursor_visible is False  # noqa: SLF001
+    overlay.clear()
+
+
+# ------------------------------------------------------------ 8. ImaController
+
+
+async def test_controller_mode_switches_ui_tray_and_voice(qtbot, tmp_path: Path) -> None:
+    backend = _ScriptedBackend([])
+    controller, store = _build_controller(qtbot, tmp_path, gateway_client=backend)
+    try:
+        assert controller.assistant_mode == AssistantMode.BUDDY
+
+        # UI toggle
+        controller.hud.mode_btn.click()
+        assert controller.assistant_mode == AssistantMode.WORK
+        assert controller.hud.assistant_mode == "work"
+        assert controller.hud.mode_btn.text() == "Work"
+
+        # Tray toggle signal
+        controller.tray.mode_toggle_requested.emit("buddy")
+        assert controller.assistant_mode == AssistantMode.BUDDY
+        assert controller.hud.mode_btn.text() == "Buddy"
+
+        # Local voice/text commands
+        r_work = await controller.submit_prompt("work mode")
+        assert r_work is not None and controller.assistant_mode == AssistantMode.WORK
+        r_buddy = await controller.submit_prompt("buddy mode")
+        assert r_buddy is not None and controller.assistant_mode == AssistantMode.BUDDY
+    finally:
+        await controller.aclose()
+        store.close()
+
+
+async def test_controller_work_mode_loop_cursor_noop_halt_and_uipi_fallback(qtbot, tmp_path: Path) -> None:
+    cursor_events: list[tuple[int, int, bool, str]] = []
+    # 3 identical click rounds with unchanged frame color -> stops after 3 identical no-ops
+    same_click = [
+        {
+            "type": "tool_call",
+            "id": "tc-1",
+            "name": "click",
+            "arguments": {"x": 200, "y": 150, "element_name": "Startup apps"},
+        },
+        {"type": "done"},
+    ]
+    backend = _ScriptedBackend([same_click, same_click, same_click, same_click])
+    executor, store, _ = _make_executor(
+        tmp_path / "noop",
+        cursor_callback=lambda x, y, clicking, lbl: cursor_events.append((x, y, clicking, lbl)),
+    )
+    work_steps: list[tuple[str, bool]] = []
+    controller, ctrl_store = _build_controller(
+        qtbot,
+        tmp_path / "noop_ctrl",
+        gateway_client=backend,
+        executor=executor,
+        settings_overrides={"assistant_mode": "work", "agent_max_steps": 6},
+    )
+    orig_show_work_step = controller.hud.show_work_step
+
+    def spy_show_work_step(text: str, *, done: bool = False, anchor_center=None) -> None:  # noqa: ANN001
+        work_steps.append((text, done))
+        orig_show_work_step(text, done=done, anchor_center=anchor_center)
+
+    controller.hud.show_work_step = spy_show_work_step  # type: ignore[method-assign]
+    try:
+        reply = await controller.submit_prompt("turn on startup apps", capture_screen=True)
+        assert reply is not None
+        assert "didn't change" in reply.text
+        assert controller.hud.is_chat_mode() is False
+        assert any("Clicking Startup apps" in s[0] for s in work_steps)
+        assert any("didn't change" in s[0] and s[1] is True for s in work_steps)
+        assert cursor_events and cursor_events[0][:2] == (200, 150)
+        assert backend.call_count == 3
+    finally:
+        await controller.aclose()
+        ctrl_store.close()
+        store.close()
+
+    # UIPI fallback highlights on GuideOverlay instead of retrying
+    uipi_backend = _ScriptedBackend([same_click, same_click])
+    uipi_exec, uipi_store, _ = _make_executor(
+        tmp_path / "uipi",
+        elevated_check_fn=lambda _h: True,
+    )
+    uipi_ctrl, uipi_ctrl_store = _build_controller(
+        qtbot,
+        tmp_path / "uipi_ctrl",
+        gateway_client=uipi_backend,
+        executor=uipi_exec,
+        settings_overrides={"assistant_mode": "work", "agent_max_steps": 5},
+    )
+    try:
+        reply = await uipi_ctrl.submit_prompt("click elevated button", capture_screen=True)
+        assert reply is not None
+        assert "elevated" in reply.text.lower()
+        assert "pointing instead" in reply.text.lower()
+        assert uipi_backend.call_count == 1
+        assert len(uipi_ctrl.guide_overlay.annotations) >= 1
+        assert "elevated" in uipi_ctrl.guide_overlay.annotations[0].label.lower()
+    finally:
+        await uipi_ctrl.aclose()
+        uipi_ctrl_store.close()
+        uipi_store.close()
+
+
+async def test_controller_takeover_signal_pauses_and_cancels_live_mic(qtbot, tmp_path: Path) -> None:
+    backend = _ScriptedBackend([])
+    controller, store = _build_controller(qtbot, tmp_path, gateway_client=backend)
+    try:
+        controller.set_live_mic(True, start_turn=False)
+        assert controller.hud.live_mic_active is True
+
+        controller._takeover_signal.emit("human_takeover_motion")  # noqa: SLF001
+        qtbot.waitUntil(lambda: controller.hud.live_mic_active is False, timeout=1000)
+        assert controller._live_mic_active is False  # noqa: SLF001
+        assert "Paused" in controller.hud.transcript_label.text()
+        assert controller.orb.state == ImaState.IDLE
+    finally:
+        await controller.aclose()
+        store.close()
+
+
+async def test_controller_continuous_live_mic_loops_and_stops(qtbot, tmp_path: Path) -> None:
+    backend = _ScriptedBackend([
+        [{"type": "delta", "content": "Answer one."}, {"type": "done"}],
+        [{"type": "delta", "content": "Answer two."}, {"type": "done"}],
+    ])
+    recorder = _ScriptedRecorder([b"wav1", b"wav2", b"wav3"])
+    controller, store = _build_controller(
+        qtbot,
+        tmp_path,
+        gateway_client=backend,
+        recorder=recorder,
+    )
+    transcripts = iter(["what is ohm's law", "i'm done"])
+
+    async def fake_transcribe(_wav: bytes, *, skip_local: bool = False) -> str:
+        return next(transcripts)
+
+    controller._transcribe_voice = fake_transcribe  # type: ignore[method-assign]  # noqa: SLF001
+    try:
+        controller.set_live_mic(True, start_turn=False)
+        await controller.handle_voice_turn(source="live_mic")
+        assert controller.hud.live_mic_active is True
+
+        # Auto-loop launches second turn, which transcribes "i'm done" and stops live mic
+        deadline = time.monotonic() + 3.0
+        while not (recorder.calls >= 2 and not controller.hud.live_mic_active):
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"Continuous live mic loop did not stop (calls={recorder.calls}, active={controller.hud.live_mic_active})"
+                )
+            await asyncio.sleep(0.02)
+        assert controller._live_mic_active is False  # noqa: SLF001
+
+        # Clicking hud.pill_mic_btn also stops live mic immediately
+        controller.set_live_mic(True, start_turn=False)
+        assert controller.hud.live_mic_active is True
+        controller.hud.pill_mic_btn.click()
+        assert controller.hud.live_mic_active is False
+        assert controller._live_mic_active is False  # noqa: SLF001
+    finally:
+        await controller.aclose()
+        store.close()

@@ -161,6 +161,12 @@ class ImaSettings(BaseSettings):
     chatterbox_cfg_weight: float = 0.5
     tts_speed: float = 1.0
     assistant_persona: str = ""
+    assistant_mode: Literal["buddy", "work"] = "buddy"
+    agent_tier1_auto: bool = True
+    agent_max_steps: int = 15
+    agent_settle_ms: int = 250
+    agent_cursor_enabled: bool = True
+    agent_takeover_enabled: bool = True
 
     guide_overlay_enabled: bool = True
     guide_refine_enabled: bool = True

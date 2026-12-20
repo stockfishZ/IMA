@@ -3,13 +3,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import sys
 import time
 import unicodedata
 import uuid
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Iterable, Iterator
 
 MAX_UI_ELEMENTS = 100
 MAX_PROMPT_ELEMENTS = 80
@@ -86,6 +87,49 @@ _MSAA_CHILD_CLASSES = frozenset(
     }
 )
 
+_UIA_INVOKE_PATTERN_ID = 10000
+_UIA_VALUE_PATTERN_ID = 10002
+_UIA_EXPAND_COLLAPSE_PATTERN_ID = 10005
+_UIA_SELECTION_ITEM_PATTERN_ID = 10010
+_UIA_TOGGLE_PATTERN_ID = 10015
+_UIA_LEGACY_IACCESSIBLE_PATTERN_ID = 10018
+
+_IID_IUI_INVOKE_PATTERN = "{FB377FBE-8EA6-46D5-9C73-6499642D3059}"
+_IID_IUI_VALUE_PATTERN = "{A94CD8B1-0844-4CD6-9D2D-640537AB39E9}"
+_IID_IUI_EXPAND_COLLAPSE_PATTERN = "{619BE086-1F4E-4EE4-BAFA-210128738730}"
+_IID_IUI_SELECTION_ITEM_PATTERN = "{A8EFA66A-0FDA-421A-9194-38021F3578EA}"
+_IID_IUI_TOGGLE_PATTERN = "{94CF8058-9B8D-4AB9-8BFD-4CD0A33C8C70}"
+_IID_IUI_LEGACY_IACCESSIBLE_PATTERN = "{828055AD-355B-4435-86D5-3B51C14A9B1B}"
+
+_CLSID_CUI_AUTOMATION = "{FF48DBA4-60EF-4201-AA87-54103EEF594E}"
+_IID_IUI_AUTOMATION = "{30CBE57D-D9D0-452A-AB13-7AC5AC4825EE}"
+
+# ExpandCollapseState enum from UIAutomationClient.h
+_EXPAND_COLLAPSE_EXPANDED = 1
+_EXPAND_COLLAPSE_LEAF_NODE = 3
+
+# Verified COM vtable indices (0..2 are IUnknown: QueryInterface, AddRef, Release)
+_VT_QUERY_INTERFACE = 0
+_VT_UIA_ELEMENT_FROM_HANDLE = 6
+_VT_UIA_ELEMENT_FROM_POINT = 7
+_VT_UIA_CREATE_TRUE_CONDITION = 21
+_VT_EL_FIND_ALL = 6
+_VT_EL_GET_CURRENT_PATTERN = 16
+_VT_EL_CURRENT_CONTROL_TYPE = 21
+_VT_EL_CURRENT_NAME = 23
+_VT_EL_CURRENT_IS_PASSWORD = 35
+_VT_EL_CURRENT_IS_OFFSCREEN = 38
+_VT_EL_CURRENT_BOUNDING_RECT = 43
+_VT_INVOKE_INVOKE = 3
+_VT_TOGGLE_TOGGLE = 3
+_VT_SELECTION_ITEM_SELECT = 3
+_VT_EXPAND_COLLAPSE_EXPAND = 3
+_VT_EXPAND_COLLAPSE_COLLAPSE = 4
+_VT_EXPAND_COLLAPSE_STATE = 5
+_VT_VALUE_SET_VALUE = 3
+_VT_VALUE_IS_READ_ONLY = 5
+_VT_LEGACY_DO_DEFAULT_ACTION = 4
+
 _STATE_SYSTEM_INVISIBLE = 0x00008000
 _STATE_SYSTEM_OFFSCREEN = 0x00010000
 _STATE_SYSTEM_PROTECTED = 0x20000000
@@ -135,6 +179,18 @@ class UIElement:
     role: str
     name: str
     rect: tuple[int, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class UiaActionResult:
+    """Outcome of a background UI Automation control-pattern action."""
+
+    ok: bool
+    pattern_used: str = ""
+    error: str = ""
+    stale: bool = False
+    blocked_password: bool = False
+    rect: tuple[int, int, int, int] | None = None
 
 
 class UIElementTable:
@@ -262,6 +318,487 @@ def _release_com(ptr: ctypes.c_void_p | None) -> None:
             ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vt[2])(ptr)
         except Exception:
             pass
+
+
+@contextlib.contextmanager
+def _com_apartment() -> Iterator[None]:
+    """Initialize COM STA on the current thread safely without disrupting MTA callers."""
+    co_inited = False
+    try:
+        ole32 = ctypes.windll.ole32
+        hr_co = ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+        if hr_co in (0, 1):  # S_OK or S_FALSE
+            co_inited = True
+        yield
+    finally:
+        if co_inited:
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
+
+
+def _create_uia_client() -> ctypes.c_void_p | None:
+    ole32 = ctypes.windll.ole32
+    clsid_uia = _guid(_CLSID_CUI_AUTOMATION)
+    iid_uia = _guid(_IID_IUI_AUTOMATION)
+    uia = ctypes.c_void_p()
+    hr = ole32.CoCreateInstance(ctypes.byref(clsid_uia), None, 1, ctypes.byref(iid_uia), ctypes.byref(uia))
+    if hr != 0 or not uia.value:
+        return None
+    return uia
+
+
+def _read_element_props(
+    item: ctypes.c_void_p,
+    oleaut32,
+) -> tuple[bool, int, str, tuple[int, int, int, int] | None]:
+    """Read (is_password, control_type, name, rect) safely without ever reading values."""
+    import ctypes.wintypes as wt
+
+    ivt = _vtable(item)
+    get_ct = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(
+        ivt[_VT_EL_CURRENT_CONTROL_TYPE]
+    )
+    get_name = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+        ivt[_VT_EL_CURRENT_NAME]
+    )
+    get_pw = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(
+        ivt[_VT_EL_CURRENT_IS_PASSWORD]
+    )
+    get_rect = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wt.RECT))(
+        ivt[_VT_EL_CURRENT_BOUNDING_RECT]
+    )
+
+    pw = ctypes.c_int()
+    is_password = get_pw(item, ctypes.byref(pw)) == 0 and pw.value != 0
+    if is_password:
+        # Still read rect for diagnostics, never read name/value on password fields.
+        rc_pw = wt.RECT()
+        rect_pw = None
+        if get_rect(item, ctypes.byref(rc_pw)) == 0:
+            rect_pw = (int(rc_pw.left), int(rc_pw.top), int(rc_pw.right) - int(rc_pw.left), int(rc_pw.bottom) - int(rc_pw.top))
+        return (True, 0, "", rect_pw)
+
+    ct = ctypes.c_int()
+    ct_val = int(ct.value) if get_ct(item, ctypes.byref(ct)) == 0 else 0
+
+    name = ""
+    bstr = ctypes.c_void_p()
+    if get_name(item, ctypes.byref(bstr)) == 0 and bstr.value:
+        try:
+            name = ctypes.wstring_at(bstr.value)
+        finally:
+            oleaut32.SysFreeString(bstr)
+
+    rc = wt.RECT()
+    rect: tuple[int, int, int, int] | None = None
+    if get_rect(item, ctypes.byref(rc)) == 0:
+        rect = (int(rc.left), int(rc.top), int(rc.right) - int(rc.left), int(rc.bottom) - int(rc.top))
+
+    return (False, ct_val, name, rect)
+
+
+def _rect_drift(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> int:
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]), abs(a[2] - b[2]), abs(a[3] - b[3]))
+
+
+def _evaluate_element_match(
+    rect: tuple[int, int, int, int] | None,
+    name: str,
+    role: str,
+    is_password: bool,
+    *,
+    target_rect: tuple[int, int, int, int],
+    expected_name: str = "",
+    expected_role: str = "",
+    max_drift_px: int = 4,
+) -> tuple[bool, bool, str, int]:
+    """Validate a candidate element. Returns (matched, blocked_password, error, drift_px)."""
+    drift = _rect_drift(rect, target_rect) if rect is not None else 1_000_000
+    if is_password:
+        return (False, True, "blocked_password", drift)
+    if rect is None or rect[2] <= 0 or rect[3] <= 0:
+        return (False, False, "missing_rect", drift)
+    if drift > max(0, int(max_drift_px)):
+        return (False, False, "rect_drift", drift)
+    exp_role = sanitize_element_name(expected_role).lower()
+    if exp_role and sanitize_element_name(role).lower() != exp_role:
+        return (False, False, "role_mismatch", drift)
+    exp_name = sanitize_element_name(expected_name).lower()
+    if exp_name and sanitize_element_name(name).lower() != exp_name:
+        return (False, False, "name_mismatch", drift)
+    return (True, False, "", drift)
+
+
+def _uia_get_pattern(element: ctypes.c_void_p, pattern_id: int, iid_str: str) -> ctypes.c_void_p | None:
+    """Fetch a typed UIA pattern interface via GetCurrentPattern + QueryInterface."""
+    evt = _vtable(element)
+    get_pattern = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+    )(evt[_VT_EL_GET_CURRENT_PATTERN])
+
+    unk = ctypes.c_void_p()
+    hr = get_pattern(element, ctypes.c_int(pattern_id), ctypes.byref(unk))
+    if hr != 0 or not unk.value:
+        return None
+    try:
+        uvt = _vtable(unk)
+        qi = ctypes.WINFUNCTYPE(
+            ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)
+        )(uvt[_VT_QUERY_INTERFACE])
+        iid = _guid(iid_str)
+        typed = ctypes.c_void_p()
+        if qi(unk, ctypes.byref(iid), ctypes.byref(typed)) != 0 or not typed.value:
+            return None
+        return typed
+    finally:
+        _release_com(unk)
+
+
+def _locate_verified_element(
+    uia: ctypes.c_void_p,
+    oleaut32,
+    target_rect: tuple[int, int, int, int],
+    *,
+    hwnd: int = 0,
+    expected_name: str = "",
+    expected_role: str = "",
+    max_drift_px: int = 4,
+    deadline: float,
+) -> tuple[ctypes.c_void_p | None, UiaActionResult | None, tuple[int, int, int, int] | None]:
+    """Re-locate and verify a UIA element right before acting. Caller owns returned pointer."""
+    import ctypes.wintypes as wt
+
+    left, top, width, height = (int(target_rect[0]), int(target_rect[1]), int(target_rect[2]), int(target_rect[3]))
+    if width <= 0 or height <= 0:
+        return (None, UiaActionResult(ok=False, error="invalid_target_rect"), None)
+    norm_target = (left, top, width, height)
+    cx = left + width // 2
+    cy = top + height // 2
+
+    first_error = "element_not_found"
+    first_rect: tuple[int, int, int, int] | None = None
+
+    vt = _vtable(uia)
+    elem_from_point = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, wt.POINT, ctypes.POINTER(ctypes.c_void_p)
+    )(vt[_VT_UIA_ELEMENT_FROM_POINT])
+
+    pt_el = ctypes.c_void_p()
+    pt = wt.POINT(cx, cy)
+    if elem_from_point(uia, pt, ctypes.byref(pt_el)) == 0 and pt_el.value:
+        is_pw, ct_val, name, rect = _read_element_props(pt_el, oleaut32)
+        role = _UIA_ROLE_NAMES.get(ct_val, "Control")
+        matched, blocked_pw, err, _drift = _evaluate_element_match(
+            rect,
+            name,
+            role,
+            is_pw,
+            target_rect=norm_target,
+            expected_name=expected_name,
+            expected_role=expected_role,
+            max_drift_px=max_drift_px,
+        )
+        if blocked_pw:
+            _release_com(pt_el)
+            stale_pw = rect is None or _rect_drift(rect, norm_target) > max(0, int(max_drift_px))
+            return (
+                None,
+                UiaActionResult(ok=False, error="blocked_password", stale=stale_pw, blocked_password=True, rect=rect),
+                rect,
+            )
+        if matched:
+            return (pt_el, None, rect)
+        first_error = err or "stale_element"
+        first_rect = rect
+        _release_com(pt_el)
+
+    if hwnd and int(hwnd) > 0 and time.monotonic() < deadline:
+        root_el = ctypes.c_void_p()
+        cond = ctypes.c_void_p()
+        arr = ctypes.c_void_p()
+        best_el: ctypes.c_void_p | None = None
+        best_rect: tuple[int, int, int, int] | None = None
+        best_drift = 1_000_000
+        try:
+            elem_from_hwnd = ctypes.WINFUNCTYPE(
+                ctypes.c_long, ctypes.c_void_p, wt.HWND, ctypes.POINTER(ctypes.c_void_p)
+            )(vt[_VT_UIA_ELEMENT_FROM_HANDLE])
+            create_true = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(
+                vt[_VT_UIA_CREATE_TRUE_CONDITION]
+            )
+            if elem_from_hwnd(uia, ctypes.c_void_p(int(hwnd)), ctypes.byref(root_el)) == 0 and root_el.value:
+                if create_true(uia, ctypes.byref(cond)) == 0 and cond.value:
+                    rvt = _vtable(root_el)
+                    find_all = ctypes.WINFUNCTYPE(
+                        ctypes.c_long,
+                        ctypes.c_void_p,
+                        ctypes.c_int,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )(rvt[_VT_EL_FIND_ALL])
+                    if find_all(root_el, 4, cond, ctypes.byref(arr)) == 0 and arr.value:
+                        avt = _vtable(arr)
+                        get_len = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(
+                            avt[3]
+                        )
+                        get_el = ctypes.WINFUNCTYPE(
+                            ctypes.c_long, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+                        )(avt[4])
+                        total = ctypes.c_int()
+                        if get_len(arr, ctypes.byref(total)) == 0 and total.value > 0:
+                            limit = min(total.value, 500)
+                            for idx in range(limit):
+                                if time.monotonic() >= deadline:
+                                    break
+                                item = ctypes.c_void_p()
+                                if get_el(arr, idx, ctypes.byref(item)) != 0 or not item.value:
+                                    continue
+                                is_pw, ct_val, name, rect = _read_element_props(item, oleaut32)
+                                role = _UIA_ROLE_NAMES.get(ct_val, "Control")
+                                matched, blocked_pw, _err, drift = _evaluate_element_match(
+                                    rect,
+                                    name,
+                                    role,
+                                    is_pw,
+                                    target_rect=norm_target,
+                                    expected_name=expected_name,
+                                    expected_role=expected_role,
+                                    max_drift_px=max_drift_px,
+                                )
+                                if blocked_pw and drift <= max(0, int(max_drift_px)):
+                                    _release_com(item)
+                                    _release_com(best_el)
+                                    return (
+                                        None,
+                                        UiaActionResult(
+                                            ok=False,
+                                            error="blocked_password",
+                                            blocked_password=True,
+                                            rect=rect,
+                                        ),
+                                        rect,
+                                    )
+                                if matched and drift < best_drift:
+                                    _release_com(best_el)
+                                    best_el = item
+                                    best_rect = rect
+                                    best_drift = drift
+                                    if best_drift == 0:
+                                        break
+                                else:
+                                    _release_com(item)
+            if best_el is not None:
+                return (best_el, None, best_rect)
+        finally:
+            _release_com(arr)
+            _release_com(cond)
+            _release_com(root_el)
+
+    return (None, UiaActionResult(ok=False, error=first_error, stale=True, rect=first_rect), first_rect)
+
+
+def _try_press_patterns(element: ctypes.c_void_p, el_rect: tuple[int, int, int, int] | None) -> UiaActionResult:
+    """Attempt background press patterns in priority order on a verified non-password element."""
+    # 1. InvokePattern
+    pat = _uia_get_pattern(element, _UIA_INVOKE_PATTERN_ID, _IID_IUI_INVOKE_PATTERN)
+    if pat is not None:
+        try:
+            invoke = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(_vtable(pat)[_VT_INVOKE_INVOKE])
+            if invoke(pat) == 0:
+                return UiaActionResult(ok=True, pattern_used="Invoke", rect=el_rect)
+        finally:
+            _release_com(pat)
+
+    # 2. TogglePattern
+    pat = _uia_get_pattern(element, _UIA_TOGGLE_PATTERN_ID, _IID_IUI_TOGGLE_PATTERN)
+    if pat is not None:
+        try:
+            toggle = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(_vtable(pat)[_VT_TOGGLE_TOGGLE])
+            if toggle(pat) == 0:
+                return UiaActionResult(ok=True, pattern_used="Toggle", rect=el_rect)
+        finally:
+            _release_com(pat)
+
+    # 3. SelectionItemPattern
+    pat = _uia_get_pattern(element, _UIA_SELECTION_ITEM_PATTERN_ID, _IID_IUI_SELECTION_ITEM_PATTERN)
+    if pat is not None:
+        try:
+            select = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(_vtable(pat)[_VT_SELECTION_ITEM_SELECT])
+            if select(pat) == 0:
+                return UiaActionResult(ok=True, pattern_used="SelectionItem", rect=el_rect)
+        finally:
+            _release_com(pat)
+
+    # 4. ExpandCollapsePattern
+    pat = _uia_get_pattern(element, _UIA_EXPAND_COLLAPSE_PATTERN_ID, _IID_IUI_EXPAND_COLLAPSE_PATTERN)
+    if pat is not None:
+        try:
+            pvt = _vtable(pat)
+            get_state = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(
+                pvt[_VT_EXPAND_COLLAPSE_STATE]
+            )
+            state = ctypes.c_int()
+            if get_state(pat, ctypes.byref(state)) == 0 and state.value != _EXPAND_COLLAPSE_LEAF_NODE:
+                if state.value == _EXPAND_COLLAPSE_EXPANDED:
+                    collapse = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(pvt[_VT_EXPAND_COLLAPSE_COLLAPSE])
+                    if collapse(pat) == 0:
+                        return UiaActionResult(ok=True, pattern_used="ExpandCollapse.Collapse", rect=el_rect)
+                else:
+                    expand = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(pvt[_VT_EXPAND_COLLAPSE_EXPAND])
+                    if expand(pat) == 0:
+                        return UiaActionResult(ok=True, pattern_used="ExpandCollapse.Expand", rect=el_rect)
+        finally:
+            _release_com(pat)
+
+    # 5. LegacyIAccessiblePattern
+    pat = _uia_get_pattern(element, _UIA_LEGACY_IACCESSIBLE_PATTERN_ID, _IID_IUI_LEGACY_IACCESSIBLE_PATTERN)
+    if pat is not None:
+        try:
+            do_default = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(
+                _vtable(pat)[_VT_LEGACY_DO_DEFAULT_ACTION]
+            )
+            if do_default(pat) == 0:
+                return UiaActionResult(ok=True, pattern_used="LegacyIAccessible", rect=el_rect)
+        finally:
+            _release_com(pat)
+
+    return UiaActionResult(ok=False, error="unsupported_pattern", rect=el_rect)
+
+
+def uia_press_element(
+    target_rect: tuple[int, int, int, int],
+    *,
+    hwnd: int = 0,
+    expected_name: str = "",
+    expected_role: str = "",
+    max_drift_px: int = 4,
+    timeout_ms: float = DEFAULT_EXTRACT_TIMEOUT_MS,
+) -> UiaActionResult:
+    """Re-locate and activate a UI control in the background via UIA control patterns."""
+    if sys.platform != "win32":
+        return UiaActionResult(ok=False, error="unsupported_platform")
+
+    deadline = time.monotonic() + max(0.01, float(timeout_ms) / 1000.0)
+    try:
+        with _com_apartment():
+            oleaut32 = ctypes.WinDLL("oleaut32")
+            oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+            oleaut32.SysFreeString.restype = None
+            uia = _create_uia_client()
+            if uia is None:
+                return UiaActionResult(ok=False, error="uia_init_failed")
+            el: ctypes.c_void_p | None = None
+            try:
+                el, err_res, el_rect = _locate_verified_element(
+                    uia,
+                    oleaut32,
+                    target_rect,
+                    hwnd=hwnd,
+                    expected_name=expected_name,
+                    expected_role=expected_role,
+                    max_drift_px=max_drift_px,
+                    deadline=deadline,
+                )
+                if err_res is not None:
+                    return err_res
+                if el is None:
+                    return UiaActionResult(ok=False, error="element_not_found", stale=True)
+                # Final password guard immediately before invoking any pattern.
+                is_pw, _ct, _name, _rc = _read_element_props(el, oleaut32)
+                if is_pw:
+                    return UiaActionResult(ok=False, error="blocked_password", blocked_password=True, rect=el_rect)
+                return _try_press_patterns(el, el_rect)
+            finally:
+                _release_com(el)
+                _release_com(uia)
+    except Exception as exc:
+        return UiaActionResult(ok=False, error=f"uia_error: {exc}")
+
+
+def uia_set_value(
+    target_rect: tuple[int, int, int, int],
+    value: str,
+    *,
+    hwnd: int = 0,
+    expected_name: str = "",
+    expected_role: str = "",
+    max_drift_px: int = 4,
+    timeout_ms: float = DEFAULT_EXTRACT_TIMEOUT_MS,
+) -> UiaActionResult:
+    """Re-locate a non-password UI control and set its text via UIA ValuePattern."""
+    if sys.platform != "win32":
+        return UiaActionResult(ok=False, error="unsupported_platform")
+
+    deadline = time.monotonic() + max(0.01, float(timeout_ms) / 1000.0)
+    try:
+        with _com_apartment():
+            oleaut32 = ctypes.WinDLL("oleaut32")
+            oleaut32.SysAllocString.argtypes = [ctypes.c_wchar_p]
+            oleaut32.SysAllocString.restype = ctypes.c_void_p
+            oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+            oleaut32.SysFreeString.restype = None
+            uia = _create_uia_client()
+            if uia is None:
+                return UiaActionResult(ok=False, error="uia_init_failed")
+            el: ctypes.c_void_p | None = None
+            pat: ctypes.c_void_p | None = None
+            try:
+                el, err_res, el_rect = _locate_verified_element(
+                    uia,
+                    oleaut32,
+                    target_rect,
+                    hwnd=hwnd,
+                    expected_name=expected_name,
+                    expected_role=expected_role,
+                    max_drift_px=max_drift_px,
+                    deadline=deadline,
+                )
+                if err_res is not None:
+                    return err_res
+                if el is None:
+                    return UiaActionResult(ok=False, error="element_not_found", stale=True)
+
+                # Explicit CurrentIsPassword == 0 check immediately before accessing ValuePattern.
+                get_pw = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(
+                    _vtable(el)[_VT_EL_CURRENT_IS_PASSWORD]
+                )
+                pw = ctypes.c_int()
+                if get_pw(el, ctypes.byref(pw)) != 0 or pw.value != 0:
+                    return UiaActionResult(ok=False, error="blocked_password", blocked_password=True, rect=el_rect)
+
+                pat = _uia_get_pattern(el, _UIA_VALUE_PATTERN_ID, _IID_IUI_VALUE_PATTERN)
+                if pat is None:
+                    return UiaActionResult(ok=False, error="unsupported_pattern", rect=el_rect)
+
+                pvt = _vtable(pat)
+                get_ro = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(
+                    pvt[_VT_VALUE_IS_READ_ONLY]
+                )
+                ro = ctypes.c_int()
+                if get_ro(pat, ctypes.byref(ro)) == 0 and ro.value != 0:
+                    return UiaActionResult(ok=False, error="read_only", rect=el_rect)
+
+                bstr = oleaut32.SysAllocString(str(value))
+                if not bstr:
+                    return UiaActionResult(ok=False, error="bstr_alloc_failed", rect=el_rect)
+                try:
+                    set_val = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p)(
+                        pvt[_VT_VALUE_SET_VALUE]
+                    )
+                    hr = set_val(pat, ctypes.c_void_p(bstr))
+                    if hr != 0:
+                        return UiaActionResult(ok=False, error=f"set_value_failed: 0x{hr & 0xFFFFFFFF:08X}", rect=el_rect)
+                    return UiaActionResult(ok=True, pattern_used="Value", rect=el_rect)
+                finally:
+                    oleaut32.SysFreeString(ctypes.c_void_p(bstr))
+            finally:
+                _release_com(pat)
+                _release_com(el)
+                _release_com(uia)
+    except Exception as exc:
+        return UiaActionResult(ok=False, error=f"uia_error: {exc}")
 
 
 def _extract_msaa_for_hwnd(
@@ -518,7 +1055,10 @@ __all__ = [
     "MAX_UI_ELEMENTS",
     "UIElement",
     "UIElementTable",
+    "UiaActionResult",
     "build_element_table",
     "extract_ui_elements",
     "sanitize_element_name",
+    "uia_press_element",
+    "uia_set_value",
 ]

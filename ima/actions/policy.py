@@ -8,11 +8,13 @@ Guardrails live strictly in local deterministic Python code:
 
 from __future__ import annotations
 
+import json
 import ntpath
 import os
 import re
 import shlex
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlparse
 
 from ima.config import ImaSettings
@@ -23,7 +25,7 @@ from ima.models import (
     PolicyDecision,
     WindowInfo,
 )
-from ima.ui.guide_grammar import parse_annotations
+from ima.ui.guide_grammar import asks_for_secret, parse_annotations
 from ima.vision.privacy_guard import PrivacyGuard
 
 MAX_PAYLOAD_CHARS = 65_536
@@ -372,6 +374,137 @@ def _is_terminal_window(window: WindowInfo) -> bool:
     return any(kw in title for kw in _TERMINAL_TITLE_KEYWORDS)
 
 
+ADMIN_CONSOLE_EXES = frozenset(
+    {
+        "taskmgr.exe",
+        "regedit.exe",
+        "regedt32.exe",
+        "mmc.exe",
+        "diskpart.exe",
+        "secpol.msc",
+        "gpedit.msc",
+        "consent.exe",
+        "credentialuibroker.exe",
+    }
+)
+
+_RISKY_CONTROL_RE = re.compile(
+    r"\b(?:"
+    r"send|submit|buy|pay|purchase|checkout|order|transfer|"
+    r"delete|remove|uninstall|format|erase|destroy|wipe|"
+    r"sign\s*in|log\s*in|authorize|grant|allow|revoke|"
+    r"apply|reset|confirm|publish|deploy|post|reply\s*all"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PASSWORD_FIELD_RE = re.compile(
+    r"\b(?:password|passcode|passphrase|pin\s+code|one[- ]time\s+code|2fa|otp|cvv|secret\s+key)\b",
+    re.IGNORECASE,
+)
+
+_SAFE_NAV_HOTKEYS = frozenset(
+    {
+        "tab",
+        "shift+tab",
+        "esc",
+        "escape",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "pgup",
+        "pageup",
+        "pgdn",
+        "pagedown",
+        "ctrl+f",
+        "ctrl+tab",
+        "ctrl+shift+tab",
+    }
+)
+
+_GUI_ACTIONS = frozenset(
+    {
+        ActionType.CLICK,
+        ActionType.DOUBLE_CLICK,
+        ActionType.RIGHT_CLICK,
+        ActionType.MOVE_MOUSE,
+        ActionType.DRAG,
+        ActionType.SCROLL,
+        ActionType.TYPE_TEXT,
+        ActionType.PRESS_KEY,
+        ActionType.UI_PRESS,
+        ActionType.UI_SET_VALUE,
+    }
+)
+
+_MODIFIER_ALIASES: dict[str, str] = {
+    "control": "ctrl",
+    "ctl": "ctrl",
+    "option": "alt",
+    "windows": "win",
+    "meta": "win",
+    "super": "win",
+    "cmd": "win",
+}
+_MODIFIER_ORDER = ("ctrl", "alt", "shift", "win")
+
+
+def _parse_gui_payload(payload: str) -> dict[str, Any]:
+    raw = (payload or "").strip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def _is_admin_console_exe(process_name: str | None) -> bool:
+    if not process_name:
+        return False
+    base = ntpath.basename(process_name.replace("/", "\\")).strip().lower()
+    if not base:
+        return False
+    if base in ADMIN_CONSOLE_EXES:
+        return True
+    if "." not in base and f"{base}.exe" in ADMIN_CONSOLE_EXES:
+        return True
+    return False
+
+
+def _is_terminal_target(window: WindowInfo | None, target_title: str = "") -> bool:
+    if window is not None and _is_terminal_window(window):
+        return True
+    low = (target_title or "").lower()
+    return any(kw in low for kw in _TERMINAL_TITLE_KEYWORDS)
+
+
+def _normalize_hotkey(raw: Any) -> str:
+    if isinstance(raw, (list, tuple)):
+        parts = [str(item).strip().lower() for item in raw if str(item).strip()]
+    elif isinstance(raw, str):
+        parts = [tok.strip().lower() for tok in raw.split("+") if tok.strip()]
+    else:
+        return ""
+    if not parts:
+        return ""
+    mods: set[str] = set()
+    keys: list[str] = []
+    for part in parts:
+        canon = _MODIFIER_ALIASES.get(part, part)
+        if canon in _MODIFIER_ORDER:
+            mods.add(canon)
+        else:
+            keys.append(canon)
+    ordered = [m for m in _MODIFIER_ORDER if m in mods] + keys
+    return "+".join(ordered)
+
+
 class ActionPolicy:
     """Deterministic 4-tier policy evaluator."""
 
@@ -382,11 +515,13 @@ class ActionPolicy:
         privacy_guard: PrivacyGuard | None = None,
         auto_approve_copy: bool = True,
         auto_approve_allowlisted_apps: bool = True,
+        agent_tier1_auto: bool = True,
     ) -> None:
         self._settings = settings
         self._privacy = privacy_guard if privacy_guard is not None else PrivacyGuard(settings)
         self._auto_approve_copy = bool(auto_approve_copy)
         self._auto_approve_allowlisted_apps = bool(auto_approve_allowlisted_apps)
+        self._agent_tier1_auto = bool(agent_tier1_auto)
 
     def _check_shell_tier3(self, command: str, working_dir: str | None) -> str | None:
         """Return block reason if ``command`` or ``working_dir`` triggers Tier-3 hard block."""
@@ -727,9 +862,154 @@ class ActionPolicy:
                 reason="Read-only Guide Mode screen annotation",
             )
 
+        if action in _GUI_ACTIONS:
+            return self._evaluate_gui(proposal)
+
         return PolicyDecision(
             allowed=False,
             tier=PermissionTier.HARD_BLOCKED,
             requires_approval=False,
             reason=f"Unsupported action type: {action}",
+        )
+
+    def _evaluate_gui(self, proposal: ActionProposal) -> PolicyDecision:
+        action = proposal.action_type
+        if self._privacy.manual_shield:
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason="Privacy Shield is enabled",
+            )
+
+        data = _parse_gui_payload(proposal.payload)
+        target_window = proposal.target_window
+        target_title = str(
+            getattr(proposal, "target_title", None)
+            or data.get("target_title")
+            or (target_window.title if target_window is not None else "")
+        )
+
+        if target_window is not None:
+            blocked, privacy_reason = self._privacy.check_window(target_window)
+            if blocked:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason=privacy_reason or "Target window is privacy-blocked",
+                )
+            if _is_admin_console_exe(target_window.process_name):
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason=f"Tier-3 hard block (admin console {target_window.process_name!r})",
+                )
+
+        proc_override = str(data.get("process_name") or data.get("target_process") or "")
+        if _is_admin_console_exe(proc_override):
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason=f"Tier-3 hard block (admin console {proc_override!r})",
+            )
+
+        if bool(data.get("target_elevated")):
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason="Tier-3 hard block (elevated/UIPI target window)",
+            )
+
+        element_name = str(data.get("element_name") or "")
+        element_role = str(data.get("element_role") or "")
+        field_label = str(data.get("field_name") or data.get("label") or "")
+        proposal_label = str(proposal.label or "")
+        if (
+            bool(data.get("is_password"))
+            or "password" in element_role.lower()
+            or any(
+                text and _PASSWORD_FIELD_RE.search(text)
+                for text in (element_name, field_label)
+            )
+            or any(
+                text and asks_for_secret(text)
+                for text in (element_name, field_label, proposal_label)
+            )
+        ):
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason="Tier-3 hard block (password or secret input target)",
+            )
+
+        is_terminal = _is_terminal_target(target_window, target_title)
+        if is_terminal and action in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE):
+            if "text" in data:
+                raw_text = str(data.get("text") or "")
+            elif data:
+                raw_text = str(data.get("value") or "")
+            else:
+                raw_text = proposal.payload or ""
+            tier3_reason = self._check_shell_tier3(raw_text, proposal.working_dir)
+            if tier3_reason:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason=f"Terminal input blocked: {tier3_reason}",
+                )
+
+        if is_terminal:
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.STATE_CHANGING,
+                requires_approval=True,
+                reason="GUI action targeting terminal window awaiting user approval",
+            )
+
+        if action in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE):
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.STATE_CHANGING,
+                requires_approval=True,
+                reason="Text entry awaiting user approval",
+            )
+
+        if action == ActionType.PRESS_KEY:
+            raw_keys = data.get("keys", data.get("key", "")) if data else (proposal.payload or "")
+            combo = _normalize_hotkey(raw_keys)
+            if combo not in _SAFE_NAV_HOTKEYS:
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=True,
+                    reason=f"Hotkey {combo or raw_keys!r} awaiting user approval",
+                )
+
+        if action in (ActionType.CLICK, ActionType.DOUBLE_CLICK, ActionType.RIGHT_CLICK, ActionType.UI_PRESS):
+            candidates = (element_name, field_label, proposal_label)
+            if not data and proposal.payload:
+                candidates = (*candidates, proposal.payload)
+            if any(text and _RISKY_CONTROL_RE.search(text) for text in candidates):
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=True,
+                    reason="GUI click/press on sensitive or state-changing control awaiting user approval",
+                )
+
+        return PolicyDecision(
+            allowed=True,
+            tier=PermissionTier.LOW_IMPACT,
+            requires_approval=not self._agent_tier1_auto,
+            reason=(
+                "Auto-approved Tier-1 GUI action"
+                if self._agent_tier1_auto
+                else "Tier-1 GUI action awaiting user approval"
+            ),
         )

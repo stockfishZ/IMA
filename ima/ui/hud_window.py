@@ -537,6 +537,8 @@ class HudWindow(QWidget):
     prompt_submitted = Signal(str)
     voice_requested = Signal()
     chat_requested = Signal()
+    mode_toggled = Signal(str)
+    live_mic_toggled = Signal()
     closed = Signal()
 
     SHADOW_INSET = 10
@@ -567,6 +569,8 @@ class HudWindow(QWidget):
         self._anchor_center: QPoint | None = None
         self._last_fitted_size: tuple[int, int] = (0, 0)
         self._capsule_mode = "listening"
+        self._assistant_mode: str = "buddy"
+        self._live_mic_active: bool = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -606,6 +610,16 @@ class HudWindow(QWidget):
         self.mute_btn.setFixedSize(46, 28)
         self.mute_btn.clicked.connect(self._on_mute_clicked)
         top_bar.addWidget(self.mute_btn)
+
+        self.mode_btn = QPushButton("Buddy", self._qa_page)
+        self.mode_btn.setCheckable(True)
+        self.mode_btn.setFixedHeight(28)
+        self.mode_btn.setFont(ui_font(9, QFont.Weight.DemiBold))
+        self.mode_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.mode_btn.setToolTip("Switch between Buddy (chat/guide) and Work (silent autonomous doer) mode")
+        self.mode_btn.setAccessibleName("Switch assistant mode")
+        self.mode_btn.clicked.connect(self._on_mode_clicked)
+        top_bar.addWidget(self.mode_btn)
 
         top_bar.addStretch(1)
 
@@ -746,6 +760,15 @@ class HudWindow(QWidget):
         self.transcript_label.setWordWrap(True)
         self.transcript_label.setFont(answer_font)
         listen_layout.addWidget(self.transcript_label, 1, Qt.AlignmentFlag.AlignVCenter)
+
+        self.pill_mic_btn = QPushButton(self._listen_page)
+        self.pill_mic_btn.setFixedSize(28, 28)
+        self.pill_mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pill_mic_btn.setToolTip("Continuous mic ON — click or say 'I'm done' to stop")
+        self.pill_mic_btn.setAccessibleName("Toggle continuous microphone")
+        self.pill_mic_btn.setVisible(False)
+        self.pill_mic_btn.clicked.connect(self.live_mic_toggled.emit)
+        listen_layout.addWidget(self.pill_mic_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.switch_to_chat_btn = QPushButton(self._listen_page)
         self.switch_to_chat_btn.setFixedSize(28, 28)
@@ -915,8 +938,43 @@ class HudWindow(QWidget):
 
     @property
     def capsule_mode(self) -> str:
-        """Return active compact capsule mode ('listening' or 'thinking')."""
+        """Return active compact capsule mode ('listening', 'thinking', 'working', or 'work_done')."""
         return self._capsule_mode
+
+    @property
+    def assistant_mode(self) -> str:
+        """Return active assistant mode ('buddy' or 'work')."""
+        return self._assistant_mode
+
+    def set_assistant_mode(self, mode: str) -> None:
+        """Update Buddy / Work mode toggle state and accent tint without emitting."""
+        normalized = "work" if str(mode or "").strip().lower() == "work" else "buddy"
+        self._assistant_mode = normalized
+        is_work = normalized == "work"
+        self.mode_btn.blockSignals(True)
+        self.mode_btn.setChecked(is_work)
+        self.mode_btn.setText("Work" if is_work else "Buddy")
+        self.mode_btn.blockSignals(False)
+        self._refresh_styles()
+        self.update()
+
+    @property
+    def live_mic_active(self) -> bool:
+        """Return whether continuous live microphone mode is currently active."""
+        return self._live_mic_active
+
+    def set_live_mic_active(self, active: bool) -> None:
+        """Toggle glowing cobalt continuous-mic indicator on HUD and pill mic buttons."""
+        self._live_mic_active = bool(active)
+        tip = (
+            "Continuous mic ON — click or say 'I'm done' to stop"
+            if self._live_mic_active
+            else "Talk to IMA (Voice)"
+        )
+        self.mic_btn.setToolTip(tip)
+        self.pill_mic_btn.setToolTip("Continuous mic ON — click or say 'I'm done' to stop")
+        self._refresh_styles()
+        self.update()
 
     def set_muted(self, muted: bool) -> None:
         self.mute_btn.set_muted(muted)
@@ -1091,6 +1149,31 @@ class HudWindow(QWidget):
         self._reveal()
         self.update()
 
+    def show_work_step(
+        self,
+        step_text: str,
+        *,
+        done: bool = False,
+        anchor_center: QPoint | None = None,
+    ) -> None:
+        """Display a compact top-center Work-mode status pill without opening the Q&A card."""
+        self._capsule_mode = "work_done" if done else "working"
+        pal = get_palette(self._theme, self._reduce_transparency)
+        self._refresh_capsule_style(pal=pal)
+        if anchor_center is not None:
+            self._anchor_center = anchor_center
+        clean = " ".join((step_text or "").split())
+        self.transcript_label.setText(clean)
+        self.transcript_label.setStyleSheet(
+            f"color: {pal.ink if clean else pal.ink_2}; background: transparent;"
+        )
+        self.transcript_label.setVisible(bool(clean))
+        self.transcript_label.setWordWrap(len(clean) > 38)
+        self._fit_and_anchor_pill()
+        self._set_capsule_anim_active(not done)
+        self._reveal()
+        self.update()
+
     def show_reply(
         self,
         reply: AssistantReply,
@@ -1157,6 +1240,11 @@ class HudWindow(QWidget):
         self.mute_btn.set_muted(muted)
         self.mute_toggled.emit(muted)
 
+    def _on_mode_clicked(self) -> None:
+        next_mode = "work" if self._assistant_mode != "work" else "buddy"
+        self.set_assistant_mode(next_mode)
+        self.mode_toggled.emit(next_mode)
+
     def _on_pin_clicked(self) -> None:
         self._pinned = not self._pinned
         self.pin_btn.setChecked(self._pinned)
@@ -1197,6 +1285,18 @@ class HudWindow(QWidget):
             QColor(pal.coral_ink),
         )
 
+        dark = self._theme == GlassTheme.DARK
+        is_work = self._assistant_mode == "work"
+        mode_bg = ("rgba(37, 99, 235, 0.24)" if dark else "rgba(37, 99, 235, 0.14)") if is_work else pal.well_bg
+        mode_fg = "#93C5FD" if (is_work and dark) else (_COBALT_HEX if is_work else pal.ink_2)
+        mode_border = f"1px solid rgba(37, 99, 235, {0.58 if dark else 0.42})" if is_work else "none"
+        mode_hover = ("rgba(37, 99, 235, 0.34)" if dark else "rgba(37, 99, 235, 0.20)") if is_work else pal.well_hover
+        self.mode_btn.setStyleSheet(
+            f"QPushButton {{ background: {mode_bg}; color: {mode_fg}; border: {mode_border}; "
+            f"border-radius: 14px; padding: 0px 10px; }}"
+            f"QPushButton:hover {{ background: {mode_hover}; }}"
+        )
+
         self._header_divider.setStyleSheet(f"background: {pal.hairline}; border: none;")
         self._answer_scroll.setStyleSheet(scrollbar_qss(pal))
         self.answer_label.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
@@ -1213,11 +1313,28 @@ class HudWindow(QWidget):
         self.followup_input.setStyleSheet(
             f"QLineEdit {{ background: transparent; border: none; color: {pal.ink}; padding: 5px 8px; font-size: 12px; }}"
         )
-        self.mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, pal.ink_2, size=14)))
-        self.mic_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none; border-radius: 8px; }"
-            f"QPushButton:hover {{ background: {pal.well_hover}; }}"
-        )
+        if self._live_mic_active:
+            self.mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, "#FFFFFF", size=14)))
+            self.mic_btn.setStyleSheet(
+                f"QPushButton {{ background: {_COBALT_HEX}; border: 1px solid #60A5FA; border-radius: 8px; }}"
+                "QPushButton:hover { background: #1D4ED8; }"
+            )
+            self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, "#FFFFFF", size=14)))
+            self.pill_mic_btn.setStyleSheet(
+                f"QPushButton {{ background: {_COBALT_HEX}; border: 1px solid #60A5FA; border-radius: 14px; }}"
+                "QPushButton:hover { background: #1D4ED8; }"
+            )
+        else:
+            self.mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, pal.ink_2, size=14)))
+            self.mic_btn.setStyleSheet(
+                "QPushButton { background: transparent; border: none; border-radius: 8px; }"
+                f"QPushButton:hover {{ background: {pal.well_hover}; }}"
+            )
+            self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, pal.ink_2, size=14)))
+            self.pill_mic_btn.setStyleSheet(
+                "QPushButton { background: transparent; border: none; border-radius: 14px; }"
+                f"QPushButton:hover {{ background: {pal.well_hover}; }}"
+            )
         self.switch_to_chat_btn.setIcon(QIcon(render_svg_icon(_ICON_KEYBOARD, pal.ink_2, size=14)))
         self.switch_to_chat_btn.setStyleSheet(
             "QPushButton { background: transparent; border: none; border-radius: 14px; }"
@@ -1226,7 +1343,6 @@ class HudWindow(QWidget):
         self.followup_send_btn.setIcon(QIcon(render_svg_icon(_ICON_RETURN, "#FFFFFF", size=14)))
         self.followup_send_btn.setStyleSheet(primary_btn_qss(pal, radius=9, padding="0px"))
 
-        dark = self._theme == GlassTheme.DARK
         pin_icon_color = pal.gold_ink if self._pinned else pal.ink_3
         pin_bg = ("#272115" if dark else "#FEF3C7") if self._pinned else "transparent"
         pin_border = f"1px solid {SUNSHINE_GOLD}" if self._pinned else "none"
@@ -1257,29 +1373,57 @@ class HudWindow(QWidget):
         if pal is None:
             pal = get_palette(self._theme, self._reduce_transparency)
         dark = self._theme == GlassTheme.DARK
-        thinking = self._capsule_mode == "thinking"
+        mode = self._capsule_mode
+        thinking = mode == "thinking"
+        working = mode == "working"
+        work_done = mode == "work_done"
 
-        dot_hex = ELECTRIC_CYAN if thinking else CORAL_PUNCH
-        self._rec_dot.set_color(dot_hex)
-        self._live_waveform.set_palette_colors(_COBALT_HEX, pal.cyan_ink)
-        self._live_waveform.set_mode(thinking=thinking)
-
-        if thinking:
+        if work_done:
+            green_hex = "#34D399" if dark else "#059669"
+            self._rec_dot.set_color("#10B981" if dark else "#059669")
+            self._live_waveform.set_palette_colors("#10B981", green_hex)
+            self._live_waveform.set_mode(thinking=True)
+            pill_bg = "rgba(16, 185, 129, 0.16)" if dark else "rgba(5, 150, 105, 0.10)"
+            pill_fg = green_hex
+            pill_border = "rgba(52, 211, 153, 0.50)" if dark else "rgba(5, 150, 105, 0.40)"
+            self.status_badge.setText("Done")
+        elif working:
+            self._rec_dot.set_color(_COBALT_HEX)
+            self._live_waveform.set_palette_colors(_COBALT_HEX, pal.cyan_ink)
+            self._live_waveform.set_mode(thinking=True)
+            pill_bg = "rgba(37, 99, 235, 0.22)" if dark else "rgba(37, 99, 235, 0.12)"
+            pill_fg = "#93C5FD" if dark else _COBALT_HEX
+            pill_border = "rgba(96, 165, 250, 0.58)" if dark else "rgba(37, 99, 235, 0.45)"
+            self.status_badge.setText("Working")
+        elif thinking:
+            self._rec_dot.set_color(ELECTRIC_CYAN)
+            self._live_waveform.set_palette_colors(_COBALT_HEX, pal.cyan_ink)
+            self._live_waveform.set_mode(thinking=True)
             pill_bg = "rgba(56, 189, 248, 0.14)" if dark else "rgba(37, 99, 235, 0.10)"
             pill_fg = pal.cyan_ink
             pill_border = "rgba(56, 189, 248, 0.55)" if dark else "rgba(2, 132, 199, 0.45)"
             self.status_badge.setText("Thinking")
         else:
-            pill_bg = "rgba(239, 68, 68, 0.14)" if dark else "rgba(220, 38, 38, 0.08)"
-            pill_fg = pal.coral_ink
-            pill_border = "rgba(239, 68, 68, 0.52)" if dark else "rgba(220, 38, 38, 0.40)"
+            is_work = self._assistant_mode == "work"
+            self._rec_dot.set_color(_COBALT_HEX if is_work else CORAL_PUNCH)
+            self._live_waveform.set_palette_colors(_COBALT_HEX, pal.cyan_ink)
+            self._live_waveform.set_mode(thinking=False)
+            if is_work:
+                pill_bg = "rgba(37, 99, 235, 0.20)" if dark else "rgba(37, 99, 235, 0.10)"
+                pill_fg = "#93C5FD" if dark else _COBALT_HEX
+                pill_border = "rgba(96, 165, 250, 0.52)" if dark else "rgba(37, 99, 235, 0.42)"
+            else:
+                pill_bg = "rgba(239, 68, 68, 0.14)" if dark else "rgba(220, 38, 38, 0.08)"
+                pill_fg = pal.coral_ink
+                pill_border = "rgba(239, 68, 68, 0.52)" if dark else "rgba(220, 38, 38, 0.40)"
             self.status_badge.setText("Listening")
 
         self.status_badge.setStyleSheet(
             f"color: {pill_fg}; background: {pill_bg}; "
             f"border: 1px solid {pill_border}; border-radius: 11px; padding: 0px 9px;"
         )
-        self.switch_to_chat_btn.setVisible(not thinking)
+        self.pill_mic_btn.setVisible(self._live_mic_active and mode == "listening")
+        self.switch_to_chat_btn.setVisible(mode == "listening")
 
     def _resolve_glass_fill(self, pal) -> QColor:  # noqa: ANN001
         if self._reduce_transparency:
@@ -1331,14 +1475,29 @@ class HudWindow(QWidget):
         pill_path.addRoundedRect(panel_rect, radius, radius)
         painter.fillPath(pill_path, self._resolve_glass_fill(pal))
 
-        thinking = self._capsule_mode == "thinking"
-        accent = QColor(ELECTRIC_CYAN if thinking else _COBALT_HEX)
+        mode = self._capsule_mode
+        thinking = mode == "thinking"
+        working = mode == "working"
+        work_done = mode == "work_done"
+        is_work_listen = mode == "listening" and self._assistant_mode == "work"
+        if work_done:
+            accent = QColor("#10B981")
+            edge_tint = QColor("#10B981")
+        elif working or is_work_listen:
+            accent = QColor(_COBALT_HEX)
+            edge_tint = QColor(_COBALT_HEX)
+        elif thinking:
+            accent = QColor(ELECTRIC_CYAN)
+            edge_tint = QColor(ELECTRIC_CYAN)
+        else:
+            accent = QColor(_COBALT_HEX)
+            edge_tint = QColor(CORAL_PUNCH)
         dark = self._theme == GlassTheme.DARK
 
         painter.save()
         painter.setClipPath(pill_path)
         tint = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.bottom())
-        c_left = QColor(accent if thinking else CORAL_PUNCH)
+        c_left = QColor(edge_tint)
         c_left.setAlpha(28 if dark else 16)
         c_mid = QColor(accent)
         c_mid.setAlpha(14 if dark else 8)
@@ -1366,7 +1525,7 @@ class HudWindow(QWidget):
 
         rim = self._resolve_glass_border(pal)
         if not self._reduce_transparency:
-            rim_accent = QColor(accent if thinking else CORAL_PUNCH)
+            rim_accent = QColor(edge_tint)
             rim_accent.setAlpha(95 if dark else 75)
             painter.setPen(QPen(rim, 1.0))
             painter.drawPath(pill_path)

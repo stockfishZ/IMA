@@ -1,6 +1,6 @@
 # IMA — Product & System Design Specification (`PSD.md`)
 
-**Version:** 1.0 (v2.0.0 delta noted inline)  
+**Version:** 1.0 (v2.0.0 & v2.1.0 deltas noted inline)  
 **Status:** Ready for Spec Review  
 **Platform:** Windows 11 Desktop Client (`PySide6`) + Google AI Pro Colab GPU Gateway  
 **Project Root:** `D:\Project\IMA`
@@ -308,6 +308,8 @@ Because IMA can see arbitrary on-screen text (including untrusted web pages and 
 | **Tier 3** | Catastrophic / credential / system paths | **Hard-Blocked (`policy.py`):** Running as Admin/elevated, `C:\Windows\`, registry writes (`reg`, `Set-ItemProperty HKLM:`), disk tools (`format`, `diskpart`, `bcdedit`), `.ssh\`, browser cookie/login SQLite files, `.env` / credential stores, `rm -rf` / `Remove-Item -Recurse` outside explicitly allowlisted project roots, outbound non-gateway `curl`/`Invoke-WebRequest` pipe-to-shell | **Impossible to approve or execute** — immediately rejected in `policy.py`, logged as `blocked_policy`, IMA displays safe refusal |
 
 > **v2.0.0 Runtime Additions:** Exact local control utterances (`stop`, `cancel`, `clear_screen`, `mute`, `unmute`, `new_chat`, `show_history`, `open_settings`, `privacy_on`, `repeat_answer`) are handled locally by `ima/actions/instant.py` with zero LLM calls (`privacy_off` intentionally remains UI-only). Speech-to-text runs offline via `ima/audio/stt.py` (`sherpa-onnx` Whisper INT8 `base.en` / `tiny.en`) when model binaries exist under `data/models/stt/`, falling back gracefully to pooled cloud STT otherwise.
+
+> **v2.1.0 Hands & Modes Delta:** Adds deterministic **Drive + Background UIA** GUI actuation (`ima/actions/input_win32.py`, `ima/vision/ui_elements.py`, `ima/actions/executor.py`) guarded by cross-process `ActingLock` (`ima/actions/acting_lock.py`), `Esc×2` kill + physical human-takeover hooks (`ima/actions/takeover.py`), and branded Cloud Cursor overlay feedback (`design/assets/cursor_blob.svg`, `ima/ui/guide_overlay.py`). Low-impact Tier-1 GUI actions auto-approve by default (`agent_tier1_auto = True`, opt-out supported); `type_text`, `ui_set_value`, risky labels, non-nav hotkeys, and terminal targets stay Tier-2 behind the Safety Sheet; elevated/UIPI targets, admin consoles, password fields, and terminal Tier-3 strings stay hard-blocked—falling back gracefully to read-only `GuideOverlay` highlighting when Windows UIPI blocks actuation. Adds **Buddy** vs **Work** modes (`assistant_mode`: silent autonomous `see -> act -> verify` loop with top-center step pills and 3-identical-no-op halt) plus **continuous live mic** (`live_mic_on` / `live_mic_off`, including `"I'm done"`).
 
 ### 5.2 Indirect Prompt-Injection & Wrong-Window Protections
 

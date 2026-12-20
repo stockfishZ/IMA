@@ -4,23 +4,31 @@
 from __future__ import annotations
 
 import math
+import time
+import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QByteArray, QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
     QFontMetricsF,
     QGuiApplication,
+    QImage,
     QPainter,
     QPainterPath,
     QPen,
+    QPixmap,
     QPolygonF,
 )
+from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QWidget
 
+from ima.models import GlassTheme
 from ima.ui.guide_grammar import (
     MAX_ANNOTATIONS,
     AnnotationKind,
@@ -28,14 +36,136 @@ from ima.ui.guide_grammar import (
     map_annotations_to_rect,
     parse_annotations,
 )
-from ima.ui.mascot_assets import detect_windows_accessibility, ui_font
+from ima.ui.mascot_assets import AGY_ACCENT, detect_windows_accessibility, ui_font
 from ima.vision.capture import exclude_window_from_capture
+
+CURSOR_VIEWBOX_SIZE: float = 120.0
+CURSOR_HOTSPOT_X: float = 14.48
+CURSOR_HOTSPOT_Y: float = 15.55
+DEFAULT_CURSOR_SIZE: float = 42.0
+_CURSOR_SVG_PATH = Path(__file__).resolve().parents[2] / "design" / "assets" / "cursor_blob.svg"
 
 
 @dataclass
 class _OverlayItem:
     annotation: GuideAnnotation
     opacity: float = 1.0
+
+
+@dataclass
+class _ClickRipple:
+    x: float
+    y: float
+    color: QColor
+    elapsed_ms: float = 0.0
+    duration_ms: float = 320.0
+
+
+@lru_cache(maxsize=2)
+def _load_cursor_svg_asset(resolved_path: str) -> tuple[bytes, float, float] | None:
+    """Load cursor SVG bytes and tip hotspot metadata from disk; return None if missing."""
+    path = Path(resolved_path)
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+        root = ET.fromstring(raw)
+        hx = float(root.attrib.get("data-hotspot-x", CURSOR_HOTSPOT_X))
+        hy = float(root.attrib.get("data-hotspot-y", CURSOR_HOTSPOT_Y))
+    except (OSError, ValueError, ET.ParseError):
+        return None
+    return (raw, hx, hy)
+
+
+def _render_fallback_cursor_image(px_size: int) -> QImage:
+    """Draw a minimal vector fallback Cloud Cursor when cursor_blob.svg is unavailable."""
+    image = QImage(px_size, px_size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    scale = px_size / CURSOR_VIEWBOX_SIZE
+    painter.scale(scale, scale)
+
+    body = QPainterPath()
+    body.moveTo(14.5, 15.5)
+    body.lineTo(66.0, 29.0)
+    body.cubicTo(88.0, 35.0, 106.0, 44.0, 100.0, 62.0)
+    body.cubicTo(94.0, 74.0, 106.0, 88.0, 92.0, 102.0)
+    body.cubicTo(78.0, 110.0, 68.0, 96.0, 64.0, 95.0)
+    body.cubicTo(54.0, 108.0, 30.0, 104.0, 29.0, 84.0)
+    body.lineTo(13.0, 26.0)
+    body.cubicTo(11.0, 19.0, 12.0, 16.0, 14.5, 15.5)
+    body.closeSubpath()
+
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(AGY_ACCENT))
+    painter.drawPath(body)
+
+    painter.setBrush(QColor("#FFFFFF"))
+    for ex, ey in ((41.5, 50.5), (60.0, 54.0)):
+        painter.save()
+        painter.translate(ex, ey)
+        painter.rotate(12.0)
+        painter.drawRoundedRect(QRectF(-5.2, -11.0, 10.4, 22.0), 5.2, 5.2)
+        painter.restore()
+
+    painter.end()
+    return image
+
+
+def _tint_pixmap_shadow(image: QImage, color: QColor, dpr: float) -> QPixmap:
+    """Create a silhouette-matching solid shadow pixmap from an ARGB cursor image."""
+    shadow = QImage(image.size(), QImage.Format.Format_ARGB32_Premultiplied)
+    shadow.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(shadow)
+    painter.drawImage(0, 0, image)
+    painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceIn)
+    painter.fillRect(shadow.rect(), color)
+    painter.end()
+    pix = QPixmap.fromImage(shadow)
+    pix.setDevicePixelRatio(dpr)
+    return pix
+
+
+def _ease_out_cubic(t: float) -> float:
+    clamped = max(0.0, min(1.0, t))
+    inv = 1.0 - clamped
+    return 1.0 - inv * inv * inv
+
+
+@lru_cache(maxsize=16)
+def _cached_cursor_pixmaps(
+    svg_path: str,
+    size_dip: int,
+    dpr_key: int,
+) -> tuple[QPixmap, QPixmap, QPixmap, float, float]:
+    """Return cached (cursor_pix, dark_shadow_pix, light_shadow_pix, hotspot_x, hotspot_y)."""
+    dpr = max(1.0, dpr_key / 100.0)
+    px_size = max(16, int(round(size_dip * dpr)))
+    loaded = _load_cursor_svg_asset(svg_path)
+    if loaded is not None:
+        svg_bytes, hx, hy = loaded
+        renderer = QSvgRenderer(QByteArray(svg_bytes))
+        if renderer.isValid():
+            image = QImage(px_size, px_size, QImage.Format.Format_ARGB32_Premultiplied)
+            image.fill(Qt.GlobalColor.transparent)
+            painter = QPainter(image)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            renderer.render(painter)
+            painter.end()
+        else:
+            image = _render_fallback_cursor_image(px_size)
+            hx, hy = CURSOR_HOTSPOT_X, CURSOR_HOTSPOT_Y
+    else:
+        image = _render_fallback_cursor_image(px_size)
+        hx, hy = CURSOR_HOTSPOT_X, CURSOR_HOTSPOT_Y
+
+    cursor_pix = QPixmap.fromImage(image)
+    cursor_pix.setDevicePixelRatio(dpr)
+    dark_shadow = _tint_pixmap_shadow(image, QColor(0, 0, 0, 125), dpr)
+    light_shadow = _tint_pixmap_shadow(image, QColor(15, 23, 42, 68), dpr)
+    return (cursor_pix, dark_shadow, light_shadow, hx, hy)
 
 
 def _annotation_bounds(ann: GuideAnnotation) -> QRectF:
@@ -69,6 +199,12 @@ class GuideOverlay(QWidget):
     FADE_INTERVAL_MS = 30
     FADE_DURATION_MS = 360
     OVERLAY_PADDING = 48
+    ANIM_INTERVAL_MS = 16
+    CURSOR_GLIDE_MS = 180.0
+    CURSOR_FADE_OUT_MS = 180.0
+    CURSOR_BOUNCE_MS = 220.0
+    RIPPLE_DURATION_MS = 320.0
+    CURSOR_SIZE = DEFAULT_CURSOR_SIZE
 
     def __init__(
         self,
@@ -76,12 +212,14 @@ class GuideOverlay(QWidget):
         auto_clear_ms: int = DEFAULT_AUTO_CLEAR_MS,
         exclude_from_capture: bool = True,
         max_shapes: int = MAX_ANNOTATIONS,
+        theme: GlassTheme = GlassTheme.DARK,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self._default_auto_clear_ms = max(0, int(auto_clear_ms))
         self._exclude_from_capture = bool(exclude_from_capture)
         self._max_shapes = max(1, int(max_shapes))
+        self._theme: GlassTheme = self._coerce_theme(theme)
         reduce_motion, _ = detect_windows_accessibility()
         self._reduced_motion = reduce_motion
 
@@ -89,6 +227,27 @@ class GuideOverlay(QWidget):
         self._fading_all = False
         self._fade_elapsed_ms = 0
         self._target_logical_rect: QRect | None = None
+
+        # Animated Cloud Cursor & click ripple state
+        self._cursor_svg_path = str(_CURSOR_SVG_PATH.resolve())
+        self._cursor_visible = False
+        self._cursor_x = 0.0
+        self._cursor_y = 0.0
+        self._cursor_start_x = 0.0
+        self._cursor_start_y = 0.0
+        self._cursor_target_x = 0.0
+        self._cursor_target_y = 0.0
+        self._cursor_glide_elapsed_ms = 0.0
+        self._cursor_gliding = False
+        self._cursor_opacity = 0.0
+        self._cursor_fading_out = False
+        self._cursor_fade_elapsed_ms = 0.0
+        self._cursor_label = ""
+        self._cursor_pending_ripple = False
+        self._cursor_bounce_elapsed_ms: float | None = None
+        self._cursor_scale = 1.0
+        self._ripples: list[_ClickRipple] = []
+        self._last_anim_ts: float | None = None
 
         self.setWindowFlags(
             Qt.WindowType.WindowTransparentForInput
@@ -111,6 +270,33 @@ class GuideOverlay(QWidget):
         self._fade_timer = QTimer(self)
         self._fade_timer.setInterval(self.FADE_INTERVAL_MS)
         self._fade_timer.timeout.connect(self._on_fade_tick)
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(self.ANIM_INTERVAL_MS)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
+
+    @staticmethod
+    def _coerce_theme(theme: GlassTheme | str) -> GlassTheme:
+        if isinstance(theme, GlassTheme):
+            return theme
+        raw = str(theme).strip().lower()
+        if raw == GlassTheme.LIGHT.value:
+            return GlassTheme.LIGHT
+        return GlassTheme.DARK
+
+    @property
+    def theme(self) -> GlassTheme:
+        """Return the active pill/halo visual theme."""
+        return self._theme
+
+    def set_theme(self, theme: GlassTheme | str) -> None:
+        """Switch pill and halo styling between Dark Carbon and Light frosted glass."""
+        resolved = self._coerce_theme(theme)
+        if resolved == self._theme:
+            return
+        self._theme = resolved
+        if self._items or self._cursor_visible or self._ripples:
+            self.update()
 
     @property
     def annotations(self) -> list[GuideAnnotation]:
@@ -187,6 +373,261 @@ class GuideOverlay(QWidget):
                 max(1.0, float(g.height()) * dpi_scale),
             )
         return (0.0, 0.0, 1920.0 * dpi_scale, 1080.0 * dpi_scale)
+
+    def _ensure_overlay_covers_point(self, x: float, y: float, pad: int = 64) -> None:
+        """Ensure overlay geometry in logical DIPs covers the screen containing (x, y)."""
+        ix, iy = int(round(x)), int(round(y))
+        app = QGuiApplication.instance()
+        screen = None
+        if app is not None:
+            screen = QGuiApplication.screenAt(QPoint(ix, iy)) or QGuiApplication.primaryScreen()
+        if screen is not None:
+            screen_geom = screen.geometry()
+            if screen_geom.contains(ix, iy):
+                geom = screen_geom
+            else:
+                pt_rect = QRect(ix - pad, iy - pad, pad * 2, pad * 2)
+                geom = screen_geom.united(pt_rect)
+        else:
+            geom = QRect(ix - pad, iy - pad, pad * 2, pad * 2)
+        if self._target_logical_rect is not None and (self._items or self._cursor_visible):
+            geom = geom.united(self._target_logical_rect)
+        if self._target_logical_rect != geom or self.geometry() != geom:
+            self._target_logical_rect = geom
+            self.setGeometry(geom)
+
+    def _physical_to_logical(self, px_x: float, px_y: float) -> tuple[float, float]:
+        """Convert physical screen pixel coordinates into logical Qt DIP coordinates."""
+        app = QGuiApplication.instance()
+        if app is None:
+            return (float(px_x), float(px_y))
+        ix = int(round(px_x))
+        iy = int(round(px_y))
+        for cand in QGuiApplication.screens():
+            dpr = max(0.25, float(cand.devicePixelRatio() or 1.0))
+            geom = cand.geometry()
+            phys = QRect(
+                int(round(geom.x() * dpr)),
+                int(round(geom.y() * dpr)),
+                int(round(geom.width() * dpr)),
+                int(round(geom.height() * dpr)),
+            )
+            if phys.contains(ix, iy):
+                return (
+                    geom.x() + (float(px_x) - phys.x()) / dpr,
+                    geom.y() + (float(px_y) - phys.y()) / dpr,
+                )
+        primary = QGuiApplication.primaryScreen()
+        if primary is not None:
+            dpr = max(0.25, float(primary.devicePixelRatio() or 1.0))
+            return (float(px_x) / dpr, float(px_y) / dpr)
+        return (float(px_x), float(px_y))
+
+    def move_cursor(
+        self,
+        x: float,
+        y: float,
+        *,
+        clicking: bool = False,
+        label: str = "",
+    ) -> None:
+        """Show or smoothly glide the Cloud Cursor tip hotspot to logical DIP coords (x, y).
+
+        Coordinates are in logical screen/virtual-desktop DIPs (matching ``self.geometry()``
+        and mapped ``GuideAnnotation`` items). For raw physical screen pixels, call
+        :meth:`move_cursor_physical`.
+        """
+        tx = float(x)
+        ty = float(y)
+        was_visible = self._cursor_visible and self._cursor_opacity > 0.01
+        self._cursor_visible = True
+        self._cursor_fading_out = False
+        self._cursor_fade_elapsed_ms = 0.0
+        self._cursor_opacity = 1.0
+        self._cursor_label = label.strip()
+        self._cursor_target_x = tx
+        self._cursor_target_y = ty
+
+        self._ensure_overlay_covers_point(tx, ty)
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+            self._apply_capture_exclusion()
+
+        dist = math.hypot(tx - self._cursor_x, ty - self._cursor_y) if was_visible else 0.0
+        if self._reduced_motion or not was_visible or dist < 1.5:
+            self._cursor_x = tx
+            self._cursor_y = ty
+            self._cursor_start_x = tx
+            self._cursor_start_y = ty
+            self._cursor_gliding = False
+            self._cursor_glide_elapsed_ms = 0.0
+            self._cursor_pending_ripple = False
+            if clicking:
+                self.show_click_ripple(tx, ty)
+        else:
+            self._cursor_start_x = self._cursor_x
+            self._cursor_start_y = self._cursor_y
+            self._cursor_glide_elapsed_ms = 0.0
+            self._cursor_gliding = True
+            self._cursor_pending_ripple = bool(clicking)
+            self._start_anim_timer()
+
+        self.update()
+
+    def move_cursor_physical(
+        self,
+        px_x: float,
+        px_y: float,
+        *,
+        clicking: bool = False,
+        label: str = "",
+    ) -> None:
+        """Convert physical screen pixels to logical DIPs and move the Cloud Cursor tip hotspot."""
+        lx, ly = self._physical_to_logical(px_x, px_y)
+        self.move_cursor(lx, ly, clicking=clicking, label=label)
+
+    def show_click_ripple(
+        self,
+        x: float,
+        y: float,
+        *,
+        color: str = AGY_ACCENT,
+    ) -> None:
+        """Play an expanding ring ripple at logical DIP coords (x, y) and bounce the cursor."""
+        if self._reduced_motion:
+            return
+        tx = float(x)
+        ty = float(y)
+        qcolor = QColor(color)
+        if not qcolor.isValid():
+            qcolor = QColor(AGY_ACCENT)
+
+        self._ensure_overlay_covers_point(tx, ty)
+        if not self.isVisible():
+            self.show()
+            self.raise_()
+            self._apply_capture_exclusion()
+
+        self._ripples.append(
+            _ClickRipple(x=tx, y=ty, color=qcolor, elapsed_ms=0.0, duration_ms=self.RIPPLE_DURATION_MS)
+        )
+        if self._cursor_visible and not self._cursor_fading_out:
+            self._cursor_bounce_elapsed_ms = 0.0
+            self._cursor_scale = 0.88
+        self._start_anim_timer()
+        self.update()
+
+    def hide_cursor(self) -> None:
+        """Fade out and clear the Cloud Cursor without affecting Guide annotations."""
+        if not self._cursor_visible:
+            return
+        self._cursor_gliding = False
+        self._cursor_pending_ripple = False
+        self._cursor_bounce_elapsed_ms = None
+        self._cursor_scale = 1.0
+        if self._reduced_motion or self._cursor_opacity <= 0.01:
+            self._clear_cursor_state()
+            if not self._items and not self._ripples:
+                self.hide()
+            self.update()
+            return
+        self._cursor_fading_out = True
+        self._cursor_fade_elapsed_ms = 0.0
+        self._start_anim_timer()
+        self.update()
+
+    def _clear_cursor_state(self) -> None:
+        self._cursor_visible = False
+        self._cursor_gliding = False
+        self._cursor_glide_elapsed_ms = 0.0
+        self._cursor_fading_out = False
+        self._cursor_fade_elapsed_ms = 0.0
+        self._cursor_opacity = 0.0
+        self._cursor_label = ""
+        self._cursor_pending_ripple = False
+        self._cursor_bounce_elapsed_ms = None
+        self._cursor_scale = 1.0
+
+    def _start_anim_timer(self) -> None:
+        self._last_anim_ts = time.monotonic()
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
+    def _stop_anim_timer(self) -> None:
+        if self._anim_timer.isActive():
+            self._anim_timer.stop()
+        self._last_anim_ts = None
+
+    def _on_anim_tick(self) -> None:
+        now = time.monotonic()
+        dt_ms = (now - self._last_anim_ts) * 1000.0 if self._last_anim_ts is not None else float(self.ANIM_INTERVAL_MS)
+        dt_ms = max(1.0, min(64.0, dt_ms))
+        self._last_anim_ts = now
+
+        if self._cursor_gliding:
+            self._cursor_glide_elapsed_ms += dt_ms
+            t = min(1.0, self._cursor_glide_elapsed_ms / self.CURSOR_GLIDE_MS)
+            eased = _ease_out_cubic(t)
+            self._cursor_x = self._cursor_start_x + (self._cursor_target_x - self._cursor_start_x) * eased
+            self._cursor_y = self._cursor_start_y + (self._cursor_target_y - self._cursor_start_y) * eased
+            if t >= 1.0:
+                self._cursor_gliding = False
+                self._cursor_x = self._cursor_target_x
+                self._cursor_y = self._cursor_target_y
+                if self._cursor_pending_ripple:
+                    self._cursor_pending_ripple = False
+                    if not self._reduced_motion:
+                        self._ripples.append(
+                            _ClickRipple(
+                                x=self._cursor_x,
+                                y=self._cursor_y,
+                                color=QColor(AGY_ACCENT),
+                                elapsed_ms=0.0,
+                                duration_ms=self.RIPPLE_DURATION_MS,
+                            )
+                        )
+                        self._cursor_bounce_elapsed_ms = 0.0
+                        self._cursor_scale = 0.88
+
+        if self._cursor_bounce_elapsed_ms is not None:
+            self._cursor_bounce_elapsed_ms += dt_ms
+            bt = min(1.0, self._cursor_bounce_elapsed_ms / self.CURSOR_BOUNCE_MS)
+            if bt >= 1.0:
+                self._cursor_bounce_elapsed_ms = None
+                self._cursor_scale = 1.0
+            else:
+                self._cursor_scale = 0.88 + 0.12 * _ease_out_cubic(bt)
+
+        if self._cursor_fading_out:
+            self._cursor_fade_elapsed_ms += dt_ms
+            ft = min(1.0, self._cursor_fade_elapsed_ms / self.CURSOR_FADE_OUT_MS)
+            self._cursor_opacity = max(0.0, 1.0 - _ease_out_cubic(ft))
+            if ft >= 1.0:
+                self._clear_cursor_state()
+                if not self._items and not self._ripples:
+                    self.hide()
+
+        if self._ripples:
+            next_ripples: list[_ClickRipple] = []
+            for ripple in self._ripples:
+                ripple.elapsed_ms += dt_ms
+                if ripple.elapsed_ms < ripple.duration_ms:
+                    next_ripples.append(ripple)
+            self._ripples = next_ripples
+            if not self._ripples and not self._items and not self._cursor_visible:
+                self.hide()
+
+        still_active = (
+            self._cursor_gliding
+            or self._cursor_fading_out
+            or self._cursor_bounce_elapsed_ms is not None
+            or bool(self._ripples)
+        )
+        if not still_active:
+            self._stop_anim_timer()
+
+        self.update()
 
     def _sync_overlay_geometry(
         self,
@@ -286,7 +727,8 @@ class GuideOverlay(QWidget):
                 self._items.append(_OverlayItem(annotation=ann, opacity=1.0))
 
         if not self._items:
-            self.hide()
+            if not self._cursor_visible and not self._ripples:
+                self.hide()
             self.update()
             self.annotations_changed.emit(0)
             return []
@@ -350,7 +792,8 @@ class GuideOverlay(QWidget):
 
         if not self._items:
             self._stop_timers()
-            self.hide()
+            if not self._cursor_visible and not self._ripples:
+                self.hide()
             self.update()
             self.annotations_changed.emit(0)
             return removed
@@ -374,10 +817,14 @@ class GuideOverlay(QWidget):
             self.update()
 
     def clear(self) -> None:
-        """Immediately clear all annotations and hide the overlay (e.g. Esc / F12 KillSwitch)."""
+        """Immediately clear all annotations, cursor, ripples, and hide the overlay."""
         self._stop_timers()
+        self._stop_anim_timer()
+        self._clear_cursor_state()
+        self._ripples.clear()
         had_items = bool(self._items)
         self._items.clear()
+        self._target_logical_rect = None
         self.hide()
         self.update()
         if had_items:
@@ -417,7 +864,8 @@ class GuideOverlay(QWidget):
         kept = [item for item in self._items if item.annotation.keep]
         self._items = kept
         if not self._items:
-            self.hide()
+            if not self._cursor_visible and not self._ripples:
+                self.hide()
             self.update()
             self.annotations_changed.emit(0)
             self.cleared.emit()
@@ -434,12 +882,13 @@ class GuideOverlay(QWidget):
     # --------------------------------------------------------- vector rendering
 
     def paintEvent(self, event) -> None:  # noqa: ANN001
-        if not self._items:
+        if not self._items and not self._cursor_visible and not self._ripples:
             return
 
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         ox = float(self.x())
         oy = float(self.y())
@@ -454,7 +903,83 @@ class GuideOverlay(QWidget):
             self._paint_annotation(painter, item.annotation, viewport)
             painter.restore()
 
+        for ripple in self._ripples:
+            self._paint_click_ripple(painter, ripple)
+
+        if self._cursor_visible and self._cursor_opacity > 0.01:
+            self._paint_cursor(painter, viewport)
+
         painter.end()
+
+    def _paint_click_ripple(self, painter: QPainter, ripple: _ClickRipple) -> None:
+        progress = min(1.0, max(0.0, ripple.elapsed_ms / max(1.0, ripple.duration_ms)))
+        eased = _ease_out_cubic(progress)
+        fade = (1.0 - progress) ** 1.3
+        if fade <= 0.01:
+            return
+
+        outer_r = 6.0 + 28.0 * eased
+        inner_r = max(3.0, outer_r * 0.62)
+        center = QPointF(ripple.x, ripple.y)
+
+        painter.save()
+        wash = QColor(ripple.color)
+        wash.setAlpha(int(round(48.0 * fade)))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(wash)
+        painter.drawEllipse(center, outer_r, outer_r)
+
+        ring = QColor(ripple.color)
+        ring.setAlpha(int(round(220.0 * fade)))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(ring, max(1.2, 2.6 - 1.1 * eased)))
+        painter.drawEllipse(center, outer_r, outer_r)
+
+        echo = QColor(ripple.color)
+        echo.setAlpha(int(round(145.0 * fade)))
+        painter.setPen(QPen(echo, 1.3))
+        painter.drawEllipse(center, inner_r, inner_r)
+        painter.restore()
+
+    def _paint_cursor(self, painter: QPainter, viewport: QRectF) -> None:
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        size_dip = max(16, int(round(self.CURSOR_SIZE)))
+        cursor_pix, dark_shadow, light_shadow, hx, hy = _cached_cursor_pixmaps(
+            self._cursor_svg_path,
+            size_dip,
+            int(round(dpr * 100.0)),
+        )
+        scale_to_dip = size_dip / CURSOR_VIEWBOX_SIZE
+        draw_x = -hx * scale_to_dip
+        draw_y = -hy * scale_to_dip
+
+        painter.save()
+        painter.setOpacity(self._cursor_opacity)
+
+        # Anchor press bounce directly at the cursor tip hotspot (self._cursor_x, self._cursor_y)
+        painter.save()
+        painter.translate(self._cursor_x, self._cursor_y)
+        if abs(self._cursor_scale - 1.0) > 1e-4:
+            painter.scale(self._cursor_scale, self._cursor_scale)
+        shadow_pix = light_shadow if self._theme == GlassTheme.LIGHT else dark_shadow
+        painter.drawPixmap(QPointF(draw_x + 1.5, draw_y + 2.5), shadow_pix)
+        painter.drawPixmap(QPointF(draw_x, draw_y), cursor_pix)
+        painter.restore()
+
+        if self._cursor_label:
+            font = ui_font(10, QFont.Weight.DemiBold)
+            metrics = QFontMetricsF(font)
+            est_w = metrics.horizontalAdvance(self._cursor_label) + 20.0
+            est_h = metrics.height() + 10.0
+            lx = self._cursor_x + size_dip * 0.92
+            ly = self._cursor_y + size_dip * 0.42
+            if lx + est_w > viewport.right():
+                lx = self._cursor_x - est_w - 10.0
+            if ly + est_h > viewport.bottom():
+                ly = self._cursor_y - est_h - 8.0
+            self._draw_label_pill(painter, lx, ly, self._cursor_label, QColor(AGY_ACCENT), viewport)
+
+        painter.restore()
 
     def _paint_annotation(self, painter: QPainter, ann: GuideAnnotation, viewport: QRectF) -> None:
         color = QColor(ann.color)
@@ -707,18 +1232,20 @@ class GuideOverlay(QWidget):
         py = max(viewport.top(), min(viewport.bottom() - pill_h, y))
         pill_rect = QRectF(px, py, pill_w, pill_h)
 
+        is_light = self._theme == GlassTheme.LIGHT
+
         # Subtle elevation shadow
         shadow_rect = pill_rect.adjusted(-1.0, 2.0, 1.0, 4.0)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 120))
+        painter.setBrush(QColor(15, 23, 42, 42) if is_light else QColor(0, 0, 0, 120))
         painter.drawRoundedRect(shadow_rect, 7.0, 7.0)
 
-        # Antigravity Carbon pill body + crisp accent border
+        # Theme-aware pill body + crisp accent border
         border = QColor(accent_color)
-        border.setAlpha(210)
-        painter.setBrush(QColor(24, 25, 28, 240))
+        border.setAlpha(200 if is_light else 210)
+        painter.setBrush(QColor(255, 255, 255, 242) if is_light else QColor(24, 25, 28, 240))
         painter.setPen(QPen(border, 1.2))
         painter.drawRoundedRect(pill_rect, 7.0, 7.0)
 
-        painter.setPen(QColor("#ECEEF2"))
+        painter.setPen(QColor("#15171C") if is_light else QColor("#ECEEF2"))
         painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, text)

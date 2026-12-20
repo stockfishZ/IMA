@@ -29,7 +29,14 @@ Windows 11 Desktop (PySide6 Orb/HUD · Guide Overlay · Privacy Shield · 3-Laye
   1. **Hot Window:** Last 8 text turns + raw images for only the latest 2 screenshots.
   2. **Visual Notes:** Older captures compress into ~60-token structured summaries while raw images stay archived locally.
   3. **Pinned Context + Full-Text Search:** Pin key schematics or docs across app switches and search prior sessions instantly.
-- **Ask-Every-Time Safety (with v2 Low-Risk Auto-Approval):** Captures happen only on summon. In **v2.0.0**, `COPY_TO_CLIPBOARD` (`auto_approve_copy = True`) and allowlisted bare benign `OPEN_APP` targets (`auto_approve_allowlisted_apps = True`: `notepad`, `calc`/`calculator`, `explorer`, `mspaint`/`paint`, `code`/`vscode`) execute without blocking on the Safety Sheet. Pasting text, running shell commands, writing files, opening URLs, and launching non-allowlisted apps still block behind the native approval sheet until you press `Enter`. Privacy Shield blocks password managers, incognito windows, `.env` titles, and fail-closed egress + secret redaction protect your credentials. Press `F12` (or its active fallback hotkey) anytime as an instant hardware kill switch.
+- **Buddy vs. Work Mode & Drive + Background UIA Hands (v2.1):**
+  - **Buddy Mode** (default): conversational Q&A card, spoken voice replies, and Guide Mode screen callouts.
+  - **Work Mode**: silent autonomous `see → act → verify` loop using background UIA-first actuation with pure-`ctypes` `SendInput` fallback (`ima/actions/input_win32.py`). Suppresses the chat card and TTS, displays compact top-center status pills (`Working` / `Done`), and halts after 3 identical no-op actions.
+  - **Cloud Cursor (`design/assets/cursor_blob.svg`):** Branded `#2563EB` cursor glides across the target window with click bounce, expanding ripple, and theme-aware action pill.
+  - **UIPI Elevation Fallback:** When Windows UIPI blocks input to an elevated target (e.g., Task Manager, admin consoles, or higher-integrity windows), IMA never retries blindly—it falls back to read-only amber `GuideOverlay` highlighting and shows `"<app> is elevated — pointing instead"`.
+  - **Continuous Live Mic:** Tap the HUD mic button (or say `"stay listening"` / `"live voice"` / `"hands free"`) to stay in hands-free conversation across turns; stop anytime via the pill mic button, `"I'm done"`, `"stop listening"`, or human takeover.
+  - **`Esc×2` Kill & Human Takeover Guard:** Low-level hooks (`ima/actions/takeover.py`) ignore IMA's `IMA_EVENT_TAG` events, abort immediately on double-tap `Esc` within 1 s, and pause/release inputs + cancel live mic the moment you move the mouse (`3` moves `>3 px` in `0.25 s`), click, or type.
+- **Ask-Every-Time Safety (with v2 / v2.1 Low-Risk Auto-Approval):** Captures happen only on summon. In **v2.0.0**, `COPY_TO_CLIPBOARD` (`auto_approve_copy = True`) and allowlisted bare benign `OPEN_APP` targets (`auto_approve_allowlisted_apps = True`: `notepad`, `calc`/`calculator`, `explorer`, `mspaint`/`paint`, `code`/`vscode`) execute without blocking. In **v2.1.0**, Tier-1 GUI actions (`click`, `double_click`, `right_click`, `move_mouse`, `drag`, `scroll`, `ui_press`, safe navigation hotkeys) also auto-approve by default (`agent_tier1_auto = True`, opt-out available). `type_text`, `ui_set_value`, risky labels (`Send`, `Delete`, `Buy`, `Pay`, etc.), non-navigation hotkeys (`Alt+F4`, `Ctrl+V`, `Enter`), pasting text, shell commands, file writes, URLs, non-allowlisted apps, and terminal targets remain behind the Safety Sheet; admin consoles (`taskmgr.exe`, `regedit.exe`), elevated targets, password fields, and terminal Tier-3 strings stay hard-blocked. Privacy Shield blocks password managers, incognito windows, and `.env` titles, and fail-closed egress + secret redaction protect your credentials. Press `F12` (or its active fallback hotkey) or `Esc×2` anytime as an instant kill switch.
 
 ---
 
@@ -37,6 +44,7 @@ Windows 11 Desktop (PySide6 Orb/HUD · Guide Overlay · Privacy Shield · 3-Laye
 
 | Version | Branch / Tag | Summary |
 | :--- | :--- | :--- |
+| **`v2.1.0`** | [`v2.1`](https://github.com/stockfishZ/IMA/tree/v2.1) | Drive + Background UIA hands, Cloud Cursor (`#2563EB`), Buddy/Work modes, Tier-1 GUI auto default, UIPI GuideOverlay fallback, `Esc×2` + human takeover guard, `ActingLock`, and continuous live mic (`669 passed in 68.36s`; 1 isolated-pass timing jitter on full suite). |
 | **`v2.0.0`** | [`v2`](https://github.com/stockfishZ/IMA/tree/v2) · [`v2.0.0`](https://github.com/stockfishZ/IMA/releases/tag/v2.0.0) | Offline `sherpa-onnx` Whisper INT8 STT, hotkey collision fallbacks, instant local control commands, low-risk auto-approval, parallel `grounding_refine`, and real TTS telemetry (`647 passed in 60.69s`). |
 | **`v1.1.0`** | [`main`](https://github.com/stockfishZ/IMA/tree/main) · [`v1.1.0`](https://github.com/stockfishZ/IMA/releases/tag/v1.1.0) (`706cd17`) | Snapshot adding Chatterbox TTS worker, OpenCode CLI/Zen backend, grounding refinement, and reworked settings dialog (`617 passed`). |
 | **`v1.0.0`** | [`v1.0.0`](https://github.com/stockfishZ/IMA/releases/tag/v1.0.0) (`c2ea03f`) | Baseline IMA v1 (Guide Mode grounding, multi-backend voice/cloud stack, Antigravity UI). |
@@ -119,7 +127,9 @@ If you prefer self-hosting a Vision-Language Model + `faster-whisper` on Colab i
 | `"Hey IMA"` or `Alt+Space` *(fallbacks: `Ctrl+Shift+Space`, `Ctrl+Alt+Space`)* | Summon IMA, capture the focused window (after Privacy Shield), and listen |
 | Click orb (idle / speaking) | Summon IMA, or immediately interrupt speech (`<20 ms` barge-in) |
 | `Enter` / `Esc` | Approve or cancel the active Safety Sheet action |
-| `F12` *(fallbacks: `Ctrl+Shift+F12`, `Ctrl+Alt+Pause`; `KillSwitch` also tries `Ctrl+Alt+F12`)* | Global Kill Switch — aborts speech, streaming generation, and pending actions |
+| `F12` *(fallbacks: `Ctrl+Shift+F12`, `Ctrl+Alt+Pause`; `KillSwitch` also tries `Ctrl+Alt+F12`)* or `Esc×2` | Global Kill Switch — aborts speech, streaming generation, pending actions, and active GUI input |
+| HUD `Buddy`/`Work` pill / Tray menu | Switch between Buddy Mode (chat & guide) and Work Mode (silent autonomous doer) |
+| HUD mic button / pill mic button | Start or stop continuous live mic hands-free voice mode |
 | Pin icon (HUD) | Pin the current screen note across app switches |
 | Tray → **Settings…** | Live backend, Drive sync, voice engine/voice preview, theme, hotkey status, and privacy controls |
 
@@ -136,6 +146,8 @@ If you prefer self-hosting a Vision-Language Model + `faster-whisper` on Colab i
 | `open_settings` | `"open settings"`, `"settings"`, `"show settings"` |
 | `privacy_on` | `"privacy on"`, `"privacy shield on"`, `"enable privacy shield"`, `"shield on"` *(disabling stays UI-only)* |
 | `repeat_answer` | `"say that again"`, `"repeat that answer"`, `"repeat what you said"`, `"read that again"` |
+| `work_mode` / `buddy_mode` | `"work mode"`, `"agent mode"`, `"do mode"`, `"work buddy"`, `"silent mode"` / `"buddy mode"`, `"chat mode"`, `"talk mode"`, `"interactive mode"`, `"guide mode"` |
+| `live_mic_on` / `live_mic_off` | `"stay listening"`, `"live voice"`, `"continuous mode"`, `"keep listening"`, `"hands free"` / `"i'm done"`, `"that's all"`, `"all done"`, `"done listening"`, `"exit voice mode"`, `"goodbye ima"` |
 
 *(Also supported locally: `copy <text>` and allowlisted benign `open <app>` auto-execute under v2 policy; `open <url>`, `list`, `read`, `find`, and `again` route through `ActionPolicy`.)*
 
