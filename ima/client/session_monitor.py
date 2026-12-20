@@ -26,17 +26,25 @@ class HealthCheckClient(Protocol):
     async def check_health(self) -> GatewayHealth: ...
 
 
-def _format_health_error(exc: GatewayError) -> tuple[str, int | None]:
+def _format_health_error(exc: GatewayError, *, is_cloud: bool = False) -> tuple[str, int | None]:
     """Turn a raw gateway exception into an actionable short status message and HTTP code."""
     if isinstance(exc, GatewayAuthError):
+        if is_cloud:
+            return ("Invalid API key (HTTP 401/403) — check your API key in Settings", 401)
         return ("Invalid Bearer token (HTTP 401/403) — click Sync Now or check Colab Cell 8", 401)
     if isinstance(exc, GatewayUnavailableError):
         code = exc.status_code
         if code in (530, 502, 503, 504):
+            if is_cloud:
+                return (f"Cloud API error (HTTP {code}) — try again shortly", code)
             return (f"Colab tunnel expired (HTTP {code}) — press Ctrl+F9 (Run all) in Colab", code)
         if exc.kind == "timeout":
+            if is_cloud:
+                return ("Cloud API timed out — check internet or try again", code)
             return ("Health check timed out — Colab may still be starting up", code)
         if exc.kind == "unreachable":
+            if is_cloud:
+                return ("Cloud API unreachable — check internet, URL, and API key", code)
             return ("Colab tunnel unreachable — check internet or press Ctrl+F9 in Colab", code)
         return (str(exc), code)
     return (str(exc), None)
@@ -115,9 +123,9 @@ class SessionMonitor:
         if self.last_health is not None:
             return "cloud" in (self.last_health.gpu or "").lower()
         if self._client is not None:
-            if getattr(self._client, "api_mode", None) == "openai_compatible":
+            if getattr(self._client, "api_mode", None) in ("openai_compatible", "opencode_cli"):
                 return True
-            if type(self._client).__name__ == "GeminiClient":
+            if type(self._client).__name__ in ("GeminiClient", "OpenCodeClient"):
                 return True
         return False
 
@@ -149,7 +157,9 @@ class SessionMonitor:
         except GatewayError as exc:
             self.connected = False
             self.last_health = None
-            self.last_error, self.last_error_code = _format_health_error(exc)
+            self.last_error, self.last_error_code = _format_health_error(
+                exc, is_cloud=self._is_cloud_direct_backend()
+            )
             if self._on_health is not None:
                 self._on_health(False, None)
             return False

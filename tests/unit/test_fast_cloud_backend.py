@@ -825,3 +825,123 @@ async def test_controller_element_id_and_inspect_region_flow(
         assert abs(anns[0].h - 31.2) < 1e-6
     finally:
         await controller.aclose()
+
+
+async def test_opencode_and_deepseek_hosts_autodetect_and_stt_fallback(
+    qtbot,
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+    s_oc = _make_settings(tmp_path, gateway_url="https://opencode.ai/zen/v1", backend_mode="auto")
+    assert s_oc.effective_backend_mode() == "openai_compatible"
+
+    s_ds = _make_settings(tmp_path, gateway_url="https://api.deepseek.com/v1", backend_mode="auto")
+    assert s_ds.effective_backend_mode() == "openai_compatible"
+
+    # Active OpenAI-compatible client returns HTTP 404 on /audio/transcriptions -> falls back to Gemini STT
+    from ima.client.gateway_client import GatewayUnavailableError
+
+    class NoSttClient:
+        api_mode = "openai_compatible"
+
+        def abort(self) -> None:
+            pass
+
+        async def transcribe(self, wav_bytes: bytes, prompt: str = "", language: str = "en") -> str:
+            raise GatewayUnavailableError("HTTP 404", kind="http_error", status_code=404)
+
+        async def close(self) -> None:
+            pass
+
+        async def aclose(self) -> None:
+            pass
+
+    seen_stt: list[str] = []
+
+    class FakeGeminiStt:
+        def __init__(self, api_key: str, **kwargs) -> None:
+            seen_stt.append(api_key)
+
+        async def transcribe(self, wav_bytes: bytes, prompt: str = "", language: str = "en") -> str:
+            return "Show me R1"
+
+        async def close(self) -> None:
+            seen_stt.append("closed")
+
+    import ima.main as main_mod
+
+    monkeypatch.setattr(main_mod, "GeminiClient", FakeGeminiStt)
+
+    controller, _, _ = _make_controller(
+        qtbot,
+        tmp_path,
+        settings_overrides={
+            "backend_mode": "openai_compatible",
+            "gateway_url": "https://opencode.ai/zen/v1",
+            "gateway_token": "oc-test-token",
+            "vlm_model": "deepseek-v4.1-flash-free",
+            "gemini_api_key": FAKE_GEMINI_KEY,
+            "local_only_privacy": False,
+        },
+        gateway_client=NoSttClient(),
+    )
+    try:
+        text = await controller._transcribe_voice(b"RIFFfake")
+        assert text == "Show me R1"
+        assert seen_stt == [FAKE_GEMINI_KEY, "closed"]
+
+        # Strict local-only privacy MUST block cloud STT fallback
+        seen_stt.clear()
+        controller.settings.local_only_privacy = True
+        with pytest.raises(GatewayUnavailableError):
+            await controller._transcribe_voice(b"RIFFfake")
+        assert seen_stt == []
+
+        # Non-Colab mode must never leak Linux Colab Drive sync path hints
+        controller.settings.backend_mode = "openai_compatible"
+        controller.settings.gateway_sync_file = "/content/drive/MyDrive/IMA/gateway_endpoint.json"
+        assert controller._sync_file_diagnostic_hint() == ""
+
+        # sync_gateway_from_drive_now runs cleanly and returns a bool
+        sync_res = controller.sync_gateway_from_drive_now()
+        assert isinstance(sync_res, bool)
+    finally:
+        await controller.aclose()
+
+
+def test_resolve_opencode_auth_key_and_gateway_token(tmp_path: Path, monkeypatch) -> None:
+    from ima.config import resolve_opencode_auth_key
+
+    for env_var in ("OPENCODE_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY", "GROQ_API_KEY"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    auth_file = tmp_path / "auth.json"
+    auth_file.write_text(
+        json.dumps(
+            {
+                "opencode": {"type": "api", "key": "oc-from-auth-json"},
+                "deepseek": {"type": "api", "key": "ds-from-auth-json"},
+                "openrouter": {"type": "api", "key": "or-from-auth-json"},
+                "google": {"type": "oauth", "access": "should-be-ignored"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert resolve_opencode_auth_key("deepseek", auth_path=auth_file) == "ds-from-auth-json"
+    assert resolve_opencode_auth_key("openrouter", auth_path=auth_file) == "or-from-auth-json"
+    assert resolve_opencode_auth_key("google", auth_path=auth_file) == ""  # oauth != api
+    assert resolve_opencode_auth_key("missing", auth_path=auth_file) == ""
+
+    s_ds = _make_settings(tmp_path, gateway_url="https://api.deepseek.com/v1", gateway_token="")
+    assert s_ds.resolve_gateway_token(auth_path=auth_file) == "ds-from-auth-json"
+
+    s_oc = _make_settings(tmp_path, gateway_url="https://opencode.ai/zen/v1", gateway_token="")
+    assert s_oc.resolve_gateway_token(auth_path=auth_file) == "oc-from-auth-json"
+
+    # Explicit token always wins over auth.json
+    s_explicit = _make_settings(tmp_path, gateway_url="https://api.deepseek.com/v1", gateway_token="explicit-tok")
+    assert s_explicit.resolve_gateway_token(auth_path=auth_file) == "explicit-tok"

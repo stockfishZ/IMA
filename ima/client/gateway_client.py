@@ -150,7 +150,8 @@ class GatewayClient:
         self._health_cache_at: float = 0.0
 
         self.base_url = validate_gateway_url(settings.gateway_url)
-        token = (settings.gateway_token or "").strip()
+        resolver = getattr(settings, "resolve_gateway_token", None)
+        token = (resolver() if callable(resolver) else (settings.gateway_token or "")).strip()
         if not token:
             raise GatewayConfigError("Gateway Bearer token must not be empty")
         self._token = token

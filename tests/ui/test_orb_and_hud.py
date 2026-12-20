@@ -356,6 +356,112 @@ def test_settings_dialog_voice_picker_and_tray_settings_label(qtbot) -> None:
         tray.cleanup()
 
 
+def test_settings_dialog_opencode_zen_preset_fills_endpoint_and_free_vision_model(qtbot) -> None:
+    settings = ImaSettings()
+    tray = TrayController(settings=settings)
+    qtbot.addWidget(tray.settings_dialog)
+    try:
+        dlg = tray.open_settings_dialog()
+        assert dlg.vlm_model_combo.findText("deepseek-v4.1-flash-free") >= 0
+        assert dlg.vlm_model_combo.findText("nemotron-3.5-super-vl-free") >= 0
+        assert dlg.vlm_model_combo.findText("mimo-v2.6-flash-free") >= 0
+
+        qtbot.mouseClick(dlg.opencode_preset_btn, Qt.MouseButton.LeftButton)
+        assert dlg.backend_mode_combo.currentData() == "opencode_cli"
+        assert dlg.opencode_model_combo.currentText() == "opencode/deepseek-v4.1-flash-free"
+        assert dlg._opencode_group.isVisible()
+        assert not dlg._gateway_group.isVisible()
+        assert not dlg._colab_group.isVisible()
+
+        dlg.opencode_model_combo.setCurrentText("opencode/nemotron-3.5-super-vl-free")
+        with qtbot.waitSignal(tray.settings_updated, timeout=1000):
+            qtbot.mouseClick(dlg.save_btn, Qt.MouseButton.LeftButton)
+        assert settings.backend_mode == "opencode_cli"
+        assert settings.opencode_model == "opencode/nemotron-3.5-super-vl-free"
+    finally:
+        tray.cleanup()
+
+
+def test_settings_dialog_clamps_to_screen_and_auto_fixes_stale_colab_url(qtbot) -> None:
+    settings = ImaSettings(
+        backend_mode="openai_compatible",
+        gateway_url="https://old-tunnel.trycloudflare.com",
+        vlm_model="Qwen/Qwen2.5-VL-7B-Instruct",
+    )
+    tray = TrayController(settings=settings)
+    qtbot.addWidget(tray.settings_dialog)
+    try:
+        dlg = tray.open_settings_dialog()
+        dlg.set_diagnostic("Line " * 120)
+        assert dlg.height() <= 620
+        assert dlg.close_btn.isVisible()
+        assert dlg.save_btn.isVisible()
+        assert dlg.header_close_btn.isVisible()
+
+        # Selecting an OpenCode free vision model replaces stale trycloudflare URL
+        dlg.url_input.setText("https://old-tunnel.trycloudflare.com")
+        dlg.vlm_model_combo.setCurrentText("deepseek-v4.1-flash-free")
+        assert dlg.url_input.text() == "https://opencode.ai/zen/v1"
+        assert dlg.backend_mode_combo.currentData() == "openai_compatible"
+        assert not dlg._colab_group.isVisible()
+
+        # Top-right header X button closes cleanly
+        qtbot.mouseClick(dlg.header_close_btn, Qt.MouseButton.LeftButton)
+        assert not dlg.isVisible()
+    finally:
+        tray.cleanup()
+
+
+def test_settings_dialog_blocks_wheel_on_dropdowns_and_prevents_clipping(qtbot) -> None:
+    from PySide6.QtCore import QPointF
+    from PySide6.QtGui import QWheelEvent
+    from ima.ui.tray_settings import _NoWheelComboBox
+
+    settings = ImaSettings(backend_mode="openai_compatible", gateway_url="https://opencode.ai/zen/v1")
+    tray = TrayController(settings=settings)
+    qtbot.addWidget(tray.settings_dialog)
+    try:
+        dlg = tray.open_settings_dialog()
+        qtbot.wait(20)
+
+        # Clean single-ampersand/concise Voice label (no literal &&)
+        assert dlg._voice_caption.text() == "Voice"
+        assert "&&" not in dlg._voice_caption.text()
+
+        # All 4 dropdowns ignore scroll wheel events so scrolling the panel never mutates options
+        combos = (
+            dlg.backend_mode_combo,
+            dlg.vlm_model_combo,
+            dlg.tts_provider_combo,
+            dlg.pocket_voice_combo,
+        )
+        for combo in combos:
+            assert isinstance(combo, _NoWheelComboBox)
+            before = combo.currentIndex()
+            ev = QWheelEvent(
+                QPointF(10, 10),
+                QPointF(10, 10),
+                QPoint(0, 0),
+                QPoint(0, -120),
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            combo.wheelEvent(ev)
+            assert not ev.isAccepted()
+            assert combo.currentIndex() == before
+
+        # Right-side controls must fit cleanly inside the scroll viewport width (no clipping)
+        vp_w = dlg._scroll_area.viewport().width()
+        for btn in (dlg.opencode_preset_btn, dlg.preview_voice_btn, dlg.light_btn, dlg.token_toggle_btn):
+            if btn.isVisible():
+                right_edge = btn.mapTo(dlg._scroll_body, QPoint(btn.width(), 0)).x()
+                assert right_edge <= vp_w, f"{btn.text() or btn.toolTip()} clipped: {right_edge} > {vp_w}"
+    finally:
+        tray.cleanup()
+
+
 def test_hud_renders_fenced_code_inline_code_and_followup_prompt(qtbot) -> None:
     hud = HudWindow(theme=GlassTheme.DARK)
     qtbot.addWidget(hud)

@@ -4,25 +4,27 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QFont, QIcon, QKeyEvent, QMouseEvent, QPainter
+from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDialog,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
 
-from ima.config import ImaSettings, is_windows_autostart_enabled
+from ima.config import ImaSettings, is_windows_autostart_enabled, resolve_opencode_auth_key
 from ima.models import GlassTheme, MascotExpression
 from ima.ui.mascot_assets import (
     ELECTRIC_CYAN,
@@ -36,6 +38,7 @@ from ima.ui.mascot_assets import (
     primary_btn_qss,
     render_mascot_pixmap,
     render_svg_icon,
+    screen_work_area,
     secondary_btn_qss,
     ui_font,
 )
@@ -52,9 +55,16 @@ _ICON_EYE_CLOSED = (
 
 BACKEND_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Auto (Gemini Cloud if key found, else Colab)", "auto"),
+    ("OpenCode Local (Free Vision — Zero API Key)", "opencode_cli"),
     ("Gemini Cloud (Fastest - Zero GPU)", "gemini"),
-    ("OpenAI-Compatible Cloud (Groq / OpenRouter)", "openai_compatible"),
+    ("OpenAI-Compatible (OpenCode Zen / DeepSeek / Groq)", "openai_compatible"),
     ("Google Colab Gateway", "colab"),
+)
+
+OPENCODE_FREE_VISION_MODELS: tuple[str, ...] = (
+    "deepseek-v4.1-flash-free",
+    "nemotron-3.5-super-vl-free",
+    "mimo-v2.6-flash-free",
 )
 
 
@@ -75,6 +85,49 @@ def format_sync_path_diagnostic(raw_path: str) -> str:
             "with Google Drive for Desktop running (or switch AI Backend to Gemini Cloud for zero-setup instant speed)."
         )
     return "Drive sync JSON not found yet"
+
+
+class _WidthLockedScrollArea(QScrollArea):
+    """QScrollArea that locks its inner widget width to the viewport so nothing clips horizontally."""
+
+    def resizeEvent(self, event) -> None:  # noqa: ANN001
+        super().resizeEvent(event)
+        inner = self.widget()
+        if inner is not None:
+            vp_w = self.viewport().width()
+            if vp_w > 0:
+                inner.setMaximumWidth(vp_w)
+
+
+class _NoWheelComboBox(QComboBox):
+    """QComboBox that ignores scroll-wheel events and paints a crisp chevron arrow."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._chevron_color = "#94A3B8"
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumWidth(0)
+
+    def set_chevron_color(self, color: str) -> None:
+        self._chevron_color = color
+        self.update()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        event.ignore()
+
+    def paintEvent(self, event) -> None:  # noqa: ANN001
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        pen = QPen(QColor(self._chevron_color), 1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        cx = self.width() - 14.0
+        cy = self.height() / 2.0
+        painter.drawLine(QPointF(cx - 4.0, cy - 2.0), QPointF(cx, cy + 2.0))
+        painter.drawLine(QPointF(cx, cy + 2.0), QPointF(cx + 4.0, cy - 2.0))
+        painter.end()
 
 
 class SettingsDialog(QDialog):
@@ -113,7 +166,7 @@ class SettingsDialog(QDialog):
             | Qt.WindowType.WindowStaysOnTopHint
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setFixedWidth(440)
+        self.setFixedWidth(496)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(
@@ -135,7 +188,7 @@ class SettingsDialog(QDialog):
 
         title_col = QVBoxLayout()
         title_col.setSpacing(4)
-        self.heading_label = QLabel("Colab Pro Gateway", self)
+        self.heading_label = QLabel("IMA Settings", self)
         self.heading_label.setFont(ui_font(13, QFont.Weight.Bold))
         title_col.addWidget(self.heading_label)
 
@@ -154,29 +207,79 @@ class SettingsDialog(QDialog):
         self.status_label.setFont(ui_font(9, QFont.Weight.Bold))
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         head.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.header_close_btn = QPushButton("✕", self)
+        self.header_close_btn.setFixedSize(28, 28)
+        self.header_close_btn.setFont(ui_font(10, QFont.Weight.Bold))
+        self.header_close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header_close_btn.setToolTip("Close (Esc)")
+        self.header_close_btn.setAccessibleName("Close Settings")
+        self.header_close_btn.clicked.connect(self.hide)
+        head.addWidget(self.header_close_btn, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(head)
 
-        self.diagnostic_label = QLabel("", self)
+        # Scrollable middle body so Close & Save buttons are ALWAYS pinned on-screen
+        self._scroll_area = _WidthLockedScrollArea(self)
+        self._scroll_area.setWidgetResizable(True)
+        self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        self._scroll_body = QWidget(self._scroll_area)
+        body_layout = QVBoxLayout(self._scroll_body)
+        body_layout.setContentsMargins(0, 0, 12, 0)
+        body_layout.setSpacing(12)
+
+        self.diagnostic_label = QLabel("", self._scroll_body)
         self.diagnostic_label.setWordWrap(True)
         self.diagnostic_label.setFont(ui_font(9, QFont.Weight.Medium))
         self.diagnostic_label.setContentsMargins(10, 7, 10, 7)
         self.diagnostic_label.setVisible(False)
-        root.addWidget(self.diagnostic_label)
+        body_layout.addWidget(self.diagnostic_label)
 
-        # AI Backend + Gateway URL + Bearer Token (with show/hide toggle)
+        # AI Backend + scoped field groups
         fields_col = QVBoxLayout()
         fields_col.setSpacing(8)
 
-        self._backend_caption = QLabel("AI Backend", self)
+        self._backend_caption = QLabel("AI Backend", self._scroll_body)
         self._backend_caption.setFont(ui_font(9, QFont.Weight.Bold))
         fields_col.addWidget(self._backend_caption)
 
-        self.backend_mode_combo = QComboBox(self)
+        self.backend_mode_combo = _NoWheelComboBox(self._scroll_body)
         self.backend_mode_combo.setFont(ui_font(10))
         for label, value in BACKEND_MODE_OPTIONS:
             self.backend_mode_combo.addItem(label, value)
         self.backend_mode_combo.currentIndexChanged.connect(self._on_backend_mode_changed)
         fields_col.addWidget(self.backend_mode_combo)
+
+        # OpenCode Local CLI group (zero API key!)
+        self._opencode_group = QWidget(self._scroll_body)
+        opencode_group_layout = QVBoxLayout(self._opencode_group)
+        opencode_group_layout.setContentsMargins(0, 0, 0, 0)
+        opencode_group_layout.setSpacing(6)
+
+        self._opencode_model_caption = QLabel("OpenCode Free Model", self._opencode_group)
+        self._opencode_model_caption.setWordWrap(True)
+        self._opencode_model_caption.setFont(ui_font(9, QFont.Weight.Bold))
+        opencode_group_layout.addWidget(self._opencode_model_caption)
+
+        self.opencode_model_combo = _NoWheelComboBox(self._opencode_group)
+        self.opencode_model_combo.setEditable(True)
+        self.opencode_model_combo.setMinimumHeight(34)
+        self.opencode_model_combo.setFont(ui_font(10))
+        for m_id in OPENCODE_FREE_VISION_MODELS:
+            self.opencode_model_combo.addItem(f"opencode/{m_id}")
+        self.opencode_model_combo.setToolTip(
+            "Uses your installed OpenCode CLI directly — zero API key required"
+        )
+        opencode_group_layout.addWidget(self.opencode_model_combo)
+        fields_col.addWidget(self._opencode_group)
+
+        # Gemini group
+        self._gemini_group = QWidget(self._scroll_body)
+        gemini_group_layout = QVBoxLayout(self._gemini_group)
+        gemini_group_layout.setContentsMargins(0, 0, 0, 0)
+        gemini_group_layout.setSpacing(6)
 
         gemini_row = QHBoxLayout()
         gemini_row.setContentsMargins(0, 0, 0, 0)
@@ -184,11 +287,11 @@ class SettingsDialog(QDialog):
 
         gemini_model_col = QVBoxLayout()
         gemini_model_col.setSpacing(4)
-        self._gemini_model_caption = QLabel("Gemini Model", self)
+        self._gemini_model_caption = QLabel("Gemini Model", self._gemini_group)
         self._gemini_model_caption.setFont(ui_font(9, QFont.Weight.Bold))
         gemini_model_col.addWidget(self._gemini_model_caption)
 
-        self.gemini_model_input = QLineEdit(settings.gemini_model, self)
+        self.gemini_model_input = QLineEdit(settings.gemini_model, self._gemini_group)
         self.gemini_model_input.setFont(ui_font(10))
         self.gemini_model_input.setPlaceholderText("gemini-3.5-flash-lite")
         self.gemini_model_input.returnPressed.connect(self._on_save)
@@ -197,7 +300,7 @@ class SettingsDialog(QDialog):
 
         gemini_key_col = QVBoxLayout()
         gemini_key_col.setSpacing(4)
-        self._gemini_key_caption = QLabel("Gemini API Key", self)
+        self._gemini_key_caption = QLabel("Gemini API Key", self._gemini_group)
         self._gemini_key_caption.setFont(ui_font(9, QFont.Weight.Bold))
         gemini_key_col.addWidget(self._gemini_key_caption)
 
@@ -205,13 +308,13 @@ class SettingsDialog(QDialog):
         gemini_key_input_row.setContentsMargins(0, 0, 0, 0)
         gemini_key_input_row.setSpacing(6)
 
-        self.gemini_key_input = QLineEdit(settings.gemini_api_key, self)
+        self.gemini_key_input = QLineEdit(settings.gemini_api_key, self._gemini_group)
         self.gemini_key_input.setFont(ui_font(10))
         self.gemini_key_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.gemini_key_input.returnPressed.connect(self._on_save)
         gemini_key_input_row.addWidget(self.gemini_key_input, 1)
 
-        self.gemini_key_toggle_btn = QPushButton(self)
+        self.gemini_key_toggle_btn = QPushButton(self._gemini_group)
         self.gemini_key_toggle_btn.setCheckable(True)
         self.gemini_key_toggle_btn.setFixedSize(36, 36)
         self.gemini_key_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -222,34 +325,43 @@ class SettingsDialog(QDialog):
 
         gemini_key_col.addLayout(gemini_key_input_row)
         gemini_row.addLayout(gemini_key_col, 1)
-        fields_col.addLayout(gemini_row)
+        gemini_group_layout.addLayout(gemini_row)
+        fields_col.addWidget(self._gemini_group)
 
-        self._url_caption = QLabel("Gateway URL", self)
+        # Gateway / OpenAI-Compatible group
+        self._gateway_group = QWidget(self._scroll_body)
+        gateway_group_layout = QVBoxLayout(self._gateway_group)
+        gateway_group_layout.setContentsMargins(0, 0, 0, 0)
+        gateway_group_layout.setSpacing(8)
+
+        self._url_caption = QLabel("Gateway URL", self._gateway_group)
         self._url_caption.setFont(ui_font(9, QFont.Weight.Bold))
-        fields_col.addWidget(self._url_caption)
+        gateway_group_layout.addWidget(self._url_caption)
 
-        self.url_input = QLineEdit(settings.gateway_url, self)
+        self.url_input = QLineEdit(settings.gateway_url, self._gateway_group)
+        self.url_input.setMinimumWidth(0)
         self.url_input.setFont(ui_font(10))
         self.url_input.setPlaceholderText("https://<tunnel>.trycloudflare.com")
         self.url_input.returnPressed.connect(self._on_save)
-        fields_col.addWidget(self.url_input)
+        gateway_group_layout.addWidget(self.url_input)
 
-        self._token_caption = QLabel("Bearer Token", self)
+        self._token_caption = QLabel("Bearer Token", self._gateway_group)
         self._token_caption.setFont(ui_font(9, QFont.Weight.Bold))
-        fields_col.addWidget(self._token_caption)
+        gateway_group_layout.addWidget(self._token_caption)
 
         token_row = QHBoxLayout()
         token_row.setContentsMargins(0, 0, 0, 0)
         token_row.setSpacing(8)
 
-        self.token_input = QLineEdit(settings.gateway_token, self)
+        self.token_input = QLineEdit(settings.gateway_token, self._gateway_group)
+        self.token_input.setMinimumWidth(0)
         self.token_input.setFont(ui_font(10))
         self.token_input.setPlaceholderText("256-bit Bearer Token")
         self.token_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.token_input.returnPressed.connect(self._on_save)
         token_row.addWidget(self.token_input, 1)
 
-        self.token_toggle_btn = QPushButton(self)
+        self.token_toggle_btn = QPushButton(self._gateway_group)
         self.token_toggle_btn.setCheckable(True)
         self.token_toggle_btn.setFixedSize(36, 36)
         self.token_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -257,61 +369,139 @@ class SettingsDialog(QDialog):
         self.token_toggle_btn.setAccessibleName("Toggle bearer token visibility")
         self.token_toggle_btn.clicked.connect(self._toggle_token_visibility)
         token_row.addWidget(self.token_toggle_btn)
-        fields_col.addLayout(token_row)
+        gateway_group_layout.addLayout(token_row)
 
-        self._notebook_caption = QLabel("Colab Notebook URL (optional)", self)
+        self._vlm_model_caption = QLabel("Model ID", self._gateway_group)
+        self._vlm_model_caption.setWordWrap(True)
+        self._vlm_model_caption.setFont(ui_font(9, QFont.Weight.Bold))
+        gateway_group_layout.addWidget(self._vlm_model_caption)
+
+        vlm_row = QHBoxLayout()
+        vlm_row.setContentsMargins(0, 0, 0, 0)
+        vlm_row.setSpacing(8)
+
+        self.vlm_model_combo = _NoWheelComboBox(self._gateway_group)
+        self.vlm_model_combo.setEditable(True)
+        self.vlm_model_combo.setMinimumHeight(34)
+        self.vlm_model_combo.setFont(ui_font(10))
+        for m_id in (*OPENCODE_FREE_VISION_MODELS, "Qwen/Qwen2.5-VL-7B-Instruct"):
+            self.vlm_model_combo.addItem(m_id)
+        self.vlm_model_combo.setToolTip(
+            "Model ID for OpenCode Zen, DeepSeek, Groq, OpenRouter, Ollama, or Colab"
+        )
+        self.vlm_model_combo.currentTextChanged.connect(self._on_vlm_model_changed)
+        vlm_row.addWidget(self.vlm_model_combo, 1)
+
+        self.opencode_preset_btn = QPushButton("OpenCode Zen", self._gateway_group)
+        self.opencode_preset_btn.setMinimumHeight(34)
+        self.opencode_preset_btn.setFont(ui_font(9, QFont.Weight.DemiBold))
+        self.opencode_preset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.opencode_preset_btn.setToolTip(
+            "Fill OpenCode Zen free vision endpoint (https://opencode.ai/zen/v1)"
+        )
+        self.opencode_preset_btn.clicked.connect(self._apply_opencode_zen_preset)
+        vlm_row.addWidget(self.opencode_preset_btn)
+        gateway_group_layout.addLayout(vlm_row)
+        fields_col.addWidget(self._gateway_group)
+
+        # Colab-only group
+        self._colab_group = QWidget(self._scroll_body)
+        colab_group_layout = QVBoxLayout(self._colab_group)
+        colab_group_layout.setContentsMargins(0, 0, 0, 0)
+        colab_group_layout.setSpacing(8)
+
+        self._notebook_caption = QLabel("Colab Notebook URL", self._colab_group)
+        self._notebook_caption.setWordWrap(True)
         self._notebook_caption.setFont(ui_font(9, QFont.Weight.Bold))
-        fields_col.addWidget(self._notebook_caption)
+        colab_group_layout.addWidget(self._notebook_caption)
 
-        self.notebook_input = QLineEdit(settings.colab_notebook_url, self)
+        self.notebook_input = QLineEdit(settings.colab_notebook_url, self._colab_group)
+        self.notebook_input.setMinimumWidth(0)
         self.notebook_input.setFont(ui_font(10))
         self.notebook_input.setPlaceholderText("https://colab.research.google.com/drive/...")
         self.notebook_input.returnPressed.connect(self._on_save)
-        fields_col.addWidget(self.notebook_input)
+        colab_group_layout.addWidget(self.notebook_input)
 
-        self._sync_caption = QLabel("Drive Auto-Sync JSON (optional)", self)
+        self._sync_caption = QLabel("Drive Auto-Sync JSON", self._colab_group)
+        self._sync_caption.setWordWrap(True)
         self._sync_caption.setFont(ui_font(9, QFont.Weight.Bold))
-        fields_col.addWidget(self._sync_caption)
+        colab_group_layout.addWidget(self._sync_caption)
 
         sync_row = QHBoxLayout()
         sync_row.setContentsMargins(0, 0, 0, 0)
         sync_row.setSpacing(8)
 
-        self.sync_file_input = QLineEdit(settings.gateway_sync_file, self)
+        self.sync_file_input = QLineEdit(settings.gateway_sync_file, self._colab_group)
+        self.sync_file_input.setMinimumWidth(0)
         self.sync_file_input.setFont(ui_font(10))
         self.sync_file_input.setPlaceholderText(r"G:\My Drive\IMA\gateway_endpoint.json")
         self.sync_file_input.returnPressed.connect(self._on_save)
         sync_row.addWidget(self.sync_file_input, 1)
 
-        self.sync_now_btn = QPushButton("Sync Now", self)
+        self.sync_now_btn = QPushButton("Sync Now", self._colab_group)
         self.sync_now_btn.setMinimumHeight(36)
         self.sync_now_btn.setFont(ui_font(9, QFont.Weight.DemiBold))
         self.sync_now_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.sync_now_btn.setToolTip("Read the Drive Auto-Sync JSON right now and reconnect")
         self.sync_now_btn.clicked.connect(self._on_sync_now)
         sync_row.addWidget(self.sync_now_btn)
-        fields_col.addLayout(sync_row)
+        colab_group_layout.addLayout(sync_row)
+        fields_col.addWidget(self._colab_group)
 
-        self._voice_caption = QLabel("Voice Engine && Pocket Voice", self)
+        self._voice_caption = QLabel("Voice", self._scroll_body)
+        self._voice_caption.setWordWrap(True)
         self._voice_caption.setFont(ui_font(9, QFont.Weight.Bold))
         fields_col.addWidget(self._voice_caption)
 
-        self.tts_provider_combo = QComboBox(self)
+        self.tts_provider_combo = _NoWheelComboBox(self._scroll_body)
         self.tts_provider_combo.setMinimumHeight(34)
         self.tts_provider_combo.setFont(ui_font(10))
         self.tts_provider_combo.addItem("Auto (Pocket TTS → Kokoro)", "auto")
         self.tts_provider_combo.addItem("Pocket TTS (CPU)", "pocket")
         self.tts_provider_combo.addItem("Kokoro (CPU)", "kokoro")
+        self.tts_provider_combo.addItem("Chatterbox (Local)", "chatterbox")
         self.tts_provider_combo.addItem("Edge TTS (Free Cloud)", "edge")
         self.tts_provider_combo.addItem("Gemini TTS (API Key)", "gemini")
         self.tts_provider_combo.addItem("Local Only (Offline)", "local")
+        self.tts_provider_combo.currentIndexChanged.connect(self._on_tts_provider_changed)
         fields_col.addWidget(self.tts_provider_combo)
+
+        self._chatterbox_group = QWidget(self._scroll_body)
+        cb_layout = QVBoxLayout(self._chatterbox_group)
+        cb_layout.setContentsMargins(0, 2, 0, 2)
+        cb_layout.setSpacing(6)
+
+        self.chatterbox_variant_combo = _NoWheelComboBox(self._chatterbox_group)
+        self.chatterbox_variant_combo.setMinimumHeight(34)
+        self.chatterbox_variant_combo.setFont(ui_font(10))
+        self.chatterbox_variant_combo.addItem("Turbo (350M)", "turbo")
+        self.chatterbox_variant_combo.addItem("Standard (500M)", "standard")
+        self.chatterbox_variant_combo.setToolTip("Select Chatterbox model variant")
+        cb_layout.addWidget(self.chatterbox_variant_combo)
+
+        cb_prompt_row = QHBoxLayout()
+        cb_prompt_row.setContentsMargins(0, 0, 0, 0)
+        cb_prompt_row.setSpacing(8)
+        self.chatterbox_prompt_input = QLineEdit(self._chatterbox_group)
+        self.chatterbox_prompt_input.setMinimumHeight(34)
+        self.chatterbox_prompt_input.setFont(ui_font(10))
+        self.chatterbox_prompt_input.setPlaceholderText("Optional reference WAV (5-10s) for cloning")
+        cb_prompt_row.addWidget(self.chatterbox_prompt_input, 1)
+
+        self.chatterbox_browse_btn = QPushButton("Browse...", self._chatterbox_group)
+        self.chatterbox_browse_btn.setMinimumHeight(34)
+        self.chatterbox_browse_btn.setFont(ui_font(9, QFont.Weight.DemiBold))
+        self.chatterbox_browse_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chatterbox_browse_btn.clicked.connect(self._on_browse_chatterbox_prompt)
+        cb_prompt_row.addWidget(self.chatterbox_browse_btn)
+        cb_layout.addLayout(cb_prompt_row)
+        fields_col.addWidget(self._chatterbox_group)
 
         voice_row = QHBoxLayout()
         voice_row.setContentsMargins(0, 0, 0, 0)
         voice_row.setSpacing(8)
 
-        self.pocket_voice_combo = QComboBox(self)
+        self.pocket_voice_combo = _NoWheelComboBox(self._scroll_body)
         self.pocket_voice_combo.setEditable(False)
         self.pocket_voice_combo.setMinimumHeight(34)
         self.pocket_voice_combo.setFont(ui_font(10))
@@ -329,7 +519,23 @@ class SettingsDialog(QDialog):
         self.pocket_voice_combo.setToolTip("Select Pocket TTS voice")
         voice_row.addWidget(self.pocket_voice_combo, 1)
 
-        self.preview_voice_btn = QPushButton("Preview", self)
+        self.edge_voice_combo = _NoWheelComboBox(self._scroll_body)
+        self.edge_voice_combo.setEditable(False)
+        self.edge_voice_combo.setMinimumHeight(34)
+        self.edge_voice_combo.setFont(ui_font(10))
+        for label, voice_id in (
+            ("Ava (Warm, Multilingual)", "en-US-AvaMultilingualNeural"),
+            ("Emma (Expressive, Multilingual)", "en-US-EmmaMultilingualNeural"),
+            ("Aria (Clear, Conversational)", "en-US-AriaNeural"),
+            ("Jenny (Friendly)", "en-US-JennyNeural"),
+            ("Andrew (Warm Male, Multilingual)", "en-US-AndrewMultilingualNeural"),
+            ("Brian (Natural Male, Multilingual)", "en-US-BrianMultilingualNeural"),
+        ):
+            self.edge_voice_combo.addItem(label, voice_id)
+        self.edge_voice_combo.setToolTip("Select Edge Neural TTS voice")
+        voice_row.addWidget(self.edge_voice_combo, 1)
+
+        self.preview_voice_btn = QPushButton("Preview", self._scroll_body)
         self.preview_voice_btn.setMinimumHeight(34)
         self.preview_voice_btn.setFont(ui_font(9, QFont.Weight.DemiBold))
         self.preview_voice_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -337,17 +543,17 @@ class SettingsDialog(QDialog):
         self.preview_voice_btn.clicked.connect(self._on_preview_voice)
         voice_row.addWidget(self.preview_voice_btn)
         fields_col.addLayout(voice_row)
-        root.addLayout(fields_col)
+        body_layout.addLayout(fields_col)
 
         # Appearance row with Dark / Light segmented pill toggle
         theme_row = QHBoxLayout()
         theme_row.setSpacing(10)
-        self.theme_hint = QLabel("Appearance", self)
+        self.theme_hint = QLabel("Appearance", self._scroll_body)
         self.theme_hint.setFont(ui_font(10, QFont.Weight.DemiBold))
         theme_row.addWidget(self.theme_hint)
         theme_row.addStretch(1)
 
-        self._theme_segment = QFrame(self)
+        self._theme_segment = QFrame(self._scroll_body)
         self._theme_segment.setObjectName("themeSegment")
         seg_layout = QHBoxLayout(self._theme_segment)
         seg_layout.setContentsMargins(0, 0, 0, 0)
@@ -368,34 +574,38 @@ class SettingsDialog(QDialog):
         seg_layout.addWidget(self.dark_btn)
         seg_layout.addWidget(self.light_btn)
         theme_row.addWidget(self._theme_segment)
-        root.addLayout(theme_row)
+        body_layout.addLayout(theme_row)
 
         # Feature & Privacy Checkboxes
         checks_col = QVBoxLayout()
         checks_col.setContentsMargins(0, 2, 0, 2)
         checks_col.setSpacing(6)
 
-        self.guide_overlay_cb = QCheckBox("Guide Mode screen annotations", self)
+        self.guide_overlay_cb = QCheckBox("Guide Mode annotations", self._scroll_body)
         self.guide_overlay_cb.setFont(ui_font(9, QFont.Weight.Medium))
         self.guide_overlay_cb.setChecked(bool(settings.guide_overlay_enabled))
         checks_col.addWidget(self.guide_overlay_cb)
 
-        self.instant_commands_cb = QCheckBox("Instant voice commands", self)
+        self.instant_commands_cb = QCheckBox("Instant voice commands", self._scroll_body)
         self.instant_commands_cb.setFont(ui_font(9, QFont.Weight.Medium))
         self.instant_commands_cb.setChecked(bool(settings.instant_commands_enabled))
         checks_col.addWidget(self.instant_commands_cb)
 
-        self.local_only_cb = QCheckBox("Strict local-only privacy (blocks cloud voice)", self)
+        self.local_only_cb = QCheckBox("Local-only privacy", self._scroll_body)
         self.local_only_cb.setFont(ui_font(9, QFont.Weight.Medium))
         self.local_only_cb.setChecked(bool(settings.local_only_privacy))
         checks_col.addWidget(self.local_only_cb)
 
-        self.telemetry_cb = QCheckBox("Speed telemetry", self)
+        self.telemetry_cb = QCheckBox("Speed telemetry", self._scroll_body)
         self.telemetry_cb.setFont(ui_font(9, QFont.Weight.Medium))
         self.telemetry_cb.setChecked(bool(settings.telemetry_enabled))
         checks_col.addWidget(self.telemetry_cb)
 
-        root.addLayout(checks_col)
+        body_layout.addLayout(checks_col)
+        body_layout.addStretch(1)
+
+        self._scroll_area.setWidget(self._scroll_body)
+        root.addWidget(self._scroll_area, 1)
 
         # Close / Launch Colab / Connect & Save buttons
         actions = QHBoxLayout()
@@ -431,6 +641,23 @@ class SettingsDialog(QDialog):
         self._refresh_styles()
         self.update()
 
+    def _clamp_to_screen(self) -> None:
+        anchor = QPoint(self.x() + self.width() // 2, self.y() + self.height() // 2)
+        left, top, right, bottom = screen_work_area(anchor)
+        avail_h = max(380, bottom - top)
+        max_h = max(380, min(620, avail_h - 80))
+        self.setMaximumHeight(max_h)
+        desired_h = min(max(380, self.sizeHint().height()), max_h)
+        self.resize(self.width(), desired_h)
+        new_x = max(left + 12, min(self.x(), right - self.width() - 12))
+        new_y = max(top + 12, min(self.y(), bottom - self.height() - 12))
+        if new_x != self.x() or new_y != self.y():
+            self.move(new_x, new_y)
+
+    def showEvent(self, event) -> None:  # noqa: ANN001
+        super().showEvent(event)
+        self._clamp_to_screen()
+
     def set_connected(self, connected: bool, gpu_name: str = "") -> None:
         self._connected = connected
         if connected:
@@ -444,7 +671,7 @@ class SettingsDialog(QDialog):
             self.diagnostic_label.setVisible(bool(self._diagnostic))
         self._refresh_backend_widgets()
         self._refresh_styles()
-        self.adjustSize()
+        self._clamp_to_screen()
         self.update()
 
     def set_diagnostic(self, message: str) -> None:
@@ -456,7 +683,7 @@ class SettingsDialog(QDialog):
         else:
             self.diagnostic_label.setText("")
             self.diagnostic_label.setVisible(False)
-        self.adjustSize()
+        self._clamp_to_screen()
         self.update()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -477,6 +704,16 @@ class SettingsDialog(QDialog):
         self.tts_provider_combo.setCurrentIndex(tts_idx if tts_idx >= 0 else 0)
         self.tts_provider_combo.blockSignals(False)
 
+        cb_variant = (getattr(self._settings, "chatterbox_variant", "turbo") or "turbo").strip().lower()
+        cb_idx = self.chatterbox_variant_combo.findData(cb_variant)
+        self.chatterbox_variant_combo.blockSignals(True)
+        self.chatterbox_variant_combo.setCurrentIndex(cb_idx if cb_idx >= 0 else 0)
+        self.chatterbox_variant_combo.blockSignals(False)
+        self.chatterbox_prompt_input.setText(
+            (getattr(self._settings, "chatterbox_voice_prompt", "") or "").strip()
+        )
+        self._update_tts_field_visibility()
+
         cur_voice = (getattr(self._settings, "pocket_tts_voice", "alba") or "alba").strip()
         v_idx = self.pocket_voice_combo.findData(cur_voice)
         if v_idx < 0:
@@ -485,6 +722,30 @@ class SettingsDialog(QDialog):
         self.pocket_voice_combo.blockSignals(True)
         self.pocket_voice_combo.setCurrentIndex(v_idx if v_idx >= 0 else 0)
         self.pocket_voice_combo.blockSignals(False)
+
+        cur_edge_voice = (
+            getattr(self._settings, "edge_tts_voice", "en-US-AvaMultilingualNeural")
+            or "en-US-AvaMultilingualNeural"
+        ).strip()
+        e_idx = self.edge_voice_combo.findData(cur_edge_voice)
+        if e_idx < 0:
+            self.edge_voice_combo.addItem(cur_edge_voice, cur_edge_voice)
+            e_idx = self.edge_voice_combo.findData(cur_edge_voice)
+        self.edge_voice_combo.blockSignals(True)
+        self.edge_voice_combo.setCurrentIndex(e_idx if e_idx >= 0 else 0)
+        self.edge_voice_combo.blockSignals(False)
+
+        self.vlm_model_combo.blockSignals(True)
+        self.vlm_model_combo.setCurrentText(
+            (getattr(self._settings, "vlm_model", "Qwen/Qwen2.5-VL-7B-Instruct") or "Qwen/Qwen2.5-VL-7B-Instruct").strip()
+        )
+        self.vlm_model_combo.blockSignals(False)
+
+        self.opencode_model_combo.blockSignals(True)
+        self.opencode_model_combo.setCurrentText(
+            (getattr(self._settings, "opencode_model", "opencode/deepseek-v4.1-flash-free") or "opencode/deepseek-v4.1-flash-free").strip()
+        )
+        self.opencode_model_combo.blockSignals(False)
 
         env_has_key = bool(
             os.environ.get("GEMINI_API_KEY", "").strip()
@@ -495,18 +756,96 @@ class SettingsDialog(QDialog):
         else:
             self.gemini_key_input.setPlaceholderText("AIza... (or set GEMINI_API_KEY env var)")
 
+        self._update_backend_field_visibility()
+
+    def _update_backend_field_visibility(self) -> None:
         mode = str(self.backend_mode_combo.currentData() or "auto")
-        if mode == "openai_compatible":
-            self.url_input.setPlaceholderText("https://api.groq.com/openai/v1")
-        else:
+        if mode == "opencode_cli":
+            self._opencode_group.setVisible(True)
+            self._gemini_group.setVisible(False)
+            self._gateway_group.setVisible(False)
+            self._colab_group.setVisible(False)
+            self.launch_btn.setVisible(False)
+        elif mode == "gemini":
+            self._opencode_group.setVisible(False)
+            self._gemini_group.setVisible(True)
+            self._gateway_group.setVisible(False)
+            self._colab_group.setVisible(False)
+            self.launch_btn.setVisible(False)
+        elif mode == "openai_compatible":
+            self._opencode_group.setVisible(False)
+            self._gemini_group.setVisible(False)
+            self._gateway_group.setVisible(True)
+            self._colab_group.setVisible(False)
+            self.launch_btn.setVisible(False)
+            self._token_caption.setText("API Key / Bearer Token")
+            self.url_input.setPlaceholderText("https://opencode.ai/zen/v1")
+            if not self.token_input.text().strip():
+                if self._settings.resolve_gateway_token():
+                    self.token_input.setPlaceholderText("Using API key from OpenCode auth.json / env")
+                else:
+                    self.token_input.setPlaceholderText("Auto-loaded from OpenCode auth.json (or paste key)")
+        elif mode == "colab":
+            self._opencode_group.setVisible(False)
+            self._gemini_group.setVisible(False)
+            self._gateway_group.setVisible(True)
+            self._colab_group.setVisible(True)
+            self.launch_btn.setVisible(True)
+            self._token_caption.setText("Bearer Token")
             self.url_input.setPlaceholderText("https://<tunnel>.trycloudflare.com")
+        else:  # auto
+            self._opencode_group.setVisible(False)
+            self._gemini_group.setVisible(True)
+            self._gateway_group.setVisible(True)
+            self._colab_group.setVisible(True)
+            self.launch_btn.setVisible(True)
+            self._token_caption.setText("Bearer Token")
+            self.url_input.setPlaceholderText("https://<tunnel>.trycloudflare.com")
+        self._clamp_to_screen()
 
     def _on_backend_mode_changed(self, _index: int) -> None:
-        mode = str(self.backend_mode_combo.currentData() or "auto")
-        if mode == "openai_compatible":
-            self.url_input.setPlaceholderText("https://api.groq.com/openai/v1")
-        else:
-            self.url_input.setPlaceholderText("https://<tunnel>.trycloudflare.com")
+        self._update_backend_field_visibility()
+
+    def _update_tts_field_visibility(self) -> None:
+        provider = str(self.tts_provider_combo.currentData() or "auto")
+        self._chatterbox_group.setVisible(provider == "chatterbox")
+        self.edge_voice_combo.setVisible(provider == "edge")
+        self.pocket_voice_combo.setVisible(provider != "edge")
+        self._clamp_to_screen()
+
+    def _on_tts_provider_changed(self, _index: int) -> None:
+        self._update_tts_field_visibility()
+
+    def _on_browse_chatterbox_prompt(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Reference Audio for Voice Cloning",
+            self.chatterbox_prompt_input.text().strip() or "",
+            "Audio Files (*.wav *.flac *.mp3 *.m4a)",
+        )
+        if path:
+            self.chatterbox_prompt_input.setText(path)
+
+    def _on_vlm_model_changed(self, text: str) -> None:
+        clean = (text or "").strip()
+        if clean not in OPENCODE_FREE_VISION_MODELS:
+            return
+        cur_url = self.url_input.text().strip().lower()
+        if not cur_url or "trycloudflare.com" in cur_url or "ngrok" in cur_url:
+            self.url_input.setText("https://opencode.ai/zen/v1")
+        oc_idx = self.backend_mode_combo.findData("openai_compatible")
+        if oc_idx >= 0 and self.backend_mode_combo.currentData() != "openai_compatible":
+            self.backend_mode_combo.setCurrentIndex(oc_idx)
+
+    def _apply_opencode_zen_preset(self) -> None:
+        oc_idx = self.backend_mode_combo.findData("opencode_cli")
+        if oc_idx >= 0:
+            self.backend_mode_combo.setCurrentIndex(oc_idx)
+        cur_model = self.vlm_model_combo.currentText().strip()
+        chosen = cur_model if cur_model in OPENCODE_FREE_VISION_MODELS else OPENCODE_FREE_VISION_MODELS[0]
+        self.opencode_model_combo.blockSignals(True)
+        self.opencode_model_combo.setCurrentText(f"opencode/{chosen}" if "/" not in chosen else chosen)
+        self.opencode_model_combo.blockSignals(False)
 
     def sync_from_settings(self) -> None:
         self._refresh_backend_widgets()
@@ -591,21 +930,41 @@ class SettingsDialog(QDialog):
 
     def _on_preview_voice(self) -> None:
         provider = str(self.tts_provider_combo.currentData() or "auto")
-        pocket_voice = str(
-            self.pocket_voice_combo.currentData() or self.pocket_voice_combo.currentText() or "alba"
-        ).strip()
-        self.voice_preview_requested.emit(provider, pocket_voice)
+        if provider == "edge":
+            voice = str(
+                self.edge_voice_combo.currentData()
+                or self.edge_voice_combo.currentText()
+                or "en-US-AvaMultilingualNeural"
+            ).strip()
+        else:
+            voice = str(
+                self.pocket_voice_combo.currentData()
+                or self.pocket_voice_combo.currentText()
+                or "alba"
+            ).strip()
+        self.voice_preview_requested.emit(provider, voice)
 
     def _on_save(self) -> None:
         url = self.url_input.text().strip()
         token = self.token_input.text().strip()
         mode = str(self.backend_mode_combo.currentData() or "auto")
-        if mode in ("auto", "gemini", "openai_compatible", "colab"):
+        if mode in ("auto", "gemini", "opencode_cli", "openai_compatible", "colab"):
             self._settings.backend_mode = mode  # type: ignore[assignment]
+        self._settings.opencode_model = (
+            self.opencode_model_combo.currentText().strip() or "opencode/deepseek-v4.1-flash-free"
+        )
         self._settings.tts_provider = str(self.tts_provider_combo.currentData() or "auto")
+        self._settings.chatterbox_variant = str(self.chatterbox_variant_combo.currentData() or "turbo")
+        self._settings.chatterbox_voice_prompt = self.chatterbox_prompt_input.text().strip()
         self._settings.pocket_tts_voice = str(
             self.pocket_voice_combo.currentData() or self.pocket_voice_combo.currentText() or "alba"
         ).strip()
+        self._settings.edge_tts_voice = str(
+            self.edge_voice_combo.currentData()
+            or self.edge_voice_combo.currentText()
+            or "en-US-AvaMultilingualNeural"
+        ).strip()
+        self._settings.vlm_model = self.vlm_model_combo.currentText().strip() or "Qwen/Qwen2.5-VL-7B-Instruct"
         self._settings.gemini_model = self.gemini_model_input.text().strip() or "gemini-3.5-flash-lite"
         self._settings.gemini_api_key = self.gemini_key_input.text().strip()
         self._settings.colab_notebook_url = self.notebook_input.text().strip()
@@ -618,7 +977,7 @@ class SettingsDialog(QDialog):
         self._settings.local_only_privacy = now_local_only
         if now_local_only:
             self._settings.allow_cloud_tts = False
-        elif was_local_only:
+        elif was_local_only or self._settings.tts_provider in ("edge", "gemini"):
             self._settings.allow_cloud_tts = True
         self._settings.telemetry_enabled = self.telemetry_cb.isChecked()
 
@@ -647,10 +1006,12 @@ class SettingsDialog(QDialog):
             f"border: 1px solid {pal.well_rim}; border-radius: 7px;"
         )
         self._backend_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
+        self._opencode_model_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._gemini_model_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._gemini_key_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._url_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._token_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
+        self._vlm_model_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._notebook_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._sync_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._voice_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
@@ -682,23 +1043,30 @@ class SettingsDialog(QDialog):
         self.token_input.setStyleSheet(input_css)
         self.notebook_input.setStyleSheet(input_css)
         self.sync_file_input.setStyleSheet(input_css)
+        self.chatterbox_prompt_input.setStyleSheet(input_css)
 
         combo_css = (
             f"QComboBox {{ color: {pal.ink}; background: {pal.well_bg}; "
-            f"border: 1px solid {pal.well_rim}; border-radius: 8px; padding: 7px 28px 7px 12px; }}"
+            f"border: 1px solid {pal.well_rim}; border-radius: 8px; padding: 7px 30px 7px 12px; }}"
             f"QComboBox:focus {{ border-color: {MASCOT_PURPLE}; }}"
             f"QComboBox::drop-down {{ subcontrol-origin: padding; subcontrol-position: top right; "
             f"width: 24px; border: none; }}"
-            f"QComboBox::down-arrow {{ width: 0px; height: 0px; "
-            f"border-left: 4px solid transparent; border-right: 4px solid transparent; "
-            f"border-top: 5px solid {pal.ink_2}; }}"
+            f"QComboBox::down-arrow {{ image: none; width: 0px; height: 0px; border: none; }}"
             f"QComboBox QAbstractItemView {{ background: {pal.raised_bg}; color: {pal.ink}; "
             f"border: 1px solid {pal.well_rim}; selection-background-color: {MASCOT_PURPLE}; "
             f"selection-color: #FFFFFF; }}"
         )
-        self.backend_mode_combo.setStyleSheet(combo_css)
-        self.tts_provider_combo.setStyleSheet(combo_css)
-        self.pocket_voice_combo.setStyleSheet(combo_css)
+        for combo in (
+            self.backend_mode_combo,
+            self.opencode_model_combo,
+            self.vlm_model_combo,
+            self.tts_provider_combo,
+            self.chatterbox_variant_combo,
+            self.pocket_voice_combo,
+            self.edge_voice_combo,
+        ):
+            combo.setStyleSheet(combo_css)
+            combo.set_chevron_color(pal.ink_2)
 
         self._refresh_token_toggle_icon()
         toggle_btn_css = (
@@ -730,7 +1098,24 @@ class SettingsDialog(QDialog):
         self.launch_btn.setStyleSheet(secondary_btn_qss(pal, radius=8, padding="8px 12px"))
         self.close_btn.setStyleSheet(secondary_btn_qss(pal, radius=8, padding="8px 14px"))
         self.sync_now_btn.setStyleSheet(secondary_btn_qss(pal, radius=8, padding="6px 12px"))
+        self.opencode_preset_btn.setStyleSheet(secondary_btn_qss(pal, radius=8, padding="6px 12px"))
         self.preview_voice_btn.setStyleSheet(secondary_btn_qss(pal, radius=8, padding="6px 12px"))
+        self.chatterbox_browse_btn.setStyleSheet(secondary_btn_qss(pal, radius=8, padding="6px 12px"))
+        self.header_close_btn.setStyleSheet(
+            ghost_btn_qss(pal, radius=8, padding="2px")
+            + f"QPushButton {{ background: transparent; color: {pal.ink_2}; border: none; }}"
+        )
+        self._scroll_body.setStyleSheet("background: transparent;")
+        scroll_handle = "#3A3D45" if dark else "#CBD5E1"
+        scroll_hover = "#525763" if dark else "#94A3B8"
+        self._scroll_area.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollBar:vertical { width: 6px; background: transparent; margin: 2px 0; }"
+            f"QScrollBar::handle:vertical {{ background: {scroll_handle}; border-radius: 3px; min-height: 24px; }}"
+            f"QScrollBar::handle:vertical:hover {{ background: {scroll_hover}; }}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }"
+        )
 
         cb_qss = (
             f"QCheckBox {{ color: {pal.ink_2}; background: transparent; spacing: 8px; }}"

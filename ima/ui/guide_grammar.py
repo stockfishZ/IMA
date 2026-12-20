@@ -137,7 +137,10 @@ ANNOTATE_SCREEN_TOOL_SCHEMA: dict[str, Any] = {
             "without clicking or modifying anything. Whenever the target button, toolbar icon, "
             "tab, menu, or control appears in 'Visible UI controls', ALWAYS pass its exact "
             "element_id (e.g. '#24') instead of guessing coordinates. Otherwise pass tight "
-            "box_2d: [ymin, xmin, ymax, xmax] (or point_2d: [y, x]) in 0-1000 normalized coordinates."
+            "box_2d: [ymin, xmin, ymax, xmax] (or point_2d: [y, x]) in 0-1000 normalized coordinates. "
+            "For schematic/canvas components, box the component symbol/body (e.g. the resistor zig-zag), "
+            "NOT its reference designator or value label, unless the user explicitly asks about the label. "
+            "After inspect_region, you may set zoom_relative: true to give coordinates relative to the zoomed crop."
         ),
         "parameters": {
             "type": "object",
@@ -167,13 +170,24 @@ ANNOTATE_SCREEN_TOOL_SCHEMA: dict[str, Any] = {
                                 "items": {"type": "integer"},
                                 "description": (
                                     "Bounding box [ymin, xmin, ymax, xmax] in 0-1000 normalized coordinates "
-                                    "(0=top/left, 1000=bottom/right). Use for schematic/canvas regions not in Visible UI controls."
+                                    "(0=top/left, 1000=bottom/right). Use for schematic/canvas regions not in Visible UI controls; "
+                                    "box the component symbol/body (e.g. resistor zig-zag), not its reference designator or value text."
                                 ),
                             },
                             "point_2d": {
                                 "type": "array",
                                 "items": {"type": "integer"},
-                                "description": "Target point [y, x] in 0-1000 normalized coordinates (0=top/left, 1000=bottom/right).",
+                                "description": (
+                                    "Target point [y, x] in 0-1000 normalized coordinates (0=top/left, 1000=bottom/right). "
+                                    "For schematic/canvas components, point at the symbol/body, not its text label."
+                                ),
+                            },
+                            "zoom_relative": {
+                                "type": "boolean",
+                                "description": (
+                                    "Set true when box_2d/point_2d/arrow coords are 0-1000 relative to the most recent "
+                                    "inspect_region zoomed crop; IMA maps them back to full-window coordinates."
+                                ),
                             },
                             "x1": {"type": "number", "description": "Arrow start X (0-1000 normalized)."},
                             "y1": {"type": "number", "description": "Arrow start Y (0-1000 normalized)."},

@@ -53,6 +53,8 @@ def _default_privacy_keywords() -> list[str]:
 
 OPENAI_COMPATIBLE_HOSTS = frozenset(
     {
+        "opencode.ai",
+        "api.deepseek.com",
         "api.groq.com",
         "openrouter.ai",
         "api.openai.com",
@@ -62,8 +64,49 @@ OPENAI_COMPATIBLE_HOSTS = frozenset(
     }
 )
 
-BackendMode = Literal["auto", "gemini", "openai_compatible", "colab"]
-EffectiveBackendMode = Literal["gemini", "openai_compatible", "colab"]
+BackendMode = Literal["auto", "gemini", "opencode_cli", "openai_compatible", "colab"]
+EffectiveBackendMode = Literal["gemini", "opencode_cli", "openai_compatible", "colab"]
+
+
+_OPENCODE_HOST_PROVIDER: dict[str, tuple[str, str]] = {
+    "opencode.ai": ("opencode", "OPENCODE_API_KEY"),
+    "api.deepseek.com": ("deepseek", "DEEPSEEK_API_KEY"),
+    "openrouter.ai": ("openrouter", "OPENROUTER_API_KEY"),
+    "api.openai.com": ("openai", "OPENAI_API_KEY"),
+    "api.groq.com": ("groq", "GROQ_API_KEY"),
+}
+
+
+def resolve_opencode_auth_key(provider: str, *, auth_path: Path | None = None) -> str:
+    """Read an API key for ``provider`` from OpenCode's local ``auth.json`` (never logged)."""
+    target_provider = (provider or "").strip().lower()
+    if not target_provider:
+        return ""
+    if auth_path is not None:
+        candidates = [auth_path]
+    else:
+        candidates = [Path.home() / ".local" / "share" / "opencode" / "auth.json"]
+        local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+        if local_app_data:
+            candidates.append(Path(local_app_data) / "opencode" / "auth.json")
+    for candidate in candidates:
+        try:
+            if not candidate.is_file():
+                continue
+            payload = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        entry = payload.get(target_provider)
+        if (
+            isinstance(entry, dict)
+            and str(entry.get("type") or "").strip().lower() == "api"
+            and isinstance(entry.get("key"), str)
+            and entry["key"].strip()
+        ):
+            return entry["key"].strip()
+    return ""
 
 
 class ImaSettings(BaseSettings):
@@ -86,6 +129,7 @@ class ImaSettings(BaseSettings):
     vlm_model: str = "Qwen/Qwen2.5-VL-7B-Instruct"
 
     backend_mode: BackendMode = "auto"
+    opencode_model: str = "opencode/deepseek-v4.1-flash-free"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_stt_model: str = "gemini-3.5-flash-lite"
@@ -100,16 +144,23 @@ class ImaSettings(BaseSettings):
     wake_chime_enabled: bool = True
     mic_device: str = ""
     tts_enabled: bool = True
-    tts_provider: str = "auto"
+    tts_provider: str = "chatterbox"
     tts_voice: str = "af_heart"
     pocket_tts_voice: str = "alba"
     edge_tts_voice: str = "en-US-AvaMultilingualNeural"
     gemini_tts_model: str = "gemini-3.8-flash-lite-tts"
     gemini_tts_voice: str = "Aoede"
+    chatterbox_variant: str = "turbo"
+    chatterbox_voice_prompt: str = ""
+    chatterbox_device: str = "auto"
+    chatterbox_exaggeration: float = 0.5
+    chatterbox_cfg_weight: float = 0.5
     tts_speed: float = 1.0
     assistant_persona: str = ""
 
     guide_overlay_enabled: bool = True
+    guide_refine_enabled: bool = True
+    guide_refine_timeout_s: float = 8.0
     instant_commands_enabled: bool = True
     vad_noise_escape_enabled: bool = True
     local_only_privacy: bool = False
@@ -139,6 +190,21 @@ class ImaSettings(BaseSettings):
             or os.environ.get("GOOGLE_API_KEY", "").strip()
         )
 
+    def resolve_gateway_token(self, *, auth_path: Path | None = None) -> str:
+        """Return explicit gateway token or auto-load provider key from env / OpenCode ``auth.json``."""
+        explicit = (self.gateway_token or "").strip()
+        if explicit:
+            return explicit
+        host = (urlparse((self.gateway_url or "").strip()).hostname or "").lower()
+        mapping = _OPENCODE_HOST_PROVIDER.get(host)
+        if mapping is None:
+            return ""
+        provider, env_name = mapping
+        env_val = os.environ.get(env_name, "").strip()
+        if env_val:
+            return env_val
+        return resolve_opencode_auth_key(provider, auth_path=auth_path)
+
     def effective_backend_mode(self) -> EffectiveBackendMode:
         """Resolve effective backend from explicit backend_mode or auto-detection."""
         if self.backend_mode != "auto":
@@ -161,7 +227,7 @@ class ImaSettings(BaseSettings):
         if self.local_only_privacy:
             self.allow_cloud_tts = False
         elif (
-            str(self.tts_provider or "").strip().lower() == "local"
+            str(self.tts_provider or "").strip().lower() in ("local", "chatterbox")
             and "allow_cloud_tts" not in self.model_fields_set
         ):
             self.allow_cloud_tts = False

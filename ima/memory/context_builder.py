@@ -50,7 +50,8 @@ DEFAULT_SYSTEM_PROMPT = (
     "Screen guide: When asked to point out, locate, circle, or highlight a button, toolbar icon, menu, or UI control, "
     "ALWAYS check the Visible UI controls list and pass its exact element_id (e.g. '#24') to annotate_screen for 100% "
     "pixel-exact highlighting. For schematic/canvas items not in that list, use tight box_2d: [ymin, xmin, ymax, xmax] "
-    "(0-1000) — or call inspect_region first to zoom in on tiny details.\n"
+    "(0-1000) around the component symbol/body (e.g. resistor zig-zag), not its reference designator or value label, "
+    "unless asked about the label — or call inspect_region first and return zoom_relative: true coordinates.\n"
     f"{_SAFETY_CLAUSE}"
 )
 

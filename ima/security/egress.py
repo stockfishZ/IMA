@@ -139,7 +139,7 @@ class EgressPolicy:
             resolved_cloud_tts = bool(getattr(settings, "allow_cloud_tts"))
         else:
             tts_provider = str(getattr(settings, "tts_provider", "local") or "local").strip().lower()
-            resolved_cloud_tts = tts_provider != "local" and not resolved_local
+            resolved_cloud_tts = tts_provider not in ("local", "chatterbox") and not resolved_local
 
         if allowed_gateway_hosts is not None:
             hosts = tuple(allowed_gateway_hosts)

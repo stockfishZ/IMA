@@ -33,14 +33,18 @@ _ALLOWED_SCHEMA_KEYS = frozenset(
 )
 
 
-def _thinking_config_for_model(model: str) -> dict[str, Any] | None:
+def _thinking_config_for_model(model: str, *, thinking_level: str | None = None) -> dict[str, Any] | None:
     """Return the model-appropriate thinkingConfig payload, or None to omit it."""
     m = model.strip().lower().removeprefix("models/")
     if m.startswith("gemini-2.5-flash"):
         return {"thinkingBudget": 0}
     if m.startswith("gemini-3.8") or m.startswith("gemini-4") or "pro" in m:
+        if thinking_level is not None and thinking_level.strip():
+            return {"thinkingLevel": thinking_level.strip().lower()}
         return {"thinkingLevel": "low"}
     if m.startswith("gemini-3"):
+        if thinking_level is not None and thinking_level.strip():
+            return {"thinkingLevel": thinking_level.strip().lower()}
         return {"thinkingLevel": "minimal"}
     return None
 
@@ -573,8 +577,9 @@ class GeminiClient:
         *,
         model: str | None = None,
         tools: list[dict[str, Any]] | None = None,
-        temperature: float = 0.3,
+        temperature: float | None = 0.3,
         max_tokens: int | None = 1024,
+        thinking_level: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream Gemini SSE chunks translated into GatewayClient-compatible dict events."""
         self._enforce_egress()
@@ -584,11 +589,12 @@ class GeminiClient:
         system_instruction, contents = _translate_messages(messages)
         translated_tools = _translate_tools(tools)
 
+        effective_temp = 0.3 if temperature is None else float(temperature)
         generation_config: dict[str, Any] = {
-            "temperature": temperature,
+            "temperature": effective_temp,
             "maxOutputTokens": max_tokens or 1024,
         }
-        thinking_cfg = _thinking_config_for_model(effective_model)
+        thinking_cfg = _thinking_config_for_model(effective_model, thinking_level=thinking_level)
         if thinking_cfg is not None:
             generation_config["thinkingConfig"] = thinking_cfg
 

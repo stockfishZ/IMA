@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import ntpath
@@ -36,6 +37,7 @@ from ima.client.gateway_client import (
     GatewayUnavailableError,
 )
 from ima.client.gemini_client import GeminiClient
+from ima.client.opencode_client import OpenCodeClient
 from ima.client.session_monitor import SessionMonitor
 from ima.config import (
     OPENAI_COMPATIBLE_HOSTS,
@@ -88,6 +90,7 @@ from ima.ui.tray_settings import (
 )
 from ima.vision.capture import CaptureError, ScreenCapturer, exclude_window_from_capture
 from ima.vision.change_gate import ChangeGate
+from ima.vision.grounding_refine import apply_zoom_relative_payload, refine_annotation_payload
 from ima.vision.privacy_guard import PrivacyBlockedError, PrivacyGuard
 
 log = logging.getLogger(__name__)
@@ -496,6 +499,7 @@ def _collect_runtime_secrets(settings: ImaSettings) -> list[str]:
     secrets_list: list[str] = []
     for candidate in (
         settings.gateway_token,
+        settings.resolve_gateway_token(),
         settings.fallback_gateway_token,
         settings.resolve_gemini_api_key(),
     ):
@@ -681,6 +685,11 @@ class ImaController(QObject):
             gemini_api_key=self.settings.resolve_gemini_api_key(),
             gemini_tts_model=self.settings.gemini_tts_model,
             gemini_tts_voice=self.settings.gemini_tts_voice,
+            chatterbox_variant=self.settings.chatterbox_variant,
+            chatterbox_voice_prompt=self.settings.chatterbox_voice_prompt,
+            chatterbox_device=self.settings.chatterbox_device,
+            chatterbox_exaggeration=self.settings.chatterbox_exaggeration,
+            chatterbox_cfg_weight=self.settings.chatterbox_cfg_weight,
         )
         self.wake_word = wake_word or WakeWordListener(
             self._on_wake_from_thread,
@@ -721,6 +730,7 @@ class ImaController(QObject):
         self._tts_task: asyncio.Task[Any] | None = None
         self._pending_proposal: ActionProposal | None = None
         self._last_capture: CaptureResult | None = None
+        self._last_inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None
         self._last_user_message_id: str | None = None
         self._last_reply: AssistantReply | None = None
         self._last_visual_note_id: str | None = None
@@ -797,15 +807,47 @@ class ImaController(QObject):
         return (
             self.settings.effective_backend_mode(),
             (self.settings.gateway_url or "").strip().rstrip("/"),
-            (self.settings.gateway_token or "").strip(),
+            self.settings.resolve_gateway_token(),
             (self.settings.fallback_gateway_url or "").strip().rstrip("/"),
             (self.settings.fallback_gateway_token or "").strip(),
+            (self.settings.vlm_model or "").strip(),
+            (self.settings.opencode_model or "").strip(),
             self.settings.resolve_gemini_api_key(),
             (self.settings.gemini_model or "").strip(),
             (self.settings.gemini_stt_model or "").strip(),
             (self.settings.openai_stt_model or "").strip(),
             bool(self.settings.local_only_privacy),
         )
+
+    async def _transcribe_voice(self, wav_bytes: bytes) -> str:
+        """Transcribe audio via the active client, falling back to Gemini STT if unsupported."""
+        assert self.gateway_client is not None
+        try:
+            return await self.gateway_client.transcribe(wav_bytes, prompt=DEFAULT_STT_PROMPT)
+        except GatewayUnavailableError as exc:
+            can_fallback_stt = (
+                exc.kind == "http_error"
+                and exc.status_code in (400, 404, 405, 501)
+                and not isinstance(self.gateway_client, GeminiClient)
+                and not self.settings.local_only_privacy
+            )
+            fallback_key = self.settings.resolve_gemini_api_key() if can_fallback_stt else ""
+            if not fallback_key:
+                raise
+            log.info(
+                "Active provider returned HTTP %s on /audio/transcriptions; falling back to Gemini STT",
+                exc.status_code,
+            )
+            stt_client = GeminiClient(
+                fallback_key,
+                model=self.settings.gemini_model,
+                stt_model=self.settings.gemini_stt_model,
+                egress_policy=self._build_egress_policy(),
+            )
+            try:
+                return await stt_client.transcribe(wav_bytes, prompt=DEFAULT_STT_PROMPT)
+            finally:
+                await stt_client.close()
 
     def _try_build_fallback_client(self, policy: EgressPolicy) -> GatewayClient | None:
         fb_url = (self.settings.fallback_gateway_url or "").strip()
@@ -831,10 +873,23 @@ class ImaController(QObject):
             log.warning("Fallback gateway configuration invalid or blocked: %s", self._last_backend_error)
             return None
 
-    def _build_backend_client(self) -> GatewayClient | GeminiClient | None:
+    def _build_backend_client(self) -> GatewayClient | GeminiClient | OpenCodeClient | None:
         self._last_backend_error = ""
         policy = self._build_egress_policy()
         mode = self.settings.effective_backend_mode()
+
+        if mode == "opencode_cli":
+            try:
+                return OpenCodeClient(
+                    model=self.settings.opencode_model,
+                    egress_policy=policy,
+                )
+            except (GatewayError, EgressError) as exc:
+                self._last_backend_error = redact_secrets(
+                    str(exc), extra_secrets=_collect_runtime_secrets(self.settings)
+                )
+                log.warning("OpenCode CLI configuration invalid or blocked: %s", self._last_backend_error)
+                return self._try_build_fallback_client(policy)
 
         if mode == "gemini":
             key = self.settings.resolve_gemini_api_key()
@@ -855,7 +910,7 @@ class ImaController(QObject):
                 self._last_backend_error = "Missing GEMINI_API_KEY"
             return self._try_build_fallback_client(policy)
 
-        if (self.settings.gateway_url or "").strip() and (self.settings.gateway_token or "").strip():
+        if (self.settings.gateway_url or "").strip() and self.settings.resolve_gateway_token():
             api_mode = "openai_compatible" if mode == "openai_compatible" else "colab"
             try:
                 return GatewayClient(
@@ -873,7 +928,7 @@ class ImaController(QObject):
             self._last_backend_error = "Gateway not configured"
         return self._try_build_fallback_client(policy)
 
-    def _try_build_gateway_client(self) -> GatewayClient | GeminiClient | None:
+    def _try_build_gateway_client(self) -> GatewayClient | GeminiClient | OpenCodeClient | None:
         return self._build_backend_client()
 
     def _schedule_coro(self, coro: Any) -> asyncio.Task[Any] | None:
@@ -932,6 +987,9 @@ class ImaController(QObject):
         self._wink_timer.stop()
         self._record_cancel_event.set()
         self.tts.stop()
+        close_tts = getattr(self.tts, "close", None)
+        if callable(close_tts):
+            close_tts()
         self.executor.kill_active()
         if self.gateway_client is not None:
             self.gateway_client.abort()
@@ -1210,6 +1268,78 @@ class ImaController(QObject):
         except Exception as exc:
             log.debug("Telemetry logging skipped: %s", exc)
 
+    async def _refine_model_call(self, messages: list[dict[str, Any]]) -> str:
+        """Issue one tool-less refinement request through the active backend client."""
+        client = self.gateway_client
+        if client is None:
+            return ""
+        kwargs: dict[str, Any] = {"tools": None}
+        if isinstance(client, GeminiClient):
+            kwargs.update({"temperature": 0.0, "max_tokens": 1024, "thinking_level": "low"})
+        elif isinstance(client, (GatewayClient, OpenCodeClient)):
+            kwargs.update({"temperature": 0.0, "max_tokens": 256})
+        else:
+            try:
+                sig = inspect.signature(client.stream_chat)
+                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                if has_var_kw or "temperature" in sig.parameters:
+                    kwargs["temperature"] = 0.0
+                if has_var_kw or "max_tokens" in sig.parameters:
+                    kwargs["max_tokens"] = 256
+                if has_var_kw or "thinking_level" in sig.parameters:
+                    kwargs["thinking_level"] = "low"
+            except (TypeError, ValueError):
+                pass
+        chunks: list[str] = []
+        async for ev in client.stream_chat(messages, **kwargs):
+            ev_type = ev.get("type")
+            if ev_type == "delta":
+                chunks.append(str(ev.get("content") or ""))
+            elif ev_type == "error":
+                return ""
+            elif ev_type == "done":
+                break
+        return "".join(chunks)
+
+    async def _maybe_refine_annotate_payload(
+        self,
+        prop: ActionProposal,
+        cap: CaptureResult | None,
+        *,
+        context: str = "",
+    ) -> ActionProposal:
+        """Run code-side native-crop refinement for box_2d/point_2d annotations when enabled."""
+        if (
+            not self.settings.guide_overlay_enabled
+            or not self.settings.guide_refine_enabled
+            or self.gateway_client is None
+            or cap is None
+        ):
+            return prop
+        native_img = getattr(cap, "native_image", None)
+        if native_img is None:
+            return prop
+        decision = self.policy.evaluate(prop)
+        if not decision.allowed or decision.requires_approval:
+            return prop
+        try:
+            new_payload, outcomes = await refine_annotation_payload(
+                prop.payload,
+                native_img,
+                self._refine_model_call,
+                timeout=self.settings.guide_refine_timeout_s,
+                context=context,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.debug("Grounding refine hook skipped: %s", exc)
+            return prop
+        if not outcomes:
+            return prop
+        log.debug("Refined %d annotation(s): %s", len(outcomes), outcomes)
+        return prop.model_copy(update={"payload": new_payload})
+
     def _execute_annotate_screen(self, prop: ActionProposal, cap: CaptureResult | None) -> str:
         """Validate and render read-only Guide Mode annotations on the Qt overlay."""
         if not self.settings.guide_overlay_enabled:
@@ -1232,7 +1362,14 @@ class ImaController(QObject):
                 )
             return f"Blocked by local safety policy: {decision.reason}"
 
-        parsed = parse_annotations(prop.payload)
+        effective_payload = prop.payload
+        if self._last_inspect_crop is not None:
+            crop_rect, crop_img_size = self._last_inspect_crop
+            effective_payload = apply_zoom_relative_payload(effective_payload, crop_rect, crop_img_size)
+        else:
+            effective_payload = apply_zoom_relative_payload(effective_payload, None, None)
+
+        parsed = parse_annotations(effective_payload)
         if not parsed:
             return "Blocked by local safety policy: Empty or invalid annotation payload"
 
@@ -1290,7 +1427,7 @@ class ImaController(QObject):
                 tier=decision.tier,
                 action_type=prop.action_type.value,
                 decision="auto_read",
-                payload=prop.payload,
+                payload=effective_payload,
                 target_app=cap.window.process_name if cap is not None else None,
                 target_hwnd=cap.window.hwnd if cap is not None else None,
                 result_status="ok",
@@ -1385,6 +1522,7 @@ class ImaController(QObject):
             mime = "image/png"
         uri = f"data:{mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
         box_norm = [pymin, pxmin, pymax, pxmax]
+        self._last_inspect_crop = ((cx0, cy0, cx1, cy1), (w, h))
         self.audit.record(
             self.audit.make_record(
                 session_id=self.session_id,
@@ -1399,7 +1537,8 @@ class ImaController(QObject):
         )
         return (
             f"Zoomed native crop ready covering full-window box_2d={box_norm}. "
-            "Use this zoomed image to verify the exact target before calling annotate_screen.",
+            "Use this zoomed image to verify the exact target before calling annotate_screen "
+            "(you may pass zoom_relative: true with coordinates relative to this crop).",
             (uri, box_norm),
         )
 
@@ -1562,7 +1701,7 @@ class ImaController(QObject):
         self.hud.show_thinking("Transcribing…", anchor_center=self.orb.center_point())
         turn_clock.mark_stt_start()
         try:
-            transcript = await self.gateway_client.transcribe(wav_bytes, prompt=DEFAULT_STT_PROMPT)
+            transcript = await self._transcribe_voice(wav_bytes)
         except GatewayUnavailableError as exc:
             turn_clock.mark_stt_done()
             if (
@@ -1611,6 +1750,7 @@ class ImaController(QObject):
         clock = turn_clock or TurnClock(session_id=self.session_id)
         self.tts.stop()
         self.guide_overlay.clear()
+        self._last_inspect_crop = None
         self.session_monitor.record_activity()
 
         if self.settings.instant_commands_enabled:
@@ -1780,7 +1920,13 @@ class ImaController(QObject):
                         continue
                     if prop.action_type == ActionType.ANNOTATE_SCREEN:
                         auto_read_pairs.append((raw_ev, prop))
-                        out_txt = self._execute_annotate_screen(prop, effective_capture or capture or self._last_capture)
+                        active_cap = effective_capture or capture or self._last_capture
+                        refined_prop = await self._maybe_refine_annotate_payload(
+                            prop,
+                            active_cap,
+                            context=text_prompt,
+                        )
+                        out_txt = self._execute_annotate_screen(refined_prop, active_cap)
                         auto_read_results.append((raw_ev, prop, out_txt))
                     elif prop.action_type == ActionType.INSPECT_REGION:
                         auto_read_pairs.append((raw_ev, prop))
@@ -1869,7 +2015,8 @@ class ImaController(QObject):
                                         "text": (
                                             f"Zoomed native crop covering full-window box_2d={box_norm} (0-1000). "
                                             "If the control is in Visible UI controls, pass its element_id to annotate_screen; "
-                                            "otherwise pass full-window box_2d inside this region."
+                                            "otherwise pass zoom_relative: true with box_2d/point_2d relative to this crop "
+                                            "(0=top/left, 1000=bottom/right), or full-window box_2d inside this region."
                                         ),
                                     },
                                     {"type": "image_url", "image_url": {"url": zoom_uri}},
@@ -2071,14 +2218,6 @@ class ImaController(QObject):
         self.hud.set_muted(muted)
         save_settings(self.settings, self._settings_path)
 
-    def preview_voice(self, provider: str, pocket_voice: str) -> None:
-        """Preview a voice selection live from the Settings dialog."""
-        if hasattr(self.tts, "configure_voice"):
-            self.tts.configure_voice(provider=provider, pocket_voice=pocket_voice)
-        speak_fn = getattr(self.tts, "speak", None)
-        if callable(speak_fn):
-            self._schedule_coro(speak_fn("Hey — all systems green. What are we building?"))
-
     def _on_hud_copy_clicked(self, _snippet: str) -> None:
         self.orb.set_expression(MascotExpression.WINK)
         self._wink_timer.start()
@@ -2226,14 +2365,6 @@ class ImaController(QObject):
         self.tray.set_theme(theme)
         save_settings(self.settings, self._settings_path)
 
-    def preview_voice(self, provider: str, pocket_voice: str) -> None:
-        """Preview a voice selection live from the Settings dialog."""
-        if hasattr(self.tts, "configure_voice"):
-            self.tts.configure_voice(provider=provider, pocket_voice=pocket_voice)
-        speak_fn = getattr(self.tts, "speak", None)
-        if callable(speak_fn):
-            self._schedule_coro(speak_fn("Hey — all systems green. What are we building?"))
-
     def set_privacy_shield(self, enabled: bool) -> None:
         self.privacy_guard.set_manual_shield(enabled)
         self.safety_sheet.privacy_btn.setChecked(enabled)
@@ -2269,6 +2400,8 @@ class ImaController(QObject):
         update_log_redaction_secrets(runtime_secrets)
         if hasattr(self.telemetry, "_extra_secrets"):
             self.telemetry._extra_secrets = tuple(runtime_secrets)
+        if hasattr(self.tts, "set_allow_cloud_tts"):
+            self.tts.set_allow_cloud_tts(policy.can_use_cloud_tts())
         if hasattr(self.tts, "set_egress_policy"):
             self.tts.set_egress_policy(policy)
         if hasattr(self.tts, "configure_voice"):
@@ -2276,6 +2409,12 @@ class ImaController(QObject):
                 provider=self.settings.tts_provider,
                 pocket_voice=self.settings.pocket_tts_voice,
                 voice=self.settings.tts_voice,
+                edge_voice=self.settings.edge_tts_voice,
+                chatterbox_variant=self.settings.chatterbox_variant,
+                chatterbox_voice_prompt=self.settings.chatterbox_voice_prompt,
+                chatterbox_device=self.settings.chatterbox_device,
+                chatterbox_exaggeration=self.settings.chatterbox_exaggeration,
+                chatterbox_cfg_weight=self.settings.chatterbox_cfg_weight,
             )
         if hasattr(self.capturer, "set_capture_profile") and self.settings.capture_max_edge > 0:
             self.capturer.set_capture_profile(self.settings.capture_max_edge)
@@ -2295,8 +2434,33 @@ class ImaController(QObject):
 
     def preview_voice(self, provider: str, pocket_voice: str) -> None:
         """Preview a voice selection live from the Settings dialog."""
+        clean_provider = (provider or "auto").strip().lower() or "auto"
+        clean_voice = (pocket_voice or "").strip()
+        if clean_provider in ("edge", "gemini") and not self.settings.local_only_privacy:
+            preview_policy = EgressPolicy.from_settings(
+                self.settings,
+                local_only=False,
+                allow_cloud_tts=True,
+            )
+            if hasattr(self.tts, "set_allow_cloud_tts"):
+                self.tts.set_allow_cloud_tts(True)
+            if hasattr(self.tts, "set_egress_policy"):
+                self.tts.set_egress_policy(preview_policy)
+        else:
+            if hasattr(self.tts, "set_allow_cloud_tts"):
+                self.tts.set_allow_cloud_tts(self._egress_policy.can_use_cloud_tts())
+            if hasattr(self.tts, "set_egress_policy"):
+                self.tts.set_egress_policy(self._egress_policy)
         if hasattr(self.tts, "configure_voice"):
-            self.tts.configure_voice(provider=provider, pocket_voice=pocket_voice)
+            if clean_provider == "edge":
+                edge_voice = (
+                    clean_voice
+                    if ("-" in clean_voice or "Neural" in clean_voice)
+                    else self.settings.edge_tts_voice
+                )
+                self.tts.configure_voice(provider=clean_provider, edge_voice=edge_voice)
+            else:
+                self.tts.configure_voice(provider=clean_provider, pocket_voice=clean_voice)
         speak_fn = getattr(self.tts, "speak", None)
         if callable(speak_fn):
             self._schedule_coro(speak_fn("Hey — all systems green. What are we building?"))
@@ -2363,6 +2527,8 @@ class ImaController(QObject):
         return f"{secs // 3600}h {(secs % 3600) // 60}m ago"
 
     def _sync_file_diagnostic_hint(self) -> str:
+        if self.settings.effective_backend_mode() != "colab":
+            return ""
         raw_path = (self.settings.gateway_sync_file or "").strip()
         if not raw_path:
             return ""
@@ -2405,14 +2571,6 @@ class ImaController(QObject):
         if not self.orb.gpu_connected:
             self.tray.settings_dialog.set_diagnostic("Checking Google Drive sync & gateway…")
         save_settings(self.settings, self._settings_path)
-
-    def preview_voice(self, provider: str, pocket_voice: str) -> None:
-        """Preview a voice selection live from the Settings dialog."""
-        if hasattr(self.tts, "configure_voice"):
-            self.tts.configure_voice(provider=provider, pocket_voice=pocket_voice)
-        speak_fn = getattr(self.tts, "speak", None)
-        if callable(speak_fn):
-            self._schedule_coro(speak_fn("Hey — all systems green. What are we building?"))
         changed = self.check_gateway_sync_file(force=True)
         if not changed and self.gateway_client is not None:
             self._schedule_coro(self.session_monitor.poll_once())
