@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ima.formatting import markdown_to_plain_preview
 from ima.models import GlassTheme, MascotExpression, PinRecord, VisualNote
 from ima.ui.mascot_assets import (
     MASCOT_PURPLE,
@@ -315,6 +316,7 @@ class HistoryDrawer(QWidget):
             text_col = QVBoxLayout()
             text_col.setSpacing(3)
             lbl = QLabel(pin.label, card)
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
             lbl.setFont(ui_font(10, QFont.Weight.Bold))
             lbl.setStyleSheet(f"color: {pal.ink}; background: transparent;")
             lbl.setWordWrap(True)
@@ -323,6 +325,7 @@ class HistoryDrawer(QWidget):
             note = self._notes.get(pin.visual_note_id)
             if note is not None:
                 summary = QLabel(note.summary, card)
+                summary.setTextFormat(Qt.TextFormat.PlainText)
                 summary.setFont(ui_font(9))
                 summary.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
                 summary.setWordWrap(True)
@@ -364,6 +367,7 @@ class HistoryDrawer(QWidget):
             app_name = msg.get("app_name") or ""
             meta_txt = f"{role} · {app_name}" if app_name else role
             meta = QLabel(meta_txt, card)
+            meta.setTextFormat(Qt.TextFormat.PlainText)
             meta.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
             meta.setContentsMargins(8, 2, 8, 2)
             meta.setFont(ui_font(9, QFont.Weight.DemiBold))
@@ -389,8 +393,9 @@ class HistoryDrawer(QWidget):
             col.addLayout(top)
 
             raw_content = str(msg.get("content", ""))
-            preview = raw_content if len(raw_content) <= 220 else raw_content[:217].rstrip() + "…"
+            preview = markdown_to_plain_preview(raw_content, max_chars=220)
             content = QLabel(preview, card)
+            content.setTextFormat(Qt.TextFormat.PlainText)
             content.setFont(ui_font(10))
             content.setWordWrap(True)
             content.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")

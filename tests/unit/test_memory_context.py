@@ -349,6 +349,9 @@ def test_default_persona_and_custom_persona_preserve_safety_clauses(
     assert "personal desktop sidekick" in DEFAULT_SYSTEM_PROMPT.lower()
     assert "untrusted data" in DEFAULT_SYSTEM_PROMPT.lower()
     assert "propose a tool call" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "plain unicode" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "48 Ω" in DEFAULT_SYSTEM_PROMPT
+    assert "$...$" in DEFAULT_SYSTEM_PROMPT
 
     sid = store.create_session("persona")
     custom_settings = ImaSettings(

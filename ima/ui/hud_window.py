@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import html
 import math
-import re
+from types import SimpleNamespace
+from urllib.parse import urlparse
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -14,10 +14,12 @@ from PySide6.QtCore import (
     QRectF,
     Qt,
     QTimer,
+    QUrl,
     Signal,
 )
 from PySide6.QtGui import (
     QColor,
+    QDesktopServices,
     QFont,
     QGuiApplication,
     QIcon,
@@ -38,6 +40,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ima.formatting import has_wide_markdown, render_markdown_html
 from ima.models import ActionProposal, AssistantReply, GlassTheme, MascotExpression
 from ima.ui.mascot_assets import (
     CORAL_PUNCH,
@@ -75,53 +78,6 @@ _ICON_KEYBOARD = (
     '<path d="M3 4.2h10a1.2 1.2 0 0 1 1.2 1.2v5.2A1.2 1.2 0 0 1 13 11.8H6.5L3.5 14v-2.2H3A1.2 1.2 0 0 1 1.8 10.6V5.4A1.2 1.2 0 0 1 3 4.2Z"/>'
 )
 
-_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)[ \t]*\r?\n?(.*?)(?:```|$)", re.DOTALL)
-_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-
-
-def _format_inline_prose(
-    segment: str,
-    ink_color: str,
-    cyan_color: str,
-    code_bg: str,
-) -> str:
-    """Format inline prose with inline code pills, bold emphasis, and directional arrows."""
-    parts: list[str] = []
-    last_idx = 0
-    for match in _INLINE_CODE_RE.finditer(segment):
-        before = segment[last_idx : match.start()]
-        if before:
-            parts.append(_style_plain_segment(before, ink_color, cyan_color))
-        code_txt = html.escape(match.group(1))
-        parts.append(
-            f'<code style="background-color:{code_bg};color:{cyan_color};'
-            f"font-family:'Cascadia Code',Consolas,monospace;font-size:10pt;\">"
-            f"&nbsp;{code_txt}&nbsp;</code>"
-        )
-        last_idx = match.end()
-
-    tail = segment[last_idx:]
-    if tail:
-        parts.append(_style_plain_segment(tail, ink_color, cyan_color))
-    return "".join(parts)
-
-
-def _style_plain_segment(segment: str, ink_color: str, cyan_color: str) -> str:
-    escaped = html.escape(segment)
-    escaped = re.sub(
-        r"\*\*(.+?)\*\*",
-        rf'<strong style="color:{ink_color};font-weight:600">\1</strong>',
-        escaped,
-    )
-    escaped = escaped.replace(
-        "→", f'<span style="color:{cyan_color};font-weight:600">→</span>'
-    )
-    escaped = escaped.replace(
-        "-&gt;", f'<span style="color:{cyan_color};font-weight:600">→</span>'
-    )
-    return escaped.replace("\n", "<br/>")
-
-
 def _format_prose_html(
     text: str,
     ink_color: str,
@@ -129,48 +85,22 @@ def _format_prose_html(
     code_bg: str = "rgba(17, 18, 21, 0.85)",
     code_border: str = "rgba(236, 238, 242, 0.14)",
     muted_color: str = "rgba(236, 238, 242, 0.56)",
+    *,
+    ink_2: str | None = None,
+    accent_border: str | None = None,
+    streaming: bool = False,
 ) -> str:
-    """Convert fenced code blocks, inline `code`, **bold**, and arrows into crisp RichText HTML."""
-    if not text:
-        return ""
-
-    chunks: list[str] = []
-    last_idx = 0
-    for match in _FENCE_RE.finditer(text):
-        before = text[last_idx : match.start()].rstrip("\n")
-        if before:
-            chunks.append(_format_inline_prose(before, ink_color, cyan_color, code_bg))
-
-        lang = html.escape((match.group(1) or "").strip())
-        body_raw = match.group(2).strip("\r\n")
-        body_html = html.escape(body_raw).replace("\n", "<br/>")
-        lang_row = (
-            f'<tr><td style="color:{muted_color};font-family:\'Segoe UI Variable\',\'Segoe UI\',sans-serif;'
-            f'font-size:8.5pt;font-weight:600;padding:7px 10px 0px 10px;">{lang}</td></tr>'
-            if lang
-            else ""
-        )
-        body_pad = "3px 10px 8px 10px" if lang else "8px 10px 8px 10px"
-        chunks.append(
-            f'<table width="100%" cellspacing="0" cellpadding="0" '
-            f'style="background-color:{code_bg};border:1px solid {code_border};'
-            f'margin-top:6px;margin-bottom:6px;">'
-            f"{lang_row}"
-            f'<tr><td style="padding:{body_pad};">'
-            f'<span style="color:{ink_color};font-family:\'Cascadia Code\',\'Consolas\',monospace;'
-            f'font-size:9.5pt;">{body_html}</span>'
-            f"</td></tr></table>"
-        )
-        last_idx = match.end()
-
-    tail = text[last_idx:]
-    if last_idx > 0:
-        tail = tail.lstrip("\n")
-    if tail:
-        chunks.append(_format_inline_prose(tail, ink_color, cyan_color, code_bg))
-
-    joined = "<br/>".join(c for c in chunks if c)
-    return f'<div style="line-height: 145%;">{joined}</div>'
+    """Convert Markdown + LaTeX math into safe, themed Qt RichText HTML."""
+    palette = SimpleNamespace(
+        ink=ink_color,
+        ink_2=ink_2 if ink_2 is not None else ink_color,
+        ink_3=muted_color,
+        cyan_ink=cyan_color,
+        code_bg=code_bg,
+        code_border=code_border,
+        accent_border=accent_border if accent_border is not None else cyan_color,
+    )
+    return render_markdown_html(text, palette, streaming=streaming)
 
 
 class _FollowupLineEdit(QLineEdit):
@@ -405,7 +335,11 @@ class HudWindow(QWidget):
         self.answer_label = QLabel(self._answer_scroll)
         self.answer_label.setWordWrap(True)
         self.answer_label.setTextFormat(Qt.TextFormat.RichText)
-        self.answer_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.answer_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByMouse
+        )
+        self.answer_label.linkActivated.connect(self._on_link_activated)
         answer_font = ui_font(11)
         self.answer_label.setFont(answer_font)
         self._answer_scroll.setWidget(self.answer_label)
@@ -536,6 +470,12 @@ class HudWindow(QWidget):
 
         self._refresh_styles()
 
+    def _on_link_activated(self, url: str) -> None:
+        cleaned = (url or "").strip()
+        parsed = urlparse(cleaned)
+        if parsed.scheme.lower() in {"http", "https"} and parsed.netloc:
+            QDesktopServices.openUrl(QUrl(cleaned))
+
     def set_theme(self, theme: GlassTheme) -> None:
         self._theme = theme
         self._refresh_styles()
@@ -549,6 +489,9 @@ class HudWindow(QWidget):
                     code_bg=pal.code_bg,
                     code_border=pal.code_border,
                     muted_color=pal.ink_3,
+                    ink_2=pal.ink_2,
+                    accent_border=pal.accent_border,
+                    streaming=False,
                 )
             )
         self.update()
@@ -613,7 +556,7 @@ class HudWindow(QWidget):
         self._reveal_group.start()
 
     def _ideal_qa_width(self) -> int:
-        if "```" in self._stream_buffer:
+        if has_wide_markdown(self._stream_buffer):
             return 504
         if len(self._stream_buffer) > 200:
             return 476
@@ -677,6 +620,9 @@ class HudWindow(QWidget):
                     code_bg=pal.code_bg,
                     code_border=pal.code_border,
                     muted_color=pal.ink_3,
+                    ink_2=pal.ink_2,
+                    accent_border=pal.accent_border,
+                    streaming=False,
                 )
             )
             self._actions_row_widget.setVisible(False)
@@ -784,6 +730,9 @@ class HudWindow(QWidget):
                 code_bg=pal.code_bg,
                 code_border=pal.code_border,
                 muted_color=pal.ink_3,
+                ink_2=pal.ink_2,
+                accent_border=pal.accent_border,
+                streaming=False,
             )
         )
 
@@ -815,6 +764,9 @@ class HudWindow(QWidget):
                 code_bg=pal.code_bg,
                 code_border=pal.code_border,
                 muted_color=pal.ink_3,
+                ink_2=pal.ink_2,
+                accent_border=pal.accent_border,
+                streaming=True,
             )
         )
         if self._measure_qa_bounds() != self._last_fitted_size:

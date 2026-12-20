@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from ima.formatting import convert_math_for_speech
+
 _FENCE_OPEN = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _SPICE_DIRECTIVE = re.compile(
     r"^\s*\.(param|params|ac|dc|tran|op|noise|tf|four|step|meas|measure|model|subckt|ends|end|include|inc|lib|"
@@ -28,7 +30,10 @@ _SIMPLE_IDENTIFIER = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.\-/µμΩ%]{0,23}$")
 _BOLD_ITALIC = re.compile(
     r"(\*{1,3})(?=\S)(.+?)(?<=\S)\1|(?<!\w)(_{1,3})(?=\S)(.+?)(?<=\S)\3(?!\w)"
 )
-_STRAY_MARKUP = re.compile(r"(\*{2,}|~~|\|)")
+_STRAY_MARKUP = re.compile(r"(\$\$|\*{1,}|~~|\||\\[()\[\]])")
+_TRAILING_MATH_OPEN = re.compile(r"(?<!\\)(?:\$\$|\\[()\[\]]|\$)\s*$")
+_ESCAPED_DOLLAR = re.compile(r"\\\$")
+_ESCAPED_DOLLAR_SENTINEL = "\x00DOLLAR\x00"
 _ARROW = re.compile(r"\s*(?:→|⟶|⇒|-{1,2}>|=>)\s*")
 _SPACES = re.compile(r"\s+")
 _SPACE_BEFORE_PUNCT = re.compile(r"\s+([,.;:!?])")
@@ -80,6 +85,12 @@ def filter_for_speech(markdown_text: str) -> str:
         return ""
 
     lines = _strip_fenced_blocks(markdown_text.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+    # Convert LaTeX math spans (including multi-line display math) before line stripping;
+    # inline code spans stay untouched inside convert_math_for_speech.
+    math_converted = convert_math_for_speech("\n".join(lines))
+    # Preserve escaped \$ as literal '$' without letting stray-opener cleanup drop it.
+    math_converted = _ESCAPED_DOLLAR.sub(_ESCAPED_DOLLAR_SENTINEL, math_converted)
+    lines = math_converted.split("\n")
 
     sentences: list[str] = []
     paragraph: list[str] = []
@@ -111,7 +122,9 @@ def filter_for_speech(markdown_text: str) -> str:
         line = _HTML_TAG.sub("", line)
         line = _INLINE_CODE.sub(_inline_code_to_speech, line)
         line = _BOLD_ITALIC.sub(lambda m: m.group(2) or m.group(4), line)
+        line = _TRAILING_MATH_OPEN.sub("", line)
         line = _STRAY_MARKUP.sub("", line)
+        line = line.replace(_ESCAPED_DOLLAR_SENTINEL, "$")
         line = _ARROW.sub(" to ", line)
         line = _SPACES.sub(" ", line).strip()
         line = _SPACE_BEFORE_PUNCT.sub(r"\1", line)
@@ -193,7 +206,8 @@ _DANGLING_STOPWORDS = frozenset(
     }
 )
 _PENDING_FENCE_HOLD = re.compile(r"^\s{0,3}(?:`{1,2}$|~{1,2}$|`{3,}|~{3,})")
-_PENDING_NONPROSE_HOLD = re.compile(r"^\s*(?:\||\.[A-Za-z]*$)|^\s{0,3}[-*_]+\s*$")
+_PENDING_NONPROSE_HOLD = re.compile(r"^\s*(?:\||\.[A-Za-z]*$|\$\$|\$$|\\[\[(]?$)|^\s{0,3}[-*_]+\s*$")
+_MATH_HOLD_SIGNAL = frozenset("\\^_{}=+×±<>≤≥≈≠÷·")
 _SENTENCE_BOUNDARY = re.compile(r"([.!?…])(\s+)")
 _CLAUSE_BOUNDARY = re.compile(r"(?:,|;|:|\s—|\s–|\s-)(\s+)")
 _WORD_SPACE_BOUNDARY = re.compile(r"\S+\s+")
@@ -203,14 +217,15 @@ _ABBREV_BEFORE_DOT = re.compile(r"([A-Za-z.]+)\.$")
 
 
 def _is_safe_split_prefix(prefix: str) -> bool:
-    """Return True if ``prefix`` does not leave unclosed inline Markdown or URLs."""
+    """Return True if ``prefix`` does not leave unclosed inline Markdown, math, or URLs."""
     in_code = False
     code_tick_len = 0
+    in_math: str | None = None
+    math_start = -1
     bold_count = 0
     bracket_depth = 0
     paren_after_bracket = 0
     i = 0
-    n = len(prefix)
 
     # Strip leading list markers (* ) so a bullet isn't miscounted as emphasis.
     cleaned_lines = [_LIST_MARKER.sub("", ln, count=1) for ln in prefix.split("\n")]
@@ -219,10 +234,27 @@ def _is_safe_split_prefix(prefix: str) -> bool:
 
     while i < n:
         ch = scan[i]
+        if not in_code:
+            pair = scan[i : i + 2]
+            if in_math == "\\(" and pair == "\\)":
+                in_math = None
+                math_start = -1
+                i += 2
+                continue
+            if in_math == "\\[" and pair == "\\]":
+                in_math = None
+                math_start = -1
+                i += 2
+                continue
+            if in_math is None and pair in ("\\(", "\\["):
+                in_math = pair
+                math_start = i + 2
+                i += 2
+                continue
         if ch == "\\" and i + 1 < n:
             i += 2
             continue
-        if ch == "`":
+        if ch == "`" and in_math is None:
             j = i
             while j < n and scan[j] == "`":
                 j += 1
@@ -236,6 +268,27 @@ def _is_safe_split_prefix(prefix: str) -> bool:
             i = j
             continue
         if in_code:
+            i += 1
+            continue
+        if scan[i : i + 2] == "$$":
+            if in_math == "$$":
+                in_math = None
+                math_start = -1
+            elif in_math is None:
+                in_math = "$$"
+                math_start = i + 2
+            i += 2
+            continue
+        if ch == "$" and in_math in (None, "$"):
+            if in_math == "$":
+                in_math = None
+                math_start = -1
+            elif i + 1 < n and not scan[i + 1].isspace() and scan[i + 1] != "$":
+                in_math = "$"
+                math_start = i + 1
+            i += 1
+            continue
+        if in_math is not None:
             i += 1
             continue
         if ch == "*" and i + 1 < n and scan[i + 1] == "*":
@@ -253,6 +306,15 @@ def _is_safe_split_prefix(prefix: str) -> bool:
         elif ch == ")" and paren_after_bracket > 0:
             paren_after_bracket -= 1
         i += 1
+
+    if in_math in ("$$", "\\(", "\\["):
+        return False
+    if in_math == "$":
+        inner = scan[math_start:]
+        # Hold unclosed `$...` when it looks like math or an in-progress formula token;
+        # don't hold forever on plain currency like "$5, so we...".
+        if any(c in _MATH_HOLD_SIGNAL for c in inner) or not any(c.isspace() for c in inner):
+            return False
 
     return (not in_code) and (bold_count % 2 == 0) and bracket_depth == 0 and paren_after_bracket == 0
 

@@ -135,3 +135,33 @@ def test_single_line_fenced_block_and_generics_preserved():
     out = filter_for_speech(md)
     assert "Before." in out
     assert "Vgs<Vth and Id>0" in out
+
+
+def test_latex_math_is_verbalized_and_currency_preserved():
+    shot = r"Right there on the right rail — the load resistor is locked in at $48\,\Omega$."
+    out = filter_for_speech(shot)
+    assert "48 ohms" in out
+    assert "$" not in out and "\\" not in out and "Omega" not in out
+
+    assert filter_for_speech(r"Single ohm is $1\,\Omega$ and divider is $R_1 = 10\,\text{k}\Omega$.") == (
+        "Single ohm is 1 ohm and divider is R1 equals 10 kilohms."
+    )
+    assert filter_for_speech(r"Cap is $10\,\mu\text{F}$ at $25^\circ\text{C}$.") == (
+        "Cap is 10 microfarads at 25 degrees Celsius."
+    )
+    assert filter_for_speech(r"Root $\sqrt{2}$ and ratio $\frac{1}{2\pi R_1 C_1}$.") == (
+        "Root square root of 2 and ratio 1 over 2 pi R1 C1."
+    )
+    assert filter_for_speech(r"Inline \(x^2 + y^2\) and display \[I = V/R\].") == (
+        "Inline x squared plus y squared and display I equals V/R."
+    )
+    assert filter_for_speech(r"$$V_{out} = V_{in} \cdot \frac{R_2}{R_1 + R_2}$$") == (
+        "Vout equals Vin times R2 over R1 plus R2."
+    )
+    # Currency and escaped dollar stay intact
+    assert filter_for_speech("Costs $5 and $10, or $19.99.") == "Costs $5 and $10, or $19.99."
+    assert filter_for_speech(r"Pay \$48 today.") == "Pay $48 today."
+    # Stray markup and trailing unclosed math openers stripped cleanly
+    assert filter_for_speech("Check *this* $$ now $$") == "Check this now"
+    assert filter_for_speech(r"Trailing opener \[") == "Trailing opener"
+    assert filter_for_speech("Trailing dollar $") == "Trailing dollar"

@@ -682,6 +682,35 @@ def test_incremental_speech_chunker_skips_code_fences_and_preserves_decimals_and
     assert "**" not in joined
 
 
+def test_incremental_speech_chunker_holds_mid_formula_spans():
+    from ima.audio.speech_filter import IncrementalSpeechChunker
+
+    chunker = IncrementalSpeechChunker()
+    deltas = [
+        "Set ",
+        "$R_1 = 10, ",
+        "R_2 = 20\\,\\Omega$. ",
+        "Next step.",
+    ]
+    emitted: list[str] = []
+    for idx, d in enumerate(deltas):
+        got = chunker.feed(d)
+        if idx == 1:
+            assert got == [], f"must not split mid-formula, got {got}"
+        emitted.extend(got)
+    emitted.extend(chunker.finish())
+    assert emitted[0] == "Set R1 equals 10, R2 equals 20 ohms."
+    assert emitted[-1] == "Next step."
+
+    # Also verify \( ... \) and \[ ... \] are not skipped by backslash handling.
+    chunker2 = IncrementalSpeechChunker()
+    assert chunker2.feed(r"Try \(a = 1, ") == []
+    assert chunker2.feed(r"b = 2\). ") == ["Try a equals 1, b equals 2."]
+    assert chunker2.feed("$$\nV = IR\n") == []
+    assert chunker2.feed("$$\nDone.") == []
+    assert chunker2.finish() == ["V equals IR. Done."]
+
+
 async def test_speech_stream_pipelines_pcm_synthesis_and_trims_silence(monkeypatch):
     from ima.audio import tts as tts_mod
 

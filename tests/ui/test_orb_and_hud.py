@@ -711,3 +711,153 @@ def test_hud_distinguishes_listening_and_thinking_capsule_states(qtbot) -> None:
 
     hud.hide_animated()
     assert not hud.isVisible()
+
+
+def test_hud_renders_latex_math_rich_markdown_safety_and_streaming(qtbot, monkeypatch) -> None:
+    from PySide6.QtGui import QDesktopServices
+
+    hud = HudWindow(theme=GlassTheme.DARK)
+    qtbot.addWidget(hud)
+
+    # Exact screenshot regression case
+    screenshot_text = r"Right there on the right rail — the load resistor is locked in at $48\,\Omega$."
+    hud.show_reply(AssistantReply(text=screenshot_text, spoken_text=""), anchor_center=QPoint(1000, 600))
+    rendered = hud.answer_label.text()
+    assert "48 Ω" in rendered
+    assert "$" not in rendered
+    assert "\\" not in rendered
+    assert r"\Omega" not in rendered
+
+    # Currency false-positive guards + escaped dollar
+    currency_text = r"Budget is $5 and $10 (costs $19.99 or $29.99, escaped \$48)."
+    hud.show_reply(AssistantReply(text=currency_text, spoken_text=""), anchor_center=QPoint(1000, 600))
+    currency_html = hud.answer_label.text()
+    assert "$5 and $10" in currency_html
+    assert "$19.99 or $29.99" in currency_html
+    assert "$48" in currency_html
+    assert r"\$" not in currency_html
+
+    # Rich LaTeX math forms (inline + display)
+    latex_text = (
+        r"Cutoff $f_c = \frac{1}{2\pi R_1 C_1}$, root $\sqrt{2}$, "
+        r"divider $R_1 = 10\,\text{k}\Omega$, temp $25^\circ\text{C}$, "
+        r"inline \(x^2 + y^2\), display \[I = V/R\], "
+        "$$V_{out} = V_{in} \\cdot \\frac{R_2}{R_1 + R_2}$$"
+    )
+    hud.show_reply(AssistantReply(text=latex_text, spoken_text=""), anchor_center=QPoint(1000, 600))
+    latex_html = hud.answer_label.text()
+    for unwanted in ("$$", r"\frac", r"\sqrt", r"\text", r"\Omega", r"\(", r"\["):
+        assert unwanted not in latex_html
+    assert "√2" in latex_html
+    assert "25°C" in latex_html
+    assert "10 kΩ" in latex_html
+    assert "<sub>out</sub>" in latex_html
+    assert "<sup>2</sup>" in latex_html
+    assert hud.width() >= 504  # widens for $$ display math
+
+    # Rich Markdown, security (links/images/HTML), tilde fence indentation, and C ptr->next
+    rich_md = (
+        "# Heading\n\n"
+        "**bold** *italic* ***both*** ~~strike~~ `inline code` ptr->next\n\n"
+        "- item one\n"
+        "  - nested item\n"
+        "- [x] done task\n"
+        "- [ ] open task\n\n"
+        "1. first\n2. second\n\n"
+        "> Quoted note\n\n"
+        "| Part | Val |\n| :--- | ---: |\n| R1 | 48 Ω |\n\n"
+        "---\n\n"
+        "~~~python\ndef f():\n    return 1\n~~~\n\n"
+        "[ok](https://example.com) [bad](javascript:alert(1)) "
+        "[local](file:///C:/foo) ![pic](https://example.com/x.png) "
+        "<script>alert(1)</script>"
+    )
+    hud.show_reply(AssistantReply(text=rich_md, spoken_text=""), anchor_center=QPoint(1000, 600))
+    rich_html = hud.answer_label.text()
+    assert "<h1" in rich_html and "Heading" in rich_html
+    assert "<b " in rich_html and "bold" in rich_html
+    assert "<i>" in rich_html and "italic" in rich_html
+    assert "<s>" in rich_html and "strike" in rich_html
+    assert "<code " in rich_html and "inline code" in rich_html
+    assert "ptr-&gt;next" in rich_html
+    assert "<ul " in rich_html and "nested item" in rich_html
+    assert "☑" in rich_html and "☐" in rich_html
+    assert "<ol " in rich_html and "first" in rich_html
+    assert "Quoted note" in rich_html
+    assert "<th " in rich_html and "48 Ω" in rich_html
+    assert "<hr " in rich_html
+    assert "python" in rich_html and "&nbsp;&nbsp;&nbsp;&nbsp;return 1" in rich_html
+    assert 'href="https://example.com"' in rich_html
+    assert "javascript:" not in rich_html
+    assert "file:///" not in rich_html
+    assert "<img" not in rich_html and "[pic]" in rich_html
+    assert "<script>" not in rich_html and "&lt;script&gt;" in rich_html
+
+    # Link click handler only allows http/https
+    opened_urls: list[str] = []
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: opened_urls.append(url.toString()) or True)
+    hud._on_link_activated("https://example.com/docs")
+    hud._on_link_activated("javascript:alert(1)")
+    hud._on_link_activated("file:///C:/Windows/System32/calc.exe")
+    assert opened_urls == ["https://example.com/docs"]
+
+    # Streaming partial tokens never flash unclosed markup
+    for partial in (r"Load is $48\,\Om", "Check **bold", "Run `code", "~~~py\nprint(1)", "$$V_{out} ="):
+        hud._stream_buffer = ""
+        hud.stream_token(partial)
+        p_html = hud.answer_label.text()
+        assert "IMAMATH" not in p_html
+        assert "$$" not in p_html
+        assert "**" not in p_html
+        assert "`" not in p_html
+        assert "~~~" not in p_html
+        assert r"\Om" not in p_html
+
+
+def test_history_drawer_uses_plain_text_and_formats_latex_preview(qtbot) -> None:
+    drawer = HistoryDrawer(theme=GlassTheme.DARK)
+    qtbot.addWidget(drawer)
+
+    pin = PinRecord(
+        id="pin-1",
+        session_id="s-1",
+        visual_note_id="vn-1",
+        label="<b>Unsafe Pin</b>",
+        active=True,
+        created_at=1000,
+    )
+    note = VisualNote(
+        id="vn-1",
+        message_id="m-1",
+        session_id="s-1",
+        app_name="LTspice",
+        window_title="RC.asc",
+        entities={},
+        summary="<i>Raw note</i>",
+        screenshot_path="",
+        created_at=1000,
+    )
+    drawer.set_items(
+        messages=[
+            {
+                "id": "m-1",
+                "role": "assistant",
+                "app_name": "LTspice",
+                "content": r"Locked in **bold** at $48\,\Omega$ and <b>hi</b>.",
+            }
+        ],
+        pins=[pin],
+        notes={"vn-1": note},
+    )
+
+    labels = drawer.findChildren(QLabel)
+    plain_texts = {lbl.text(): lbl.textFormat() for lbl in labels}
+    assert plain_texts["<b>Unsafe Pin</b>"] == Qt.TextFormat.PlainText
+    assert plain_texts["<i>Raw note</i>"] == Qt.TextFormat.PlainText
+    preview_label = next(lbl for lbl in labels if "48 Ω" in lbl.text())
+    assert preview_label.textFormat() == Qt.TextFormat.PlainText
+    assert "bold" in preview_label.text()
+    assert "**" not in preview_label.text()
+    assert "$" not in preview_label.text()
+    assert r"\Omega" not in preview_label.text()
+    assert "<b>hi</b>" in preview_label.text()
