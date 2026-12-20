@@ -1114,3 +1114,508 @@ async def test_controller_continuous_live_mic_loops_and_stops(qtbot, tmp_path: P
     finally:
         await controller.aclose()
         store.close()
+
+
+# ------------------------------------ 9. Work Mode click accuracy & live mic
+
+
+def _invert_window_box_to_crop_box(
+    target_norm: tuple[float, float, float, float],
+    crop_rect: tuple[int, int, int, int],
+    image_size: tuple[int, int],
+) -> list[int]:
+    w, h = float(image_size[0]), float(image_size[1])
+    x0, y0, x1, y1 = crop_rect
+    cw, ch = float(x1 - x0), float(y1 - y0)
+    ty0, tx0, ty1, tx1 = target_norm
+    return [
+        round((ty0 / 1000.0 * h - y0) / ch * 1000.0),
+        round((tx0 / 1000.0 * w - x0) / cw * 1000.0),
+        round((ty1 / 1000.0 * h - y0) / ch * 1000.0),
+        round((tx1 / 1000.0 * w - x0) / cw * 1000.0),
+    ]
+
+
+class _RefineAwareBackend:
+    """Scripted backend that separates normal tool rounds from tool-less refine calls."""
+
+    def __init__(self, rounds: list[list[dict[str, Any]]], refine_reply_fn) -> None:  # noqa: ANN001
+        self._rounds = list(rounds)
+        self._refine_reply_fn = refine_reply_fn
+        self.round_calls = 0
+        self.refine_calls = 0
+        self.seen_tools: list[list[str] | None] = []
+        self.aborted = False
+
+    async def stream_chat(self, messages, tools=None):  # noqa: ANN001
+        if tools is None and len(messages) == 1 and isinstance(messages[0].get("content"), list):
+            first_txt = str(messages[0]["content"][0].get("text") or "")
+            if "cropped, zoomed screenshot" in first_txt:
+                self.refine_calls += 1
+                reply = self._refine_reply_fn(first_txt)
+                yield {"type": "delta", "content": reply}
+                yield {"type": "done"}
+                return
+        idx = self.round_calls
+        self.round_calls += 1
+        self.seen_tools.append(
+            [str(t.get("function", {}).get("name") or "") for t in tools] if tools is not None else None
+        )
+        events = (
+            self._rounds[idx]
+            if idx < len(self._rounds)
+            else [{"type": "delta", "content": "Done."}, {"type": "done"}]
+        )
+        for ev in events:
+            yield ev
+
+    def abort(self) -> None:
+        self.aborted = True
+
+    async def aclose(self) -> None:
+        pass
+
+
+async def test_work_mode_refines_raw_point_click_to_exact_c2_center(qtbot, tmp_path: Path) -> None:
+    from ima.vision.grounding_refine import box_around_point, compute_refine_crop
+
+    win = WindowInfo(hwnd=5150, process_name="ltspice.exe", title="Draft1.asc", rect=(0, 0, 1920, 1020))
+    orig_pt = [385, 617]  # raw miss (~(1185, 393))
+    seed_box = box_around_point(orig_pt, half=28.0)
+    assert seed_box is not None
+    crop_rect = compute_refine_crop(seed_box, (1920, 1020))
+    refined_norm = (355.0, 634.0, 383.0, 641.0)
+    crop_reply = json.dumps({"box_2d": _invert_window_box_to_crop_box(refined_norm, crop_rect, (1920, 1020))})
+
+    backend = _RefineAwareBackend(
+        rounds=[
+            [
+                {
+                    "type": "tool_call",
+                    "id": "tc-c2",
+                    "name": "click",
+                    "arguments": {"point_2d": orig_pt, "label": "C2 capacitor body"},
+                },
+                {"type": "done"},
+            ],
+            [{"type": "delta", "content": "Clicked C2."}, {"type": "done"}],
+        ],
+        refine_reply_fn=lambda _txt: crop_reply,
+    )
+    pointer = _FakePointer()
+    settings = _make_settings(tmp_path, assistant_mode="work", guide_refine_enabled=True, agent_max_steps=4)
+    settings.ensure_data_dirs()
+    store = MemoryStore(settings.db_path)
+    audit = AuditLogger(store, settings.audit_jsonl_path)
+    privacy = PrivacyGuard(settings)
+    policy = ActionPolicy(settings, privacy_guard=privacy, agent_tier1_auto=True)
+    capturer = ScreenCapturer(
+        settings,
+        privacy,
+        window_provider=lambda: win,
+        grab_fn=lambda _rect: Image.new("RGB", (1920, 1020), color=(240, 240, 240)),
+        max_edge=1280,
+    )
+    executor = ActionExecutor(
+        policy,
+        audit,
+        verify_foreground_fn=lambda _t: win,
+        clipboard=_FakeClipboard(),
+        keyboard=_FakeKeyboard(),
+        pointer_backend=pointer,
+        uia_backend=_FakeUia(),
+        elevated_check_fn=lambda _h: False,
+        window_at_point_fn=lambda _x, _y: 5150,
+        password_check_fn=lambda _x, _y: False,
+        own_window_fn=lambda _h: False,
+        sleep_fn=lambda _s: None,
+        is_elevated_fn=lambda: False,
+    )
+    wake = WakeWordListener(lambda _s: None, settings, hotkey_backend=_NoopHotkey())
+    tts = LocalTTS(enabled=False, backends=[_DummyTTSBackend()])
+    controller = ImaController(
+        settings=settings,
+        settings_path=settings.data_dir / "settings.json",
+        store=store,
+        privacy_guard=privacy,
+        capturer=capturer,
+        policy=policy,
+        audit=audit,
+        executor=executor,
+        gateway_client=backend,
+        tts=tts,
+        wake_word=wake,
+        change_gate=ChangeGate(),
+    )
+    qtbot.addWidget(controller.orb)
+    qtbot.addWidget(controller.hud)
+    qtbot.addWidget(controller.safety_sheet)
+    qtbot.addWidget(controller.history_drawer)
+    qtbot.addWidget(controller.tray.settings_dialog)
+    qtbot.addWidget(controller.guide_overlay)
+    try:
+        cap = capturer.capture_foreground(save=False, max_edge=1920)
+        assert cap.width == 1920 and cap.height == 1020
+        reply = await controller.submit_prompt("click C2", capture=cap)
+        assert reply is not None
+        assert backend.refine_calls == 1
+        assert pointer.calls and pointer.calls[0][0] == "click"
+        click_xy = pointer.calls[0][1]
+        assert click_xy == (1224, 376)
+        assert click_xy != (1185, 393)
+    finally:
+        await controller.aclose()
+        store.close()
+
+
+async def test_work_mode_skips_refine_for_element_id_zoom_relative_and_empty_canvas(
+    qtbot,
+    tmp_path: Path,
+) -> None:
+    from ima.vision.ui_elements import UIElement, UIElementTable
+
+    win = WindowInfo(hwnd=6160, process_name="ltspice.exe", title="Draft2.asc", rect=(0, 0, 1000, 1000))
+    table = UIElementTable(
+        elements=[UIElement(id="#29", role="Button", name="Run", rect=(100, 20, 60, 30))],
+    )
+    backend = _RefineAwareBackend(
+        rounds=[
+            [
+                {
+                    "type": "tool_call",
+                    "id": "tc-inspect",
+                    "name": "inspect_region",
+                    "arguments": {"box_2d": [100, 200, 500, 600], "reason": "Zoom on C2"},
+                },
+                {"type": "done"},
+            ],
+            [
+                {
+                    "type": "tool_call",
+                    "id": "tc-eid",
+                    "name": "click",
+                    "arguments": {"element_id": "#29", "point_2d": [35, 130], "label": "Run button"},
+                },
+                {
+                    "type": "tool_call",
+                    "id": "tc-zoom",
+                    "name": "click",
+                    "arguments": {"point_2d": [500, 500], "zoom_relative": True, "label": "C2 capacitor body"},
+                },
+                {
+                    "type": "tool_call",
+                    "id": "tc-empty",
+                    "name": "click",
+                    "arguments": {"point_2d": [800, 800], "label": "empty canvas"},
+                },
+                {"type": "done"},
+            ],
+            [{"type": "delta", "content": "Done."}, {"type": "done"}],
+        ],
+        refine_reply_fn=lambda _txt: '{"box_2d":[400,400,600,600]}',
+    )
+    pointer = _FakePointer()
+    settings = _make_settings(tmp_path, assistant_mode="work", guide_refine_enabled=True, agent_max_steps=4)
+    settings.ensure_data_dirs()
+    store = MemoryStore(settings.db_path)
+    audit = AuditLogger(store, settings.audit_jsonl_path)
+    privacy = PrivacyGuard(settings)
+    policy = ActionPolicy(settings, privacy_guard=privacy, agent_tier1_auto=True)
+    capturer = ScreenCapturer(
+        settings,
+        privacy,
+        window_provider=lambda: win,
+        grab_fn=lambda _rect: Image.new("RGB", (1000, 1000), color=(255, 255, 255)),
+    )
+    executor = ActionExecutor(
+        policy,
+        audit,
+        verify_foreground_fn=lambda _t: win,
+        clipboard=_FakeClipboard(),
+        keyboard=_FakeKeyboard(),
+        pointer_backend=pointer,
+        uia_backend=_FakeUia(),
+        elevated_check_fn=lambda _h: False,
+        window_at_point_fn=lambda _x, _y: 6160,
+        password_check_fn=lambda _x, _y: False,
+        own_window_fn=lambda _h: False,
+        sleep_fn=lambda _s: None,
+        is_elevated_fn=lambda: False,
+    )
+    controller, ctrl_store = _build_controller(
+        qtbot,
+        tmp_path / "skip_ctrl",
+        gateway_client=backend,
+        executor=executor,
+        settings_overrides={"assistant_mode": "work", "guide_refine_enabled": True, "agent_max_steps": 4},
+    )
+    try:
+        cap = capturer.capture_foreground(save=False)
+        cap.ui_elements = table
+        reply = await controller.submit_prompt("test skips", capture=cap)
+        assert reply is not None
+        assert backend.refine_calls == 0
+        clicks = [c[1] for c in pointer.calls if c[0] == "click"]
+        assert clicks[0] == (130, 35)
+        assert clicks[1] == (400, 300)  # crop [40,140,560,660] center
+        assert clicks[2] == (800, 800)
+    finally:
+        await controller.aclose()
+        ctrl_store.close()
+        store.close()
+
+
+def test_build_gui_payload_zoom_relative_maps_exact_physical_px() -> None:
+    from ima.main import _build_gui_payload
+
+    win = WindowInfo(hwnd=77, process_name="ltspice.exe", title="Zoom.asc", rect=(100, 50, 2020, 1070))
+    cap = CaptureResult(
+        window=win,
+        image_bytes=b"",
+        mime_type="image/webp",
+        width=1920,
+        height=1020,
+        window_rect=(100, 50, 1920, 1020),
+        dpi_scale=1.0,
+    )
+    crop = ((400, 200, 1200, 600), (1920, 1020))  # cw=800, ch=400
+    payload_str, _ = _build_gui_payload(
+        ActionType.CLICK,
+        {"point_2d": [500, 250], "zoom_relative": True, "label": "C2"},
+        cap,
+        inspect_crop=crop,
+    )
+    data = json.loads(payload_str)
+    # native (400 + 200, 200 + 200) = (600, 400) + window origin (100, 50) = (700, 450)
+    assert (data["x"], data["y"]) == (700, 450)
+
+    drag_str, _ = _build_gui_payload(
+        ActionType.DRAG,
+        {"point_2d": [0, 0], "to_point_2d": [1000, 1000], "zoom_relative": True, "label": "Wire"},
+        cap,
+        inspect_crop=crop,
+    )
+    drag = json.loads(drag_str)
+    assert (drag["x1"], drag["y1"]) == (500, 250)
+    assert (drag["x2"], drag["y2"]) == (1300, 650)
+
+
+async def test_inspect_region_available_when_guide_overlay_disabled_in_work_mode(qtbot, tmp_path: Path) -> None:
+    backend = _RefineAwareBackend(rounds=[], refine_reply_fn=lambda _t: '{"box_2d":null}')
+    controller, store = _build_controller(
+        qtbot,
+        tmp_path,
+        gateway_client=backend,
+        settings_overrides={"assistant_mode": "work", "guide_overlay_enabled": False},
+    )
+    try:
+        reply = await controller.submit_prompt("inspect the capacitor", capture_screen=True)
+        assert reply is not None
+        assert backend.seen_tools and backend.seen_tools[0] is not None
+        assert "inspect_region" in backend.seen_tools[0]
+        assert "annotate_screen" not in backend.seen_tools[0]
+    finally:
+        await controller.aclose()
+        store.close()
+
+
+async def test_cached_turn1_refined_target_seeds_turn2_gui_refine(
+    qtbot,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import ima.vision.grounding_refine as gr_mod
+
+    win = WindowInfo(hwnd=8181, process_name="ltspice.exe", title="Cache.asc", rect=(0, 0, 1920, 1020))
+    seen_seed_boxes: list[tuple[float, float, float, float]] = []
+    orig_compute_crop = gr_mod.compute_refine_crop
+
+    def spy_compute_crop(box, image_size, **kwargs):  # noqa: ANN001
+        seen_seed_boxes.append(tuple(float(v) for v in box))
+        return orig_compute_crop(box, image_size, **kwargs)
+
+    monkeypatch.setattr(gr_mod, "compute_refine_crop", spy_compute_crop)
+
+    backend = _RefineAwareBackend(
+        rounds=[
+            [
+                {
+                    "type": "tool_call",
+                    "id": "tc-c2-click",
+                    "name": "right_click",
+                    "arguments": {"point_2d": [420, 610], "label": "C2"},
+                },
+                {"type": "done"},
+            ],
+            [{"type": "delta", "content": "Opened C2."}, {"type": "done"}],
+        ],
+        refine_reply_fn=lambda _txt: '{"box_2d":[400,400,600,600]}',
+    )
+    controller, store = _build_controller(
+        qtbot,
+        tmp_path,
+        gateway_client=backend,
+        settings_overrides={"assistant_mode": "work", "guide_refine_enabled": True, "agent_max_steps": 4},
+    )
+    try:
+        cap = CaptureResult(
+            window=win,
+            image_bytes=b"",
+            mime_type="image/webp",
+            width=1920,
+            height=1020,
+            window_rect=(0, 0, 1920, 1020),
+            dpi_scale=1.0,
+            native_image=Image.new("RGB", (1920, 1020), color=(240, 240, 240)),
+        )
+        # Turn 1 cached refined annotation for C2
+        controller._record_refined_target(cap, "C2", (355.0, 634.0, 383.0, 641.0))  # noqa: SLF001
+
+        with caplog.at_level("INFO", logger="ima.main"):
+            reply = await controller.submit_prompt("change that C2 value", capture=cap)
+        assert reply is not None
+        assert seen_seed_boxes
+        assert seen_seed_boxes[0] == (355.0, 634.0, 383.0, 641.0)
+        assert any("Seeded refine from cached annotation" in rec.message for rec in caplog.records)
+
+        # Changing hwnd clears cache
+        other_cap = cap.model_copy(update={"window": _make_win(hwnd=9999)})
+        assert controller._lookup_cached_refined_target(other_cap, "C2", "change C2") is None  # noqa: SLF001
+        assert controller._last_refined_targets == []  # noqa: SLF001
+
+        # start_new_session clears cache
+        controller._record_refined_target(cap, "C2", (355.0, 634.0, 383.0, 641.0))  # noqa: SLF001
+        controller.start_new_session()
+        assert controller._last_refined_targets == []  # noqa: SLF001
+    finally:
+        await controller.aclose()
+        store.close()
+
+
+async def test_work_mode_requests_high_res_capture_max_edge(qtbot, tmp_path: Path) -> None:
+    seen_max_edges: list[int | None] = []
+    win = _make_win(hwnd=2025)
+
+    class _SpyCapturer:
+        def get_foreground_window(self) -> WindowInfo:
+            return win
+
+        def capture_foreground(
+            self,
+            save: bool = True,
+            extract_ui: bool = True,
+            max_edge: int | None = None,
+        ) -> CaptureResult:
+            seen_max_edges.append(max_edge)
+            img = Image.new("RGB", (640, 360), color=(20, 40, 60))
+            return CaptureResult(
+                window=win,
+                image_bytes=b"",
+                mime_type="image/webp",
+                width=640,
+                height=360,
+                window_rect=(0, 0, 640, 360),
+                dpi_scale=1.0,
+                native_image=img,
+            )
+
+    backend = _ScriptedBackend([[{"type": "delta", "content": "ok"}, {"type": "done"}]])
+    controller, store = _build_controller(
+        qtbot,
+        tmp_path,
+        gateway_client=backend,
+        settings_overrides={"assistant_mode": "work", "capture_max_edge": 1280},
+    )
+    controller.capturer = _SpyCapturer()  # type: ignore[assignment]
+    try:
+        await controller.submit_prompt("look at schematic", capture_screen=True)
+        assert seen_max_edges and seen_max_edges[0] is not None and seen_max_edges[0] >= 1920
+
+        # ScreenCapturer itself respects per-call max_edge override
+        settings = _make_settings(tmp_path / "cap", capture_max_edge=1280)
+        sc = ScreenCapturer(
+            settings,
+            PrivacyGuard(settings),
+            window_provider=lambda: WindowInfo(hwnd=1, process_name="ltspice.exe", title="X", rect=(0, 0, 1920, 1020)),
+            grab_fn=lambda _r: Image.new("RGB", (1920, 1020), color=(10, 20, 30)),
+            max_edge=1280,
+        )
+        res_default = sc.capture_foreground(save=False, extract_ui=False)
+        res_work = sc.capture_foreground(save=False, extract_ui=False, max_edge=1920)
+        assert res_default.width == 1280
+        assert res_work.width == 1920 and res_work.height == 1020
+    finally:
+        await controller.aclose()
+        store.close()
+
+
+async def test_live_mic_never_shows_done_until_user_says_done(qtbot, tmp_path: Path) -> None:
+    from ima.actions.instant import InstantCommandMatcher
+
+    matcher = InstantCommandMatcher()
+    for phrase in (
+        "done",
+        "done now",
+        "you're done",
+        "i am done",
+        "we are done",
+        "that is all",
+        "finished",
+        "okay done",
+        "ok done",
+        "thanks done",
+        "thank you ima",
+        "thanks ima",
+    ):
+        cmd = matcher.match_control(phrase)
+        assert cmd is not None and cmd.kind == "live_mic_off", phrase
+
+    backend = _ScriptedBackend([
+        [{"type": "delta", "content": "Finished clicking."}, {"type": "done"}],
+    ])
+    # Turn 1: real task wav -> Turn 2: empty WAV (silence timeout) -> Turn 3: blank transcript -> Turn 4: "okay done"
+    recorder = _ScriptedRecorder([b"wav1", b"", b"wav3", b"wav4"])
+    controller, store = _build_controller(
+        qtbot,
+        tmp_path,
+        gateway_client=backend,
+        recorder=recorder,
+        settings_overrides={"assistant_mode": "work"},
+    )
+    transcripts = iter(["click ok", "", "okay done"])
+
+    async def fake_transcribe(_wav: bytes, *, skip_local: bool = False) -> str:
+        return next(transcripts)
+
+    controller._transcribe_voice = fake_transcribe  # type: ignore[method-assign]  # noqa: SLF001
+    work_steps: list[tuple[str, bool]] = []
+    orig_show_work_step = controller.hud.show_work_step
+
+    def spy_show_work_step(text: str, *, done: bool = False, anchor_center=None) -> None:  # noqa: ANN001
+        work_steps.append((text, done))
+        orig_show_work_step(text, done=done, anchor_center=anchor_center)
+
+    controller.hud.show_work_step = spy_show_work_step  # type: ignore[method-assign]
+    try:
+        controller.set_live_mic(True, start_turn=False)
+        await controller.handle_voice_turn(source="live_mic")
+        assert controller._live_mic_active is True  # noqa: SLF001
+        assert not any(t.lower() == "done" and d for t, d in work_steps)
+
+        # Let the continuous loop run through silence (b""), blank transcript (""), and finally "okay done"
+        deadline = time.monotonic() + 4.0
+        while not (recorder.calls >= 4 and not controller.hud.live_mic_active):
+            if time.monotonic() >= deadline:
+                raise AssertionError(
+                    f"Live mic did not continue through silence and stop on 'okay done' "
+                    f"(calls={recorder.calls}, active={controller.hud.live_mic_active}, steps={work_steps})"
+                )
+            await asyncio.sleep(0.02)
+
+        assert controller._live_mic_active is False  # noqa: SLF001
+        done_events = [(t, d) for t, d in work_steps if t.lower() == "done" and d]
+        assert len(done_events) == 1
+    finally:
+        await controller.aclose()
+        store.close()

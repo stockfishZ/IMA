@@ -33,6 +33,7 @@ RETRY_MIN_CROP_FRAC = 0.35
 _MIN_RETRY_BUDGET_S = 0.3
 DEFAULT_MAX_EDGE = 1024
 POINT_HALF_EXTENT = 20.0
+GUI_POINT_HALF_EXTENT = 28.0
 MAX_REFINES_PER_CALL = 3
 
 ModelCall = Callable[[list[dict[str, Any]]], Awaitable[str]]
@@ -40,6 +41,24 @@ Box2D = tuple[float, float, float, float]  # (ymin, xmin, ymax, xmax)
 PixelRect = tuple[int, int, int, int]  # (x0, y0, x1, y1), exclusive end
 
 _SKIP_KINDS = {AnnotationKind.ERASE, AnnotationKind.CLEAR}
+_GUI_REFINE_ACTIONS = frozenset({"click", "double_click", "right_click", "move_mouse", "drag", "scroll"})
+_CANVAS_DISMISS_LABEL_RE = re.compile(
+    r"\b(?:empty|blank|canvas|background|dismiss|outside|nowhere)\b",
+    re.IGNORECASE,
+)
+
+
+def is_canvas_dismiss_label(label: str) -> bool:
+    """Return True when a GUI target label explicitly describes empty/dismiss space."""
+    return bool(_CANVAS_DISMISS_LABEL_RE.search(label or ""))
+
+
+def extract_gui_seed_box(args: dict[str, Any], *, point_half: float = GUI_POINT_HALF_EXTENT) -> Box2D | None:
+    """Extract a normalized 0-1000 seed box from GUI ``box_2d`` or ``point_2d``/``start_point_2d``."""
+    box = normalize_box_2d(args.get("box_2d"))
+    if box is not None:
+        return box
+    return box_around_point(args.get("point_2d") or args.get("start_point_2d"), half=point_half)
 
 
 @dataclass(frozen=True)
@@ -754,3 +773,105 @@ async def refine_annotation_payload(
     if not outcomes:
         return payload, []
     return json.dumps(_rebuild_payload(obj, new_items), ensure_ascii=False), outcomes
+
+
+async def refine_gui_target(
+    action_name: str,
+    args: dict[str, Any],
+    image: Any,
+    model_call: ModelCall,
+    *,
+    timeout: float,
+    context: str = "",
+    seed_box_override: Box2D | None = None,
+    max_edge: int = DEFAULT_MAX_EDGE,
+) -> tuple[dict[str, Any], RefineOutcome | None]:
+    """Refine a single non-``element_id`` GUI action target using native-resolution crops.
+
+    Returns ``(updated_args, outcome)``. Skips ``element_id``, ``zoom_relative``, raw pixel-only
+    calls without ``point_2d``/``box_2d``, and explicit empty-canvas/dismiss labels. On any
+    refine failure or timeout, returns the original ``args`` and ``None``.
+    """
+    action_norm = str(action_name or "").strip().lower()
+    if image is None or not isinstance(args, dict) or action_norm not in _GUI_REFINE_ACTIONS:
+        return args, None
+    raw_eid = args.get("element_id")
+    if raw_eid is not None and str(raw_eid).strip():
+        return args, None
+    if args.get("zoom_relative"):
+        return args, None
+    raw_label = str(args.get("label") or "").strip()
+    if raw_label and is_canvas_dismiss_label(raw_label):
+        return args, None
+
+    orig_seed = extract_gui_seed_box(args)
+    if orig_seed is None:
+        return args, None
+
+    seed_box = seed_box_override if seed_box_override is not None else orig_seed
+    target = raw_label or (context or "").strip()[:120]
+
+    load_fn = getattr(image, "load", None)
+    if callable(load_fn):
+        load_fn()
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.1, float(timeout))
+    refined, retried_wide, crop_rect = await _refine_box_detailed(
+        image,
+        seed_box,
+        target,
+        model_call,
+        timeout=timeout,
+        context=context,
+        max_edge=max_edge,
+        deadline=deadline,
+    )
+    updated = dict(args)
+    outcome: RefineOutcome | None = None
+    if refined is not None:
+        ymin, xmin, ymax, xmax = refined
+        updated["box_2d"] = [ymin, xmin, ymax, xmax]
+        updated["point_2d"] = [(ymin + ymax) * 0.5, (xmin + xmax) * 0.5]
+        updated.pop("start_point_2d", None)
+        for k in ("x", "y", "x1", "y1"):
+            updated.pop(k, None)
+        outcome = RefineOutcome(
+            index=0,
+            target=target,
+            original=seed_box,
+            refined=refined,
+            retried_wide=retried_wide,
+            crop_rect=crop_rect,
+        )
+
+    if action_norm == "drag":
+        end_box = normalize_box_2d(args.get("to_box_2d"))
+        if end_box is not None:
+            remaining = deadline - loop.time()
+            if remaining > 0.05:
+                end_label = str(args.get("to_label") or "").strip() or (
+                    f"destination of {target}" if target else "drag destination"
+                )
+                if not is_canvas_dismiss_label(end_label):
+                    end_refined, _, _ = await _refine_box_detailed(
+                        image,
+                        end_box,
+                        end_label,
+                        model_call,
+                        timeout=remaining,
+                        context=context,
+                        max_edge=max_edge,
+                        deadline=deadline,
+                    )
+                    if end_refined is not None:
+                        ey0, ex0, ey1, ex1 = end_refined
+                        updated["to_box_2d"] = [ey0, ex0, ey1, ex1]
+                        updated["to_point_2d"] = [(ey0 + ey1) * 0.5, (ex0 + ex1) * 0.5]
+                        updated.pop("end_point_2d", None)
+                        for k in ("x2", "y2", "end_x", "end_y"):
+                            updated.pop(k, None)
+
+    if outcome is None and updated == args:
+        return args, None
+    return updated, outcome

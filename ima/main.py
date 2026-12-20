@@ -101,14 +101,27 @@ from ima.vision.capture import (
     exclude_window_from_capture,
     extract_ui_for_capture,
 )
-from ima.vision.change_gate import ChangeGate
-from ima.vision.grounding_refine import apply_zoom_relative_payload, refine_annotation_payload
+from ima.vision.change_gate import ChangeGate, diff_score, thumbnail
+from ima.vision.grounding_refine import (
+    apply_zoom_relative_payload,
+    box_around_point,
+    crop_box_to_window_box,
+    is_canvas_dismiss_label,
+    normalize_box_2d,
+    refine_annotation_payload,
+    refine_gui_target,
+)
 from ima.vision.privacy_guard import PrivacyBlockedError, PrivacyGuard
 
 log = logging.getLogger(__name__)
 
 DEFAULT_STT_PROMPT = "IMA, Hey IMA."
 MAX_TOOL_ROUNDS = 4
+_WORK_CAPTURE_MIN_MAX_EDGE = 1920
+_REFINED_TARGET_CACHE_MAX = 16
+_REFINED_TARGET_TTL_S = 90.0
+_REFINED_TARGET_MAX_MAD = 15.0
+_DESIGNATOR_TOKEN_RE = re.compile(r"\b[A-Za-z]{1,3}\d+\b")
 
 # OpenAI-compatible tool definitions exposed to the VLM.
 # Every proposed tool call is validated deterministically by ActionPolicy and gated by SafetySheet.
@@ -260,7 +273,9 @@ IMA_TOOLS: list[dict[str, Any]] = [
             "name": ActionType.CLICK.value,
             "description": (
                 "Left-click a UI control or screen coordinate. Prefer element_id ('#N' from Visible UI controls), "
-                "or pass point_2d: [y, x] / box_2d: [ymin, xmin, ymax, xmax] in 0-1000 normalized window coords."
+                "or pass tight box_2d: [ymin, xmin, ymax, xmax] / point_2d: [y, x] in 0-1000 normalized window coords. "
+                "For dense schematics/canvases without '#id', aim at the symbol body (plates, coil, gate, resistor zigzag — "
+                "NOT floating text labels) or call inspect_region first and pass zoom_relative: true. Always include a specific label."
             ),
             "parameters": {
                 "type": "object",
@@ -269,19 +284,24 @@ IMA_TOOLS: list[dict[str, Any]] = [
                     "point_2d": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "Target point [y, x] in 0-1000 normalized window coordinates.",
+                        "description": "Target point [y, x] in 0-1000 normalized window coords (symbol body, not floating label).",
                     },
                     "box_2d": {
                         "type": "array",
                         "items": {"type": "number"},
-                        "description": "Target bounding box [ymin, xmin, ymax, xmax] in 0-1000 normalized window coordinates.",
+                        "description": "Target bounding box [ymin, xmin, ymax, xmax] in 0-1000 normalized coords around the exact symbol/control.",
+                    },
+                    "zoom_relative": {
+                        "type": "boolean",
+                        "description": "Set true when point_2d/box_2d are 0-1000 relative to the most recent inspect_region zoomed crop.",
                     },
                     "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
                     "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
                     "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button."},
                     "prefer_uia": {"type": "boolean", "description": "Try UI Automation invoke before SendInput click."},
-                    "label": {"type": "string", "description": "Short human-readable description of the control."},
+                    "label": {"type": "string", "description": "Required specific target label, e.g. 'C2 capacitor body' or 'OK button'."},
                 },
+                "required": ["label"],
             },
         },
     },
@@ -291,7 +311,9 @@ IMA_TOOLS: list[dict[str, Any]] = [
             "name": ActionType.DOUBLE_CLICK.value,
             "description": (
                 "Double-click a UI control or screen coordinate using element_id ('#N'), "
-                "point_2d: [y, x] / box_2d in 0-1000 normalized coords, or physical x/y."
+                "tight box_2d / point_2d: [y, x] in 0-1000 normalized coords, or physical x/y. "
+                "For dense schematics/canvases without '#id', aim at the symbol body (not floating text labels) "
+                "or call inspect_region first with zoom_relative: true. Always include a specific label."
             ),
             "parameters": {
                 "type": "object",
@@ -299,11 +321,16 @@ IMA_TOOLS: list[dict[str, Any]] = [
                     "element_id": {"type": "string", "description": "UI control ID like '#12'."},
                     "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [y, x] (0-1000)."},
                     "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "zoom_relative": {
+                        "type": "boolean",
+                        "description": "Set true when point_2d/box_2d are 0-1000 relative to the most recent inspect_region zoomed crop.",
+                    },
                     "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
                     "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
                     "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button."},
-                    "label": {"type": "string", "description": "Short label describing the target."},
+                    "label": {"type": "string", "description": "Required specific target label, e.g. 'C2 capacitor body' or 'file item'."},
                 },
+                "required": ["label"],
             },
         },
     },
@@ -313,7 +340,9 @@ IMA_TOOLS: list[dict[str, Any]] = [
             "name": ActionType.RIGHT_CLICK.value,
             "description": (
                 "Right-click a UI control or screen coordinate to open a context menu, using element_id ('#N'), "
-                "point_2d: [y, x] / box_2d in 0-1000 normalized coords, or physical x/y."
+                "tight box_2d / point_2d: [y, x] in 0-1000 normalized coords, or physical x/y. "
+                "For dense schematics/canvases without '#id', aim at the symbol body (not floating text labels) "
+                "or call inspect_region first with zoom_relative: true. Always include a specific label."
             ),
             "parameters": {
                 "type": "object",
@@ -321,10 +350,15 @@ IMA_TOOLS: list[dict[str, Any]] = [
                     "element_id": {"type": "string", "description": "UI control ID like '#12'."},
                     "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [y, x] (0-1000)."},
                     "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "zoom_relative": {
+                        "type": "boolean",
+                        "description": "Set true when point_2d/box_2d are 0-1000 relative to the most recent inspect_region zoomed crop.",
+                    },
                     "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
                     "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
-                    "label": {"type": "string", "description": "Short label describing the target."},
+                    "label": {"type": "string", "description": "Required specific target label, e.g. 'C2 capacitor body' or 'R1 resistor body'."},
                 },
+                "required": ["label"],
             },
         },
     },
@@ -334,7 +368,8 @@ IMA_TOOLS: list[dict[str, Any]] = [
             "name": ActionType.MOVE_MOUSE.value,
             "description": (
                 "Move/hover the mouse pointer over a UI control or coordinate using element_id ('#N'), "
-                "point_2d: [y, x] / box_2d in 0-1000 normalized coords, or physical x/y."
+                "tight box_2d / point_2d: [y, x] in 0-1000 normalized coords, or physical x/y. "
+                "Always include a specific label."
             ),
             "parameters": {
                 "type": "object",
@@ -342,10 +377,15 @@ IMA_TOOLS: list[dict[str, Any]] = [
                     "element_id": {"type": "string", "description": "UI control ID like '#12'."},
                     "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [y, x] (0-1000)."},
                     "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "zoom_relative": {
+                        "type": "boolean",
+                        "description": "Set true when point_2d/box_2d are 0-1000 relative to the most recent inspect_region zoomed crop.",
+                    },
                     "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
                     "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
-                    "label": {"type": "string", "description": "Short label describing the target."},
+                    "label": {"type": "string", "description": "Required specific target label describing what to hover."},
                 },
+                "required": ["label"],
             },
         },
     },
@@ -354,8 +394,9 @@ IMA_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": ActionType.DRAG.value,
             "description": (
-                "Drag from a start point to an end point using point_2d/to_point_2d in 0-1000 normalized "
-                "window coords, element_id for start, or physical (x1, y1)/(x2, y2) coordinates."
+                "Drag from a start point to an end point using point_2d/box_2d and to_point_2d/to_box_2d in 0-1000 "
+                "normalized window coords, element_id for start, or physical (x1, y1)/(x2, y2) coordinates. "
+                "Always include a specific label."
             ),
             "parameters": {
                 "type": "object",
@@ -364,6 +405,11 @@ IMA_TOOLS: list[dict[str, Any]] = [
                     "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Start point [y, x] (0-1000)."},
                     "to_point_2d": {"type": "array", "items": {"type": "number"}, "description": "End point [y, x] (0-1000)."},
                     "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Optional start box [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "to_box_2d": {"type": "array", "items": {"type": "number"}, "description": "Optional end box [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "zoom_relative": {
+                        "type": "boolean",
+                        "description": "Set true when point_2d/box_2d/to_point_2d/to_box_2d are relative to the most recent inspect_region crop.",
+                    },
                     "x": {"type": "integer", "description": "Optional physical start X pixel."},
                     "y": {"type": "integer", "description": "Optional physical start Y pixel."},
                     "x1": {"type": "integer", "description": "Optional physical start X pixel (alias of x)."},
@@ -371,8 +417,9 @@ IMA_TOOLS: list[dict[str, Any]] = [
                     "x2": {"type": "integer", "description": "Optional physical end X pixel."},
                     "y2": {"type": "integer", "description": "Optional physical end Y pixel."},
                     "button": {"type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button."},
-                    "label": {"type": "string", "description": "Short label describing the drag."},
+                    "label": {"type": "string", "description": "Required specific label describing the drag target."},
                 },
+                "required": ["label"],
             },
         },
     },
@@ -382,7 +429,7 @@ IMA_TOOLS: list[dict[str, Any]] = [
             "name": ActionType.SCROLL.value,
             "description": (
                 "Scroll the mouse wheel at a target point or control. Negative dy scrolls down; "
-                "positive dy scrolls up. Positive dx scrolls right."
+                "positive dy scrolls up. Positive dx scrolls right. Always include a specific label."
             ),
             "parameters": {
                 "type": "object",
@@ -390,12 +437,17 @@ IMA_TOOLS: list[dict[str, Any]] = [
                     "element_id": {"type": "string", "description": "Optional UI control ID to scroll over."},
                     "point_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [y, x] (0-1000)."},
                     "box_2d": {"type": "array", "items": {"type": "number"}, "description": "Target [ymin, xmin, ymax, xmax] (0-1000)."},
+                    "zoom_relative": {
+                        "type": "boolean",
+                        "description": "Set true when point_2d/box_2d are 0-1000 relative to the most recent inspect_region zoomed crop.",
+                    },
                     "x": {"type": "integer", "description": "Optional physical virtual-screen X pixel."},
                     "y": {"type": "integer", "description": "Optional physical virtual-screen Y pixel."},
                     "dx": {"type": "integer", "description": "Horizontal wheel ticks."},
                     "dy": {"type": "integer", "description": "Vertical wheel ticks (negative=down, positive=up)."},
-                    "label": {"type": "string", "description": "Short label describing the scroll."},
+                    "label": {"type": "string", "description": "Required specific label describing the region to scroll."},
                 },
+                "required": ["label"],
             },
         },
     },
@@ -619,15 +671,47 @@ def _lookup_ui_element(capture: CaptureResult | None, raw_element_id: Any) -> An
     return None
 
 
+def _map_zoom_relative_point(
+    pt: Any,
+    inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None,
+) -> list[float] | None:
+    if inspect_crop is None or not isinstance(pt, (list, tuple)) or len(pt) != 2:
+        return None
+    try:
+        py, px = float(pt[0]), float(pt[1])
+    except (TypeError, ValueError):
+        return None
+    crop_rect, image_size = inspect_crop
+    wy, wx, _, _ = crop_box_to_window_box((py, px, py, px), crop_rect, image_size)
+    return [wy, wx]
+
+
+def _map_zoom_relative_box(
+    box: Any,
+    inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None,
+) -> list[float] | None:
+    if inspect_crop is None:
+        return None
+    norm = normalize_box_2d(box)
+    if norm is None:
+        return None
+    crop_rect, image_size = inspect_crop
+    wy0, wx0, wy1, wx1 = crop_box_to_window_box(norm, crop_rect, image_size)
+    return [wy0, wx0, wy1, wx1]
+
+
 def _build_gui_payload(
     action_type: ActionType,
     args: dict[str, Any],
     capture: CaptureResult | None,
+    *,
+    inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None,
 ) -> tuple[str, str]:
     """Resolve GUI args into a physical-pixel JSON payload and concise default label."""
     target_window = capture.window if capture is not None else None
     win_rect = _capture_window_rect(capture)
     gui_data: dict[str, Any] = {}
+    use_zoom = bool(args.get("zoom_relative")) and inspect_crop is not None
 
     rect: tuple[int, int, int, int] | None = None
     px_x: int | None = None
@@ -653,12 +737,18 @@ def _build_gui_payload(
                 element_role = str(getattr(el, "role", "") or "").strip()
 
     if px_x is None or px_y is None:
-        mapped_pt = _map_norm_point(args.get("point_2d") or args.get("start_point_2d"), win_rect)
+        raw_pt = args.get("point_2d") or args.get("start_point_2d")
+        if use_zoom and raw_pt is not None:
+            raw_pt = _map_zoom_relative_point(raw_pt, inspect_crop) or raw_pt
+        mapped_pt = _map_norm_point(raw_pt, win_rect)
         if mapped_pt is not None:
             px_x, px_y = mapped_pt
 
     if rect is None and "box_2d" in args:
-        mapped_box = _map_norm_box(args.get("box_2d"), win_rect)
+        raw_box = args.get("box_2d")
+        if use_zoom and raw_box is not None:
+            raw_box = _map_zoom_relative_box(raw_box, inspect_crop) or raw_box
+        mapped_box = _map_norm_box(raw_box, win_rect)
         if mapped_box is not None:
             rect = mapped_box
             if px_x is None or px_y is None:
@@ -678,12 +768,23 @@ def _build_gui_payload(
         gui_data["y"] = px_y
 
     if action_type == ActionType.DRAG:
-        end_pt = _map_norm_point(args.get("to_point_2d") or args.get("end_point_2d"), win_rect)
+        raw_end_pt = args.get("to_point_2d") or args.get("end_point_2d")
+        if use_zoom and raw_end_pt is not None:
+            raw_end_pt = _map_zoom_relative_point(raw_end_pt, inspect_crop) or raw_end_pt
+        end_pt = _map_norm_point(raw_end_pt, win_rect)
         if end_pt is not None:
             px_x2, px_y2 = end_pt
         else:
-            px_x2 = _coerce_int(args.get("x2", args.get("end_x")))
-            px_y2 = _coerce_int(args.get("y2", args.get("end_y")))
+            raw_end_box = args.get("to_box_2d")
+            if use_zoom and raw_end_box is not None:
+                raw_end_box = _map_zoom_relative_box(raw_end_box, inspect_crop) or raw_end_box
+            end_box = _map_norm_box(raw_end_box, win_rect) if raw_end_box is not None else None
+            if end_box is not None:
+                px_x2 = end_box[0] + end_box[2] // 2
+                px_y2 = end_box[1] + end_box[3] // 2
+            else:
+                px_x2 = _coerce_int(args.get("x2", args.get("end_x")))
+                px_y2 = _coerce_int(args.get("y2", args.get("end_y")))
         if px_x is not None:
             gui_data["x1"] = px_x
         if px_y is not None:
@@ -864,6 +965,8 @@ def _format_capture_user_message(capture: CaptureResult, tool_summary: str) -> d
 def _build_action_proposal(
     tool_event: dict[str, Any],
     capture: CaptureResult | None,
+    *,
+    inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None,
 ) -> ActionProposal | None:
     """Convert a parsed GatewayClient tool_call event into an ActionProposal."""
     raw_name = str(tool_event.get("name") or "").strip()
@@ -933,7 +1036,7 @@ def _build_action_proposal(
         default_label = "Inspect screen region"
         nominal_tier = PermissionTier.READ_ONLY
     elif action_type in _GUI_ACTIONS:
-        payload, default_label = _build_gui_payload(action_type, args, capture)
+        payload, default_label = _build_gui_payload(action_type, args, capture, inspect_crop=inspect_crop)
         nominal_tier = (
             PermissionTier.STATE_CHANGING
             if action_type in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE, ActionType.PRESS_KEY)
@@ -1443,6 +1546,7 @@ class ImaController(QObject):
         self._safety_waiter_proposal_id: str | None = None
         self._last_capture: CaptureResult | None = None
         self._last_inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None
+        self._last_refined_targets: list[dict[str, Any]] = []
         self._last_user_message_id: str | None = None
         self._last_reply: AssistantReply | None = None
         self._last_visual_note_id: str | None = None
@@ -1949,6 +2053,8 @@ class ImaController(QObject):
     def _hide_work_pill_and_cursor(self) -> None:
         if hasattr(self.guide_overlay, "hide_cursor"):
             self.guide_overlay.hide_cursor()
+        if self._live_mic_active:
+            return
         mode = getattr(self.hud, "capsule_mode", "")
         if self.hud.isVisible() and not self.hud.is_chat_mode() and mode in ("working", "work_done"):
             self.hud.hide_animated()
@@ -2332,11 +2438,11 @@ class ImaController(QObject):
                 self._set_idle_or_offline()
             if hasattr(self.hud, "show_work_step"):
                 self.hud.show_work_step(
-                    "Done listening",
+                    "Done",
                     done=True,
                     anchor_center=self.orb.center_point(),
                 )
-                self._schedule_work_pill_hide(1500)
+                self._schedule_work_pill_hide(1600)
             return
 
         if start_turn and (self._active_turn_task is None or self._active_turn_task.done()):
@@ -2345,17 +2451,28 @@ class ImaController(QObject):
                     self.handle_voice_turn(source="live_mic")
                 )
 
+    def _disable_live_mic_quietly(self) -> None:
+        """Stop continuous live mic without showing the 'Done' notification."""
+        self._live_mic_active = False
+        if hasattr(self.hud, "set_live_mic_active"):
+            self.hud.set_live_mic_active(False)
+        if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
+            self._live_mic_wait_task.cancel()
+        self._live_mic_wait_task = None
+
     def _on_hud_live_mic_toggled(self) -> None:
         self.set_live_mic(False)
 
-    def _schedule_live_mic_continue(self, completed_seq: int) -> None:
+    def _schedule_live_mic_continue(self, completed_seq: int, *, delay_s: float = 0.20) -> None:
         if not self._live_mic_active or self._stopped:
             return
         if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
             self._live_mic_wait_task.cancel()
-        self._live_mic_wait_task = self._schedule_coro(self._await_and_relisten(completed_seq))
+        self._live_mic_wait_task = self._schedule_coro(
+            self._await_and_relisten(completed_seq, delay_s=delay_s)
+        )
 
-    async def _await_and_relisten(self, completed_seq: int) -> None:
+    async def _await_and_relisten(self, completed_seq: int, *, delay_s: float = 0.20) -> None:
         try:
             tts_task = self._tts_task
             if tts_task is not None and not tts_task.done():
@@ -2367,15 +2484,13 @@ class ImaController(QObject):
                 if not self._live_mic_active or self._stopped or completed_seq != self._turn_seq:
                     return
                 await asyncio.sleep(0.05)
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(max(0.05, float(delay_s)))
             if not self._live_mic_active or self._stopped or completed_seq != self._turn_seq:
                 return
             if self._pending_proposal is not None:
                 return
             if self.gateway_client is None or not self.orb.gpu_connected:
-                self._live_mic_active = False
-                if hasattr(self.hud, "set_live_mic_active"):
-                    self.hud.set_live_mic_active(False)
+                self._disable_live_mic_quietly()
                 return
             self._active_turn_task = self._schedule_coro(
                 self.handle_voice_turn(source="live_mic")
@@ -2487,6 +2602,7 @@ class ImaController(QObject):
         turn_clock: TurnClock | None = None,
         extract_ui: bool = True,
         check_change_gate: bool = True,
+        max_edge: int | None = None,
     ) -> tuple[CaptureResult | None, bool]:
         """Capture foreground window after privacy check. Returns (capture, blocked)."""
         hidden_hwnds: list[int] = []
@@ -2511,14 +2627,25 @@ class ImaController(QObject):
         if turn_clock is not None:
             turn_clock.mark_capture_start()
         try:
-            if _accepts_kwarg(self.capturer.capture_foreground, "extract_ui"):
-                capture = await asyncio.to_thread(
-                    self.capturer.capture_foreground,
-                    True,
-                    extract_ui=extract_ui,
+            effective_max_edge = (
+                max_edge
+                if max_edge is not None
+                else (
+                    max(int(self.settings.capture_max_edge), _WORK_CAPTURE_MIN_MAX_EDGE)
+                    if self.assistant_mode == AssistantMode.WORK
+                    else None
                 )
-            else:
-                capture = await asyncio.to_thread(self.capturer.capture_foreground, True)
+            )
+            cap_kwargs: dict[str, Any] = {}
+            if _accepts_kwarg(self.capturer.capture_foreground, "extract_ui"):
+                cap_kwargs["extract_ui"] = extract_ui
+            if effective_max_edge is not None and _accepts_kwarg(self.capturer.capture_foreground, "max_edge"):
+                cap_kwargs["max_edge"] = effective_max_edge
+            capture = await asyncio.to_thread(
+                self.capturer.capture_foreground,
+                True,
+                **cap_kwargs,
+            )
         except PrivacyBlockedError as exc:
             if turn_clock is not None:
                 turn_clock.mark_capture_done()
@@ -2642,8 +2769,197 @@ class ImaController(QObject):
             return prop
         if not outcomes:
             return prop
+        for outcome in outcomes:
+            self._record_refined_target(cap, outcome.target, outcome.refined)
         log.debug("Refined %d annotation(s): %s", len(outcomes), outcomes)
         return prop.model_copy(update={"payload": new_payload})
+
+    def _prune_refined_targets(self, now: float | None = None) -> None:
+        cur = time.monotonic() if now is None else now
+        self._last_refined_targets = [
+            entry
+            for entry in self._last_refined_targets
+            if (cur - float(entry.get("timestamp", 0.0))) <= _REFINED_TARGET_TTL_S
+        ][-_REFINED_TARGET_CACHE_MAX:]
+
+    @staticmethod
+    def _capture_thumbnail(cap: CaptureResult | None) -> Any:
+        if cap is None:
+            return None
+        img = getattr(cap, "native_image", None)
+        if img is not None:
+            try:
+                return thumbnail(img)
+            except Exception:
+                return None
+        raw_bytes = getattr(cap, "image_bytes", None)
+        if raw_bytes:
+            try:
+                import io
+                from PIL import Image
+
+                with Image.open(io.BytesIO(raw_bytes)) as opened:
+                    opened.load()
+                    return thumbnail(opened)
+            except Exception:
+                return None
+        return None
+
+    def _record_refined_target(
+        self,
+        cap: CaptureResult | None,
+        label: str,
+        norm_box: tuple[float, float, float, float],
+    ) -> None:
+        target = (label or "").strip()
+        if not target or cap is None or cap.window is None:
+            return
+        now = time.monotonic()
+        self._prune_refined_targets(now)
+        hwnd = int(cap.window.hwnd)
+        if self._last_refined_targets and any(int(e.get("hwnd", 0)) != hwnd for e in self._last_refined_targets):
+            self._last_refined_targets.clear()
+        norm_low = target.lower()
+        self._last_refined_targets = [
+            e for e in self._last_refined_targets if str(e.get("label", "")).lower() != norm_low
+        ]
+        phys_rect = _map_norm_box(list(norm_box), _capture_window_rect(cap))
+        self._last_refined_targets.append(
+            {
+                "hwnd": hwnd,
+                "label": target,
+                "norm_box": tuple(float(v) for v in norm_box),
+                "phys_rect": phys_rect,
+                "timestamp": now,
+                "thumb": self._capture_thumbnail(cap),
+            }
+        )
+        if len(self._last_refined_targets) > _REFINED_TARGET_CACHE_MAX:
+            del self._last_refined_targets[: len(self._last_refined_targets) - _REFINED_TARGET_CACHE_MAX]
+
+    def _lookup_cached_refined_target(
+        self,
+        cap: CaptureResult | None,
+        label: str,
+        prompt: str,
+    ) -> dict[str, Any] | None:
+        if cap is None or cap.window is None or not self._last_refined_targets:
+            return None
+        now = time.monotonic()
+        self._prune_refined_targets(now)
+        if not self._last_refined_targets:
+            return None
+        hwnd = int(cap.window.hwnd)
+        if any(int(e.get("hwnd", 0)) != hwnd for e in self._last_refined_targets):
+            self._last_refined_targets.clear()
+            return None
+        label_low = (label or "").strip().lower()
+        prompt_low = (prompt or "").strip().lower()
+        label_desigs = {m.lower() for m in _DESIGNATOR_TOKEN_RE.findall(label_low)}
+        prompt_desigs = {m.lower() for m in _DESIGNATOR_TOKEN_RE.findall(prompt_low)}
+        cur_thumb = self._capture_thumbnail(cap)
+        for entry in reversed(self._last_refined_targets):
+            cached_label = str(entry.get("label") or "").strip().lower()
+            if not cached_label:
+                continue
+            matched = False
+            if label_low and cached_label == label_low:
+                matched = True
+            elif len(cached_label) >= 2 and (
+                (label_low and re.search(rf"\b{re.escape(cached_label)}\b", label_low))
+                or (prompt_low and re.search(rf"\b{re.escape(cached_label)}\b", prompt_low))
+            ):
+                matched = True
+            elif len(label_low) >= 2 and re.search(rf"\b{re.escape(label_low)}\b", cached_label):
+                matched = True
+            else:
+                cached_desigs = {m.lower() for m in _DESIGNATOR_TOKEN_RE.findall(cached_label)}
+                if cached_desigs and (cached_desigs & (label_desigs or prompt_desigs)):
+                    matched = True
+            if not matched:
+                continue
+            entry_thumb = entry.get("thumb")
+            if entry_thumb is not None and cur_thumb is not None:
+                try:
+                    if diff_score(entry_thumb, cur_thumb) > _REFINED_TARGET_MAX_MAD:
+                        return None
+                except Exception:
+                    pass
+            return entry
+        return None
+
+    async def _maybe_refine_gui_proposal(
+        self,
+        raw_ev: dict[str, Any],
+        prop: ActionProposal,
+        cap: CaptureResult | None,
+        *,
+        context: str = "",
+    ) -> ActionProposal:
+        """Refine non-element_id GUI click/drag/scroll targets via native-resolution crops."""
+        if (
+            not self.settings.guide_refine_enabled
+            or self.gateway_client is None
+            or cap is None
+        ):
+            return prop
+        native_img = getattr(cap, "native_image", None)
+        if native_img is None:
+            return prop
+        raw_args = raw_ev.get("arguments")
+        if not isinstance(raw_args, dict):
+            return prop
+        raw_eid = raw_args.get("element_id")
+        if raw_eid is not None and str(raw_eid).strip():
+            return prop
+        if raw_args.get("zoom_relative"):
+            return prop
+        raw_label = str(raw_args.get("label") or "").strip()
+        if raw_label and is_canvas_dismiss_label(raw_label):
+            return prop
+        if (
+            normalize_box_2d(raw_args.get("box_2d")) is None
+            and box_around_point(raw_args.get("point_2d") or raw_args.get("start_point_2d")) is None
+        ):
+            return prop
+
+        seed_override: tuple[float, float, float, float] | None = None
+        cached = self._lookup_cached_refined_target(cap, raw_label, context)
+        if cached is not None:
+            raw_norm = cached.get("norm_box")
+            if isinstance(raw_norm, (tuple, list)) and len(raw_norm) == 4:
+                seed_override = (float(raw_norm[0]), float(raw_norm[1]), float(raw_norm[2]), float(raw_norm[3]))
+                log.info(
+                    "Seeded refine from cached annotation: target=%r cached_label=%r norm_box=%s",
+                    raw_label or context[:60],
+                    cached.get("label"),
+                    [round(v) for v in seed_override],
+                )
+        try:
+            updated_args, outcome = await refine_gui_target(
+                prop.action_type.value,
+                raw_args,
+                native_img,
+                self._refine_model_call,
+                timeout=self.settings.guide_refine_timeout_s,
+                context=context,
+                seed_box_override=seed_override,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.debug("GUI grounding refine hook skipped: %s", exc)
+            return prop
+        if updated_args is raw_args:
+            return prop
+        if outcome is not None:
+            self._record_refined_target(cap, outcome.target or raw_label, outcome.refined)
+        rebuilt = _build_action_proposal(
+            {**raw_ev, "arguments": updated_args},
+            cap,
+            inspect_crop=self._last_inspect_crop,
+        )
+        return rebuilt if rebuilt is not None else prop
 
     def _execute_annotate_screen(self, prop: ActionProposal, cap: CaptureResult | None) -> str:
         """Validate and render read-only Guide Mode annotations on the Qt overlay."""
@@ -2812,8 +3128,9 @@ class ImaController(QObject):
         box_norm = [pymin, pxmin, pymax, pxmax]
         return (
             f"Zoomed native crop ready covering full-window box_2d={box_norm}. "
-            "Use this zoomed image to verify the exact target before calling annotate_screen "
-            "(you may pass zoom_relative: true with coordinates relative to this crop).",
+            "Use this zoomed image to verify the exact target before calling annotate_screen or "
+            "GUI actions (click, double_click, right_click, move_mouse, drag) — you may pass "
+            "zoom_relative: true with coordinates relative to this crop.",
             (uri, box_norm),
             ((cx0, cy0, cx1, cy1), (w, h)),
             f"box_2d={box_norm}",
@@ -2922,7 +3239,7 @@ class ImaController(QObject):
                 reply = AssistantReply(text="Live mic on — I'll keep listening.", spoken_text="")
             elif kind == "live_mic_off":
                 self.set_live_mic(False)
-                reply = AssistantReply(text="Done listening.", spoken_text="")
+                reply = AssistantReply(text="Done.", spoken_text="")
             elif kind == "clear_screen":
                 self.guide_overlay.clear()
                 reply = AssistantReply(text="Cleared screen annotations.", spoken_text="")
@@ -3122,6 +3439,7 @@ class ImaController(QObject):
                 win = await asyncio.to_thread(self.capturer.get_foreground_window)
                 blocked, reason = self.privacy_guard.check_window(win)
                 if blocked:
+                    self._disable_live_mic_quietly()
                     self._handle_privacy_block(
                         PrivacyBlockedError(reason or "Privacy Shield blocked capture", win)
                     )
@@ -3136,9 +3454,11 @@ class ImaController(QObject):
                 check_change_gate=False,
             )
             if blocked:
+                self._disable_live_mic_quietly()
                 return None
 
         if self.gateway_client is None:
+            self._disable_live_mic_quietly()
             self._handle_gateway_disconnect("not configured")
             return None
 
@@ -3190,13 +3510,20 @@ class ImaController(QObject):
             last_err = str(getattr(self.recorder, "last_error", "") or "").strip()
             if last_err:
                 log.warning("Microphone unavailable: %s", last_err)
+                self._disable_live_mic_quietly()
                 if hasattr(self.tray, "show_warning_toast"):
                     self.tray.show_warning_toast("IMA · Microphone Warning", last_err)
                 self.hud.hide_animated()
                 self._set_idle_or_offline()
                 return None
-            if self._live_mic_active and not turn_cancel.is_set() and not self._stopped:
-                self._schedule_live_mic_continue(my_seq)
+            if (
+                self._live_mic_active
+                and not turn_cancel.is_set()
+                and not self._stopped
+                and my_seq == self._turn_seq
+            ):
+                self.hud.show_listening("Listening…", anchor_center=self.orb.center_point())
+                self._schedule_live_mic_continue(my_seq, delay_s=0.15)
                 return None
             self.hud.hide_animated()
             self._set_idle_or_offline()
@@ -3222,6 +3549,7 @@ class ImaController(QObject):
                 )
                 if blocked:
                     turn_clock.mark_stt_done()
+                    self._disable_live_mic_quietly()
                     return None
                 if local_ok:
                     stt_done_locally = True
@@ -3230,6 +3558,7 @@ class ImaController(QObject):
                 capture, blocked = await capture_task
                 if blocked:
                     turn_clock.mark_stt_done()
+                    self._disable_live_mic_quietly()
                     return None
             elif can_run_local_stt:
                 local_ok, local_text = await self._try_local_stt(wav_bytes)
@@ -3249,6 +3578,18 @@ class ImaController(QObject):
                 capture_task.cancel()
                 await asyncio.gather(capture_task, return_exceptions=True)
             turn_clock.mark_stt_done()
+            if (
+                self._live_mic_active
+                and not turn_cancel.is_set()
+                and not self._stopped
+                and my_seq == self._turn_seq
+                and self.gateway_client is not None
+            ):
+                self._handle_turn_error(
+                    f"Voice transcription failed ({exc}) — still listening."
+                )
+                self._schedule_live_mic_continue(my_seq, delay_s=0.35)
+                return None
             if exc.kind in ("audio_error", "unavailable", "egress_blocked") or (
                 exc.kind == "http_error"
                 and exc.status_code is not None
@@ -3258,6 +3599,7 @@ class ImaController(QObject):
                     f"Voice transcription failed ({exc}). You can still type in the HUD or retry."
                 )
             else:
+                self._disable_live_mic_quietly()
                 self._handle_gateway_disconnect(str(exc))
             return None
         except GatewayError as exc:
@@ -3265,13 +3607,30 @@ class ImaController(QObject):
                 capture_task.cancel()
                 await asyncio.gather(capture_task, return_exceptions=True)
             turn_clock.mark_stt_done()
+            if (
+                self._live_mic_active
+                and not turn_cancel.is_set()
+                and not self._stopped
+                and my_seq == self._turn_seq
+                and self.gateway_client is not None
+            ):
+                self._handle_turn_error(f"STT error ({exc}) — still listening.")
+                self._schedule_live_mic_continue(my_seq, delay_s=0.35)
+                return None
+            self._disable_live_mic_quietly()
             self._handle_gateway_disconnect(str(exc))
             return None
         turn_clock.mark_stt_done()
 
         if not transcript or not transcript.strip():
-            if self._live_mic_active and not turn_cancel.is_set() and not self._stopped:
-                self._schedule_live_mic_continue(my_seq)
+            if (
+                self._live_mic_active
+                and not turn_cancel.is_set()
+                and not self._stopped
+                and my_seq == self._turn_seq
+            ):
+                self.hud.show_listening("Listening…", anchor_center=self.orb.center_point())
+                self._schedule_live_mic_continue(my_seq, delay_s=0.15)
                 return None
             self.hud.hide_animated()
             self._set_idle_or_offline()
@@ -3284,15 +3643,18 @@ class ImaController(QObject):
             capture_screen=False,
             turn_clock=turn_clock,
         )
-        if (
-            reply is not None
-            and self._live_mic_active
+        if self.orb.state == ImaState.BLOCKED and self._live_mic_active:
+            self._disable_live_mic_quietly()
+        elif (
+            self._live_mic_active
             and not turn_cancel.is_set()
+            and not self._turn_cancel_event.is_set()
             and not self._stopped
             and my_seq == self._turn_seq
             and self._pending_proposal is None
+            and self.gateway_client is not None
         ):
-            self._schedule_live_mic_continue(my_seq)
+            self._schedule_live_mic_continue(my_seq, delay_s=0.20 if reply is not None else 0.35)
         return reply
 
     def _exec_proposal_sync(
@@ -3614,8 +3976,7 @@ class ImaController(QObject):
                         else [
                             t
                             for t in IMA_TOOLS
-                            if t.get("function", {}).get("name")
-                            not in (ActionType.ANNOTATE_SCREEN.value, ActionType.INSPECT_REGION.value)
+                            if t.get("function", {}).get("name") != ActionType.ANNOTATE_SCREEN.value
                         ]
                     )
                 else:
@@ -3654,9 +4015,13 @@ class ImaController(QObject):
                         _abort_speech_stream()
                         kind = str(event.get("kind") or "")
                         if kind == "aborted":
+                            turn_cancel.set()
                             return None
-                        if kind in ("client", "server", "bad_tool_call"):
-                            self._handle_turn_error(str(event.get("message") or kind or "request error"))
+                        if kind in ("client", "server", "bad_tool_call") or self._live_mic_active:
+                            msg = str(event.get("message") or kind or "request error")
+                            if self._live_mic_active and kind not in ("client", "server", "bad_tool_call"):
+                                msg = f"{msg} — still listening."
+                            self._handle_turn_error(msg)
                             return None
                         self._handle_gateway_disconnect(str(event.get("message") or kind or "gateway error"))
                         return None
@@ -3684,7 +4049,11 @@ class ImaController(QObject):
                 has_inspect = False
                 has_read = False
                 for idx, raw_ev in enumerate(round_tool_events):
-                    prop = _build_action_proposal(raw_ev, active_cap)
+                    prop = _build_action_proposal(
+                        raw_ev,
+                        active_cap,
+                        inspect_crop=self._last_inspect_crop,
+                    )
                     if prop is None:
                         continue
                     if prop.action_type == ActionType.ANNOTATE_SCREEN:
@@ -3851,6 +4220,34 @@ class ImaController(QObject):
                     if turn_cancel.is_set():
                         stop_loop_early = True
                         break
+                    pre_decision = self.policy.evaluate(prop)
+                    if not pre_decision.allowed or pre_decision.tier == PermissionTier.HARD_BLOCKED:
+                        auto_read_pairs.append((raw_ev, prop))
+                        self.audit.record(
+                            self.audit.make_record(
+                                session_id=self.session_id,
+                                tier=pre_decision.tier,
+                                action_type=prop.action_type.value,
+                                decision="blocked_policy",
+                                payload=prop.payload,
+                                target_app=prop.target_window.process_name if prop.target_window else None,
+                                target_hwnd=prop.target_window.hwnd if prop.target_window else None,
+                                result_status=pre_decision.reason,
+                            )
+                        )
+                        out_txt = f"Blocked by local safety policy: {pre_decision.reason}"
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        continue
+
+                    prop = await self._maybe_refine_gui_proposal(
+                        raw_ev,
+                        prop,
+                        active_cap,
+                        context=text_prompt,
+                    )
+                    if turn_cancel.is_set():
+                        stop_loop_early = True
+                        break
                     auto_read_pairs.append((raw_ev, prop))
                     decision = self.policy.evaluate(prop)
                     if not decision.allowed or decision.tier == PermissionTier.HARD_BLOCKED:
@@ -3900,7 +4297,8 @@ class ImaController(QObject):
                                     done=True,
                                     anchor_center=self.orb.center_point(),
                                 )
-                                self._schedule_work_pill_hide(2500)
+                                if not self._live_mic_active:
+                                    self._schedule_work_pill_hide(2500)
                             work_notice_shown = True
                             auto_read_results.append(
                                 (raw_ev, prop, "Acting lock is busy — another agent is controlling input.")
@@ -3946,7 +4344,8 @@ class ImaController(QObject):
                                 done=True,
                                 anchor_center=self.orb.center_point(),
                             )
-                            self._schedule_work_pill_hide(3000)
+                            if not self._live_mic_active:
+                                self._schedule_work_pill_hide(3000)
                         work_notice_shown = True
                         auto_read_results.append(
                             (
@@ -3977,6 +4376,11 @@ class ImaController(QObject):
                         turn_clock=clock,
                         extract_ui=True,
                         check_change_gate=True,
+                        max_edge=(
+                            max(int(self.settings.capture_max_edge), _WORK_CAPTURE_MIN_MAX_EDGE)
+                            if (is_work_mode or use_agent_loop)
+                            else None
+                        ),
                     )
                     if blocked or turn_cancel.is_set():
                         stop_loop_early = True
@@ -3995,6 +4399,7 @@ class ImaController(QObject):
                         effective_capture = new_cap
                         active_cap = new_cap
                         self._last_capture = new_cap
+                        self._last_inspect_crop = None
                         followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
 
                     auto_read_results.append((raw_ev, prop, out_txt))
@@ -4006,7 +4411,8 @@ class ImaController(QObject):
                                 done=True,
                                 anchor_center=self.orb.center_point(),
                             )
-                            self._schedule_work_pill_hide(2500)
+                            if not self._live_mic_active:
+                                self._schedule_work_pill_hide(2500)
                         work_notice_shown = True
                         full_text = notice
                         stop_loop_early = True
@@ -4065,9 +4471,10 @@ class ImaController(QObject):
                                         "type": "text",
                                         "text": (
                                             f"Zoomed native crop covering full-window box_2d={box_norm} (0-1000). "
-                                            "If the control is in Visible UI controls, pass its element_id to annotate_screen; "
-                                            "otherwise pass zoom_relative: true with box_2d/point_2d relative to this crop "
-                                            "(0=top/left, 1000=bottom/right), or full-window box_2d inside this region."
+                                            "If the control is in Visible UI controls, pass its element_id to annotate_screen "
+                                            "or click/ui_press; otherwise pass zoom_relative: true with box_2d/point_2d "
+                                            "relative to this crop (0=top/left, 1000=bottom/right), or full-window box_2d "
+                                            "inside this region."
                                         ),
                                     },
                                     {"type": "image_url", "image_url": {"url": zoom_uri}},
@@ -4086,12 +4493,18 @@ class ImaController(QObject):
             raise
         except GatewayError as exc:
             _abort_speech_stream()
-            self._handle_gateway_disconnect(str(exc))
+            if self._live_mic_active and not turn_cancel.is_set() and self.gateway_client is not None:
+                self._handle_turn_error(f"{exc} — still listening.")
+            else:
+                self._handle_gateway_disconnect(str(exc))
             return None
         except Exception as exc:
             _abort_speech_stream()
             log.exception("Unexpected error during chat stream")
-            self._handle_gateway_disconnect(str(exc))
+            if self._live_mic_active and not turn_cancel.is_set() and self.gateway_client is not None:
+                self._handle_turn_error(f"{exc} — still listening.")
+            else:
+                self._handle_gateway_disconnect(str(exc))
             return None
         finally:
             if takeover_armed:
@@ -4142,12 +4555,15 @@ class ImaController(QObject):
 
         if is_work_mode:
             if not work_notice_shown and not turn_cancel.is_set() and proposal is None:
-                if hasattr(self.hud, "show_work_step"):
-                    self.hud.show_work_step("Done", done=True, anchor_center=self.orb.center_point())
-                if not self._live_mic_active:
-                    self._schedule_work_pill_hide(2000)
-                elif hasattr(self.guide_overlay, "hide_cursor"):
-                    self.guide_overlay.hide_cursor()
+                if self._live_mic_active:
+                    if hasattr(self.guide_overlay, "hide_cursor"):
+                        self.guide_overlay.hide_cursor()
+                    if hasattr(self.hud, "show_listening"):
+                        self.hud.show_listening("Listening…", anchor_center=self.orb.center_point())
+                else:
+                    if hasattr(self.hud, "show_work_step"):
+                        self.hud.show_work_step("Done", done=True, anchor_center=self.orb.center_point())
+                    self._schedule_work_pill_hide(1600)
                 self._set_idle_or_offline()
             elif proposal is not None:
                 self.handle_action_request(proposal, preserve_hud_text=False)
@@ -4410,6 +4826,8 @@ class ImaController(QObject):
         self.guide_overlay.clear()
         self._pending_proposal = None
         self._last_capture = None
+        self._last_inspect_crop = None
+        self._last_refined_targets.clear()
         self._last_user_message_id = None
         self._last_reply = None
         self._last_visual_note_id = None

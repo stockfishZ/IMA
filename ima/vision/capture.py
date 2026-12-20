@@ -473,7 +473,12 @@ class ScreenCapturer:
     def get_foreground_window(self) -> WindowInfo:
         return self._window_provider()
 
-    def capture_foreground(self, save: bool = True, extract_ui: bool = True) -> CaptureResult:
+    def capture_foreground(
+        self,
+        save: bool = True,
+        extract_ui: bool = True,
+        max_edge: int | None = None,
+    ) -> CaptureResult:
         window = self._window_provider()
         blocked, reason = self._guard.check_window(window)  # metadata only - no pixels yet
         if blocked:
@@ -517,7 +522,7 @@ class ScreenCapturer:
         if image.mode != "RGB":
             image = image.convert("RGB")
         native_image = image
-        image = self._resize(image)
+        image = self._resize(image, max_edge=max_edge)
         data, mime = self._encode(image)
 
         saved_path: str | None = None
@@ -549,11 +554,16 @@ class ScreenCapturer:
             native_image=native_image,
         )
 
-    def _resize(self, image: Image.Image) -> Image.Image:
+    def _resize(self, image: Image.Image, *, max_edge: int | None = None) -> Image.Image:
+        target_edge = (
+            self._max_edge
+            if max_edge is None or int(max_edge) <= 0
+            else int(max_edge)
+        )
         longest = max(image.size)
-        if longest <= self._max_edge:
+        if longest <= target_edge:
             return image
-        scale = self._max_edge / longest
+        scale = target_edge / longest
         size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
         return image.resize(size, Image.Resampling.BILINEAR)
 

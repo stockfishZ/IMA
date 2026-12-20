@@ -242,7 +242,8 @@ INSPECT_REGION_TOOL_SCHEMA: dict[str, Any] = {
         "name": "inspect_region",
         "description": (
             "Zoom into a region of the captured window at full native resolution so you can "
-            "read small labels, schematic pins, or tiny icons accurately before calling annotate_screen."
+            "read small labels, schematic pins, or tiny icons accurately before calling annotate_screen "
+            "or precise GUI actions (click, double_click, right_click, move_mouse, drag) on small/dense targets."
         ),
         "parameters": {
             "type": "object",
