@@ -109,7 +109,7 @@ def expression_for_state(state: ImaState) -> MascotExpression:
     return _STATE_EXPRESSION_MAP.get(state, MascotExpression.NEUTRAL)
 
 
-_CLOUD_RIM_PATH = "M30 42 A22 22 0 0 1 69 27"
+_CLOUD_RIM_PATH = "M31.7 36.1 A24.3 24.3 0 0 1 64.6 24.1"
 
 
 def _render_svg_to_pixmap(svg_bytes: bytes, size: int, device_pixel_ratio: float = 1.0) -> QPixmap:

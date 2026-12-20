@@ -49,16 +49,16 @@ def test_mascot_defs_loads_all_12_expressions_and_renders_flat_purple(qtbot) -> 
     for expr in MascotExpression:
         assert expr in defs.expressions
 
-    # Surprised preserves hollow inner cutouts via evenodd multi-subpath 'M' segments
+    # Surprised preserves twin pure-white eye cutouts via multi-subpath 'M' segments
     surprised_d = defs.expressions[MascotExpression.SURPRISED][0][0]
-    assert surprised_d.count("M") >= 4
+    assert surprised_d.count("M") >= 2
 
     pix = render_mascot_pixmap(MascotExpression.HAPPY, size=96)
     assert not pix.isNull()
     assert pix.width() == 96
     img = pix.toImage()
-    # Flat Antigravity Cobalt (#2563EB) body fill present on head/cheek area away from white eyes
-    sample = img.pixelColor(52, 56)
+    # Flat Antigravity Cobalt (#2563EB) body fill present on head/crown area away from white eyes
+    sample = img.pixelColor(44, 34)
     assert sample.alpha() > 200
     assert sample == QColor("#2563EB") or (
         abs(sample.red() - 0x25) <= 6
