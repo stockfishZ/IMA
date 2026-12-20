@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
+
 from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QIcon, QKeyEvent, QMouseEvent, QPainter
+from PySide6.QtGui import QColor, QFont, QIcon, QKeyEvent, QMouseEvent, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -33,6 +35,9 @@ from ima.ui.mascot_assets import (
     scrollbar_qss,
     ui_font,
 )
+from ima.ui.win_dwm import apply_dwm_backdrop, is_win11_backdrop_supported
+
+_PAINT_CARD_SUPPORTS_NATIVE_DWM = "native_dwm" in inspect.signature(paint_studio_card).parameters
 
 _ICON_CLOSE = '<path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/>'
 _ICON_PIN = (
@@ -57,6 +62,8 @@ class HistoryDrawer(QWidget):
         reduce_motion, reduce_transparency = detect_windows_accessibility()
         self._reduced_motion = reduce_motion
         self._reduce_transparency = reduce_transparency
+        self._use_native_dwm = is_win11_backdrop_supported() and not self._reduce_transparency
+        self._native_dwm = False
 
         self._pins: list[PinRecord] = []
         self._notes: dict[str, VisualNote] = {}
@@ -69,18 +76,15 @@ class HistoryDrawer(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if not self._use_native_dwm:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setFixedSize(440, 520)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(
-            self.SHADOW_INSET + 20,
-            self.SHADOW_INSET + 18,
-            self.SHADOW_INSET + 20,
-            self.SHADOW_INSET + 16,
-        )
-        root.setSpacing(12)
+        self._root_layout = QVBoxLayout(self)
+        self._sync_margins()
+        self._root_layout.setSpacing(12)
+        root = self._root_layout
 
         # Draggable editorial header with Neutral Mascot avatar
         header = QHBoxLayout()
@@ -155,11 +159,12 @@ class HistoryDrawer(QWidget):
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.viewport().setAutoFillBackground(False)
 
         self._list_host = QWidget(self._scroll)
         self._list_layout = QVBoxLayout(self._list_host)
         self._list_layout.setContentsMargins(0, 2, 2, 2)
-        self._list_layout.setSpacing(10)
+        self._list_layout.setSpacing(4)
         self._list_layout.addStretch(1)
         self._scroll.setWidget(self._list_host)
         root.addWidget(self._scroll, 1)
@@ -171,9 +176,36 @@ class HistoryDrawer(QWidget):
         self._refresh_styles()
         self._rebuild_cards()
 
+    def _sync_margins(self) -> None:
+        inset = 0 if (self._native_dwm or self._use_native_dwm) else self.SHADOW_INSET
+        self._root_layout.setContentsMargins(
+            inset + 20,
+            inset + 18,
+            inset + 20,
+            inset + 16,
+        )
+
+    def _apply_backdrop(self) -> None:
+        if not self._use_native_dwm:
+            self._native_dwm = False
+            self._sync_margins()
+            return
+        pal = get_palette(self._theme, self._reduce_transparency)
+        border_col = getattr(pal, "glass_border", pal.card_border)
+        border_hex = border_col.name() if isinstance(border_col, QColor) else str(border_col)
+        self._native_dwm = apply_dwm_backdrop(
+            self,
+            material="mica",
+            dark=(self._theme == GlassTheme.DARK),
+            reduce_transparency=self._reduce_transparency,
+            border_color=border_hex,
+        )
+        self._sync_margins()
+
     def _sync_list_width(self) -> None:
+        inset = 0 if (self._native_dwm or self._use_native_dwm) else self.SHADOW_INSET
         vp_w = self._scroll.viewport().width()
-        fallback_w = self.width() - 2 * (self.SHADOW_INSET + 20) - 8
+        fallback_w = self.width() - 2 * (inset + 20) - 8
         max_w = vp_w if vp_w > 60 else fallback_w
         if max_w > 0:
             self._list_host.setMaximumWidth(max_w)
@@ -206,6 +238,8 @@ class HistoryDrawer(QWidget):
         self._theme = theme
         self._refresh_styles()
         self._rebuild_cards()
+        if self.isVisible() or self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            self._apply_backdrop()
         self.update()
 
     def set_pins(
@@ -237,6 +271,7 @@ class HistoryDrawer(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
+        self._apply_backdrop()
         self._sync_list_width()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
@@ -274,6 +309,7 @@ class HistoryDrawer(QWidget):
 
     def _on_close(self) -> None:
         self._fade_anim.stop()
+        self.setWindowOpacity(1.0)
         self.hide()
         self.closed.emit()
 
@@ -297,12 +333,17 @@ class HistoryDrawer(QWidget):
         pal = get_palette(self._theme, self._reduce_transparency)
         dark = self._theme == GlassTheme.DARK
         gold_bg = "#241F14" if dark else "#FFFBEB"
+        pin_tint = "rgba(245, 158, 11, 0.08)" if dark else "rgba(245, 158, 11, 0.09)"
+        pin_hover = "rgba(245, 158, 11, 0.13)" if dark else "rgba(245, 158, 11, 0.14)"
+        row_hover = "rgba(255, 255, 255, 0.05)" if dark else "rgba(15, 23, 42, 0.04)"
+        chip_bg = "rgba(56, 189, 248, 0.12)" if dark else "rgba(2, 132, 199, 0.09)"
 
         for pin in self._pins:
             card = QFrame(self._list_host)
             card.setObjectName("pinnedCard")
             card.setStyleSheet(
-                f"#pinnedCard {{ background: {pal.raised_bg}; border: 1px solid {pal.well_rim}; border-radius: 10px; }}"
+                f"#pinnedCard {{ background: {pin_tint}; border: none; border-radius: 10px; }}"
+                f"#pinnedCard:hover {{ background: {pin_hover}; }}"
             )
             row = QHBoxLayout(card)
             row.setContentsMargins(10, 10, 10, 10)
@@ -355,11 +396,12 @@ class HistoryDrawer(QWidget):
             card = QFrame(self._list_host)
             card.setObjectName("historyCard")
             card.setStyleSheet(
-                f"#historyCard {{ background: {pal.raised_bg}; border: 1px solid {pal.well_rim}; border-radius: 10px; }}"
+                f"#historyCard {{ background: transparent; border: none; border-bottom: 1px solid {pal.hairline}; border-radius: 0px; }}"
+                f"#historyCard:hover {{ background: {row_hover}; border-bottom: 1px solid transparent; border-radius: 10px; }}"
             )
             col = QVBoxLayout(card)
-            col.setContentsMargins(12, 10, 12, 10)
-            col.setSpacing(7)
+            col.setContentsMargins(10, 10, 10, 11)
+            col.setSpacing(6)
 
             top = QHBoxLayout()
             top.setContentsMargins(0, 0, 0, 0)
@@ -369,11 +411,10 @@ class HistoryDrawer(QWidget):
             meta = QLabel(meta_txt, card)
             meta.setTextFormat(Qt.TextFormat.PlainText)
             meta.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-            meta.setContentsMargins(8, 2, 8, 2)
+            meta.setContentsMargins(7, 2, 7, 2)
             meta.setFont(ui_font(9, QFont.Weight.DemiBold))
             meta.setStyleSheet(
-                f"color: {pal.cyan_ink}; background: {pal.well_bg}; "
-                f"border: 1px solid {pal.well_rim}; border-radius: 7px;"
+                f"color: {pal.cyan_ink}; background: {chip_bg}; border: none; border-radius: 6px;"
             )
             top.addWidget(meta)
             top.addStretch(1)
@@ -385,8 +426,8 @@ class HistoryDrawer(QWidget):
                 open_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 open_btn.setStyleSheet(
                     f"QPushButton {{ color: {MASCOT_PURPLE if not dark else pal.ink}; background: {pal.accent_soft}; "
-                    f"border: 1px solid {pal.well_rim}; border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 600; }}"
-                    f"QPushButton:hover {{ background: {MASCOT_PURPLE}; color: #FFFFFF; border-color: {MASCOT_PURPLE}; }}"
+                    f"border: none; border-radius: 7px; padding: 3px 10px; font-size: 11px; font-weight: 600; }}"
+                    f"QPushButton:hover {{ background: {MASCOT_PURPLE}; color: #FFFFFF; }}"
                 )
                 open_btn.clicked.connect(lambda _=False, mid=msg_id: self.item_selected.emit(mid))
                 top.addWidget(open_btn)
@@ -419,11 +460,9 @@ class HistoryDrawer(QWidget):
         pal = get_palette(self._theme, self._reduce_transparency)
         dpr = self.devicePixelRatioF() or 1.0
         self.mascot_badge.setPixmap(
-            render_mascot_pixmap(MascotExpression.NEUTRAL, size=24, device_pixel_ratio=dpr)
+            render_mascot_pixmap(MascotExpression.NEUTRAL, size=28, device_pixel_ratio=dpr)
         )
-        self.mascot_badge.setStyleSheet(
-            f"background: {pal.raised_bg}; border: 1px solid {pal.well_rim}; border-radius: 8px;"
-        )
+        self.mascot_badge.setStyleSheet("background: transparent; border: none;")
         self.title_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
 
         self.close_btn.setIcon(QIcon(render_svg_icon(_ICON_CLOSE, pal.ink_3, size=14)))
@@ -449,13 +488,45 @@ class HistoryDrawer(QWidget):
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
         pal = get_palette(self._theme, self._reduce_transparency)
-        paint_studio_card(
-            painter,
-            QRectF(self.rect()),
-            pal,
-            radius=self.PANEL_RADIUS,
-            shadow_inset=float(self.SHADOW_INSET),
-            accent_color=None,
-            accent_height=0.0,
-        )
+        rect = QRectF(self.rect())
+        if self._native_dwm:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.fillRect(rect, Qt.GlobalColor.transparent)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            if _PAINT_CARD_SUPPORTS_NATIVE_DWM:
+                paint_studio_card(
+                    painter,
+                    rect,
+                    pal,
+                    radius=0.0,
+                    shadow_inset=0.0,
+                    accent_color=None,
+                    accent_height=0.0,
+                    native_dwm=True,
+                )
+            else:
+                tint = QColor(getattr(pal, "glass_bg", pal.card_bg))
+                if tint.alpha() == 255:
+                    tint.setAlpha(214 if self._theme == GlassTheme.DARK else 208)
+                painter.fillRect(rect, tint)
+                spec = QColor(
+                    getattr(
+                        pal,
+                        "glass_specular",
+                        QColor(255, 255, 255, 28 if self._theme == GlassTheme.DARK else 140),
+                    )
+                )
+                painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 1.0), spec)
+        else:
+            inset = 0.0 if self._use_native_dwm else float(self.SHADOW_INSET)
+            radius = 0.0 if self._use_native_dwm else self.PANEL_RADIUS
+            paint_studio_card(
+                painter,
+                rect,
+                pal,
+                radius=radius,
+                shadow_inset=inset,
+                accent_color=None,
+                accent_height=0.0,
+            )
         painter.end()

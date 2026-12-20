@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QFont, QIcon, QKeyEvent, QMouseEvent, QPainter
+import inspect
+
+from PySide6.QtCore import QEasingCurve, QPoint, QPointF, QPropertyAnimation, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QKeyEvent, QLinearGradient, QMouseEvent, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -32,12 +34,10 @@ from ima.ui.mascot_assets import (
     scrollbar_qss,
     ui_font,
 )
+from ima.ui.win_dwm import apply_dwm_backdrop, is_win11_backdrop_supported
 
-_ICON_SHIELD = (
-    '<path d="M9 2 3.2 4.4v4.4c0 3.7 2.5 6.4 5.8 7.4 '
-    '3.3-1 5.8-3.7 5.8-7.4V4.4L9 2Z"/>'
-    '<path d="M9 6.2v3.3M9 12h.01"/>'
-)
+_PAINT_CARD_SUPPORTS_NATIVE_DWM = "native_dwm" in inspect.signature(paint_studio_card).parameters
+
 _ICON_PRIVACY = (
     '<path d="M2.2 8s2.2-4 5.8-4 5.8 4 5.8 4-2.2 4-5.8 4-5.8-4-5.8-4Z"/>'
     '<circle cx="8" cy="8" r="1.7"/>'
@@ -60,8 +60,11 @@ class SafetySheet(QWidget):
     def __init__(self, theme: GlassTheme = GlassTheme.DARK, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._theme = theme
-        _, reduce_transparency = detect_windows_accessibility()
+        reduce_motion, reduce_transparency = detect_windows_accessibility()
+        self._reduced_motion = reduce_motion
         self._reduce_transparency = reduce_transparency
+        self._use_native_dwm = is_win11_backdrop_supported() and not self._reduce_transparency
+        self._native_dwm = False
 
         self._proposal: ActionProposal | None = None
         self._resolved = True
@@ -73,20 +76,17 @@ class SafetySheet(QWidget):
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if not self._use_native_dwm:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setFixedWidth(400)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(
-            self.SHADOW_INSET + 20,
-            self.SHADOW_INSET + 20,
-            self.SHADOW_INSET + 20,
-            self.SHADOW_INSET + 16,
-        )
-        root.setSpacing(14)
+        self._root_layout = QVBoxLayout(self)
+        self._sync_margins()
+        self._root_layout.setSpacing(14)
+        root = self._root_layout
 
-        # Header: Worried Mascot in Gold badge + Action Pill / Title / Target Pill + Shield badge
+        # Header: Worried Cloud Blob + Action Pill / Title / Target Pill
         head = QHBoxLayout()
         head.setSpacing(12)
 
@@ -111,7 +111,7 @@ class SafetySheet(QWidget):
 
         self.target_label = QLabel("", self)
         self.target_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.target_label.setContentsMargins(9, 4, 9, 4)
+        self.target_label.setContentsMargins(8, 3, 8, 3)
         self.target_label.setFont(ui_font(9, QFont.Weight.Medium))
         self.target_label.setWordWrap(True)
 
@@ -119,11 +119,6 @@ class SafetySheet(QWidget):
         title_col.addWidget(self.title_label)
         title_col.addWidget(self.target_label)
         head.addLayout(title_col, 1)
-
-        self.shield_badge = QLabel(self)
-        self.shield_badge.setFixedSize(34, 34)
-        self.shield_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        head.addWidget(self.shield_badge, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(head)
 
         # Solid high-contrast payload well (bounded height prevents pushing buttons off-screen)
@@ -136,6 +131,7 @@ class SafetySheet(QWidget):
         self._payload_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._payload_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._payload_scroll.setMaximumHeight(210)
+        self._payload_scroll.viewport().setAutoFillBackground(False)
 
         self.payload_label = QLabel("", self._payload_scroll)
         self.payload_label.setTextFormat(Qt.TextFormat.PlainText)
@@ -189,7 +185,37 @@ class SafetySheet(QWidget):
         foot.addWidget(self.kill_btn)
         root.addLayout(foot)
 
+        self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade_anim.setDuration(140)
+        self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+
         self._refresh_styles()
+
+    def _sync_margins(self) -> None:
+        inset = 0 if (self._native_dwm or self._use_native_dwm) else self.SHADOW_INSET
+        self._root_layout.setContentsMargins(
+            inset + 20,
+            inset + 20,
+            inset + 20,
+            inset + 16,
+        )
+
+    def _apply_backdrop(self) -> None:
+        if not self._use_native_dwm:
+            self._native_dwm = False
+            self._sync_margins()
+            return
+        pal = get_palette(self._theme, self._reduce_transparency)
+        border_col = getattr(pal, "glass_border", pal.card_border)
+        border_hex = border_col.name() if isinstance(border_col, QColor) else str(border_col)
+        self._native_dwm = apply_dwm_backdrop(
+            self,
+            material="acrylic",
+            dark=(self._theme == GlassTheme.DARK),
+            reduce_transparency=self._reduce_transparency,
+            border_color=border_hex,
+        )
+        self._sync_margins()
 
     @property
     def current_proposal(self) -> ActionProposal | None:
@@ -198,6 +224,8 @@ class SafetySheet(QWidget):
     def set_theme(self, theme: GlassTheme) -> None:
         self._theme = theme
         self._refresh_styles()
+        if self.isVisible() or self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            self._apply_backdrop()
         self.update()
 
     def set_kill_hotkey_label(self, label: str) -> None:
@@ -212,6 +240,7 @@ class SafetySheet(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
+        self._apply_backdrop()
 
     def closeEvent(self, event) -> None:  # noqa: ANN001
         if not self._resolved and self._proposal is not None:
@@ -239,6 +268,8 @@ class SafetySheet(QWidget):
         super().mouseReleaseEvent(event)
 
     def clear_proposal(self) -> None:
+        self._fade_anim.stop()
+        self.setWindowOpacity(1.0)
         self._proposal = None
         self._resolved = True
         self.hide()
@@ -279,7 +310,17 @@ class SafetySheet(QWidget):
         if anchor_center is not None:
             self.move(anchor_point_near_orb(anchor_center, self.width(), self.height()))
 
-        self.show()
+        was_visible = self.isVisible()
+        self._fade_anim.stop()
+        if self._reduced_motion or was_visible:
+            self.setWindowOpacity(1.0)
+            self.show()
+        else:
+            self.setWindowOpacity(0.0)
+            self.show()
+            self._fade_anim.setStartValue(0.0)
+            self._fade_anim.setEndValue(1.0)
+            self._fade_anim.start()
         self.raise_()
         self.activateWindow()
         self.setFocus(Qt.FocusReason.PopupFocusReason)
@@ -290,6 +331,8 @@ class SafetySheet(QWidget):
             return
         self._resolved = True
         proposal = self._proposal
+        self._fade_anim.stop()
+        self.setWindowOpacity(1.0)
         self.hide()
         self.approved.emit(proposal)
 
@@ -299,6 +342,8 @@ class SafetySheet(QWidget):
             return
         self._resolved = True
         proposal = self._proposal
+        self._fade_anim.stop()
+        self.setWindowOpacity(1.0)
         self.hide()
         self.cancelled.emit(proposal)
 
@@ -352,17 +397,11 @@ class SafetySheet(QWidget):
         gold_border = "#5C4A1E" if dark else "#FCD34D"
 
         self.mascot_badge.setPixmap(
-            render_mascot_pixmap(MascotExpression.WORRIED, size=28, device_pixel_ratio=dpr)
+            render_mascot_pixmap(MascotExpression.WORRIED, size=32, device_pixel_ratio=dpr)
         )
+        mascot_wash = "rgba(245, 158, 11, 0.14)" if dark else "rgba(245, 158, 11, 0.12)"
         self.mascot_badge.setStyleSheet(
-            f"background: {gold_bg}; border: 1px solid {gold_border}; border-radius: 8px;"
-        )
-
-        self.shield_badge.setPixmap(
-            render_svg_icon(_ICON_SHIELD, pal.gold_ink, size=17, viewbox="0 0 18 18")
-        )
-        self.shield_badge.setStyleSheet(
-            f"background: {gold_bg}; border: 1px solid {gold_border}; border-radius: 8px;"
+            f"background: {mascot_wash}; border: none; border-radius: 10px;"
         )
 
         self.action_badge_label.setStyleSheet(
@@ -370,9 +409,9 @@ class SafetySheet(QWidget):
             f"border: 1px solid {gold_border}; border-radius: 6px;"
         )
         self.title_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
+        target_tint = "rgba(255, 255, 255, 0.06)" if dark else "rgba(15, 23, 42, 0.045)"
         self.target_label.setStyleSheet(
-            f"color: {pal.ink_2}; background: {pal.raised_bg}; "
-            f"border: 1px solid {pal.well_rim}; border-radius: 6px;"
+            f"color: {pal.ink_2}; background: {target_tint}; border: none; border-radius: 6px;"
         )
 
         self.payload_well.setStyleSheet(
@@ -399,13 +438,55 @@ class SafetySheet(QWidget):
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
         pal = get_palette(self._theme, self._reduce_transparency)
-        paint_studio_card(
-            painter,
-            QRectF(self.rect()),
-            pal,
-            radius=self.PANEL_RADIUS,
-            shadow_inset=float(self.SHADOW_INSET),
-            accent_color=SUNSHINE_GOLD,
-            accent_height=2.0,
-        )
+        rect = QRectF(self.rect())
+        if self._native_dwm:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.fillRect(rect, Qt.GlobalColor.transparent)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            if _PAINT_CARD_SUPPORTS_NATIVE_DWM:
+                paint_studio_card(
+                    painter,
+                    rect,
+                    pal,
+                    radius=0.0,
+                    shadow_inset=0.0,
+                    accent_color=SUNSHINE_GOLD,
+                    accent_height=2.0,
+                    native_dwm=True,
+                )
+            else:
+                tint = QColor(getattr(pal, "glass_bg", pal.card_bg))
+                if tint.alpha() == 255:
+                    tint.setAlpha(214 if self._theme == GlassTheme.DARK else 208)
+                painter.fillRect(rect, tint)
+                spec = QColor(
+                    getattr(
+                        pal,
+                        "glass_specular",
+                        QColor(255, 255, 255, 28 if self._theme == GlassTheme.DARK else 140),
+                    )
+                )
+                painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 1.0), spec)
+                grad = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.top())
+                edge = QColor(SUNSHINE_GOLD)
+                edge.setAlpha(40)
+                mid = QColor(SUNSHINE_GOLD)
+                mid.setAlpha(220)
+                grad.setColorAt(0.0, edge)
+                grad.setColorAt(0.18, mid)
+                grad.setColorAt(0.82, mid)
+                grad.setColorAt(1.0, edge)
+                painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 2.0), grad)
+        else:
+            inset = 0.0 if self._use_native_dwm else float(self.SHADOW_INSET)
+            radius = 0.0 if self._use_native_dwm else self.PANEL_RADIUS
+            paint_studio_card(
+                painter,
+                rect,
+                pal,
+                radius=radius,
+                shadow_inset=inset,
+                accent_color=SUNSHINE_GOLD,
+                accent_height=2.0,
+            )
         painter.end()

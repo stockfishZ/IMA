@@ -1,4 +1,4 @@
-"""Canonical traced 120x120 mascot SVG parser, expression mapper, and QPixmap renderer."""
+"""Canonical 120x120 Cloud Blob mascot SVG parser, expression mapper, and QPixmap renderer."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 import xml.etree.ElementTree as ET
 
-from PySide6.QtCore import QByteArray, QPoint, QPointF, QRect, QRectF, Qt
+from PySide6.QtCore import QByteArray, QPoint, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -109,27 +109,48 @@ def expression_for_state(state: ImaState) -> MascotExpression:
     return _STATE_EXPRESSION_MAP.get(state, MascotExpression.NEUTRAL)
 
 
+_CLOUD_RIM_PATH = "M30 42 A22 22 0 0 1 69 27"
+
+
+def _render_svg_to_pixmap(svg_bytes: bytes, size: int, device_pixel_ratio: float = 1.0) -> QPixmap:
+    """Rasterize standalone SVG XML bytes onto a crisp transparent DPR-aware QPixmap."""
+    renderer = _cached_svg_renderer(svg_bytes)
+    px_size = max(16, int(round(size * device_pixel_ratio)))
+    image = QImage(px_size, px_size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+
+    painter = QPainter(image)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+    renderer.render(painter)
+    painter.end()
+
+    pixmap = QPixmap.fromImage(image)
+    pixmap.setDevicePixelRatio(device_pixel_ratio)
+    return pixmap
+
+
 def build_mascot_svg(
     expression: MascotExpression,
     defs: MascotDefs | None = None,
     show_rim: bool = True,
 ) -> bytes:
-    """Build standalone 120x120 SVG XML bytes for QtSvg rendering."""
+    """Build standalone 120x120 Cloud Blob SVG XML bytes for QtSvg rendering."""
     loaded = defs or load_mascot_defs()
     eye_paths = "".join(
         f'<path fill="{fill}" fill-rule="{rule}" d="{d}"/>'
         for d, fill, rule in loaded.expressions[expression]
     )
     rim_markup = (
-        '<path clip-path="url(#imaClip)" fill="none" stroke="rgba(255,255,255,0.16)" '
-        'stroke-width="1.4" d="M18 66 A34 34 0 0 1 67 17"/>'
+        '<path clip-path="url(#imaClip)" fill="none" stroke="rgba(255,255,255,0.08)" '
+        f'stroke-width="2.0" stroke-linecap="round" d="{_CLOUD_RIM_PATH}"/>'
         if show_rim
         else ""
     )
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">'
         f'<defs><clipPath id="imaClip"><path d="{loaded.silhouette_d}"/></clipPath></defs>'
-        f'<path fill="{MASCOT_PURPLE}" d="{loaded.silhouette_d}"/>'
+        f'<path fill="{AGY_ACCENT}" d="{loaded.silhouette_d}"/>'
         f"{rim_markup}"
         f"{eye_paths}"
         "</svg>"
@@ -148,46 +169,32 @@ def render_mascot_pixmap(
     device_pixel_ratio: float = 1.0,
     svg_path: Path | None = None,
 ) -> QPixmap:
-    """Render the flat #8C3BF7 mascot silhouette + expression onto a crisp transparent QPixmap."""
+    """Render the flat #2563EB Cloud Blob mascot silhouette + expression onto a crisp transparent QPixmap."""
     defs = load_mascot_defs(svg_path)
     svg_bytes = build_mascot_svg(expression, defs=defs, show_rim=True)
-    renderer = _cached_svg_renderer(svg_bytes)
-
-    px_size = max(16, int(round(size * device_pixel_ratio)))
-    image = QImage(px_size, px_size, QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
-
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    renderer.render(painter)
-    painter.end()
-
-    pixmap = QPixmap.fromImage(image)
-    pixmap.setDevicePixelRatio(device_pixel_ratio)
-    return pixmap
+    return _render_svg_to_pixmap(svg_bytes, size=size, device_pixel_ratio=device_pixel_ratio)
 
 
 def build_mascot_blink_svg(
     defs: MascotDefs | None = None,
     show_rim: bool = True,
 ) -> bytes:
-    """Build standalone 120x120 SVG XML bytes with closed-eyelid blink arcs."""
+    """Build standalone 120x120 Cloud Blob SVG XML bytes with closed-eyelid crescent arcs."""
     loaded = defs or load_mascot_defs()
-    eye_markup = (
-        '<path fill="none" stroke="#FFFFFF" stroke-width="3.6" stroke-linecap="round" '
-        'd="M22.5 39.2 Q27.8 41.2 33.0 40.0 M40.0 41.2 Q45.5 43.2 50.8 42.2"/>'
+    eye_markup = "".join(
+        f'<path fill="{fill}" fill-rule="{rule}" d="{d}"/>'
+        for d, fill, rule in loaded.expressions[MascotExpression.TIRED]
     )
     rim_markup = (
-        '<path clip-path="url(#imaClip)" fill="none" stroke="rgba(255,255,255,0.16)" '
-        'stroke-width="1.4" d="M18 66 A34 34 0 0 1 67 17"/>'
+        '<path clip-path="url(#imaClip)" fill="none" stroke="rgba(255,255,255,0.08)" '
+        f'stroke-width="2.0" stroke-linecap="round" d="{_CLOUD_RIM_PATH}"/>'
         if show_rim
         else ""
     )
     svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">'
         f'<defs><clipPath id="imaClip"><path d="{loaded.silhouette_d}"/></clipPath></defs>'
-        f'<path fill="{MASCOT_PURPLE}" d="{loaded.silhouette_d}"/>'
+        f'<path fill="{AGY_ACCENT}" d="{loaded.silhouette_d}"/>'
         f"{rim_markup}"
         f"{eye_markup}"
         "</svg>"
@@ -200,24 +207,24 @@ def render_mascot_blink_pixmap(
     device_pixel_ratio: float = 1.0,
     svg_path: Path | None = None,
 ) -> QPixmap:
-    """Render the flat #8C3BF7 mascot silhouette with soft closed-eyelid blink arcs."""
+    """Render the #2563EB Cloud Blob silhouette with soft closed-eyelid crescent arcs."""
     defs = load_mascot_defs(svg_path)
     svg_bytes = build_mascot_blink_svg(defs=defs, show_rim=True)
-    renderer = _cached_svg_renderer(svg_bytes)
+    return _render_svg_to_pixmap(svg_bytes, size=size, device_pixel_ratio=device_pixel_ratio)
 
-    px_size = max(16, int(round(size * device_pixel_ratio)))
-    image = QImage(px_size, px_size, QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
 
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    renderer.render(painter)
-    painter.end()
-
-    pixmap = QPixmap.fromImage(image)
-    pixmap.setDevicePixelRatio(device_pixel_ratio)
-    return pixmap
+def build_mascot_shadow_svg(
+    color: str = "#090B10",
+    opacity: float = 0.28,
+    defs: MascotDefs | None = None,
+) -> bytes:
+    """Build standalone 120x120 Cloud Blob silhouette shadow SVG XML bytes."""
+    loaded = defs or load_mascot_defs()
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">'
+        f'<path fill="{color}" fill-opacity="{opacity:.3f}" d="{loaded.silhouette_d}"/>'
+        "</svg>"
+    ).encode("utf-8")
 
 
 def render_mascot_shadow_pixmap(
@@ -227,28 +234,10 @@ def render_mascot_shadow_pixmap(
     device_pixel_ratio: float = 1.0,
     svg_path: Path | None = None,
 ) -> QPixmap:
-    """Render a soft silhouette-matching drop shadow pixmap with no eyes or enclosing circle."""
+    """Render a soft Cloud Blob silhouette-matching drop shadow pixmap with no eyes or enclosing circle."""
     defs = load_mascot_defs(svg_path)
-    svg = (
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120">'
-        f'<path fill="{color}" fill-opacity="{opacity:.3f}" d="{defs.silhouette_d}"/>'
-        "</svg>"
-    ).encode("utf-8")
-    renderer = _cached_svg_renderer(svg)
-
-    px_size = max(16, int(round(size * device_pixel_ratio)))
-    image = QImage(px_size, px_size, QImage.Format.Format_ARGB32_Premultiplied)
-    image.fill(Qt.GlobalColor.transparent)
-
-    painter = QPainter(image)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-    painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-    renderer.render(painter)
-    painter.end()
-
-    pixmap = QPixmap.fromImage(image)
-    pixmap.setDevicePixelRatio(device_pixel_ratio)
-    return pixmap
+    svg_bytes = build_mascot_shadow_svg(color=color, opacity=opacity, defs=defs)
+    return _render_svg_to_pixmap(svg_bytes, size=size, device_pixel_ratio=device_pixel_ratio)
 
 
 @dataclass(frozen=True, slots=True)
@@ -277,14 +266,14 @@ class StudioPalette:
     code_border: str
     scrollbar_handle: str
     scrollbar_hover: str
-
-    @property
-    def glass_bg(self) -> QColor:
-        return self.card_bg
+    glass_bg: QColor
+    glass_border: QColor
+    glass_specular: QColor
+    reduce_transparency: bool = False
 
     @property
     def glass_rim(self) -> QColor:
-        return self.card_border
+        return self.glass_border
 
 
 GlassPalette = StudioPalette
@@ -292,12 +281,13 @@ GlassPalette = StudioPalette
 
 def get_palette(theme: GlassTheme, reduce_transparency: bool = False) -> StudioPalette:
     """Return clean Antigravity Paper (Light) or Carbon (Dark) studio color tokens."""
-    del reduce_transparency
     if theme == GlassTheme.LIGHT:
+        card_bg = QColor("#FFFFFF")
+        card_border = QColor("#E2E5EC")
         return StudioPalette(
             theme=theme,
-            card_bg=QColor("#FFFFFF"),
-            card_border=QColor("#E2E5EC"),
+            card_bg=card_bg,
+            card_border=card_border,
             raised_bg="#F6F7F9",
             raised_hover="#ECEEF2",
             well_bg="#F3F4F6",
@@ -317,12 +307,18 @@ def get_palette(theme: GlassTheme, reduce_transparency: bool = False) -> StudioP
             code_border="#E2E5EC",
             scrollbar_handle="#CBD1DC",
             scrollbar_hover="#94A0B4",
+            glass_bg=QColor(card_bg) if reduce_transparency else QColor(252, 253, 255, 224),
+            glass_border=QColor(card_border) if reduce_transparency else QColor(15, 23, 42, 22),
+            glass_specular=QColor(255, 255, 255, 0 if reduce_transparency else 220),
+            reduce_transparency=reduce_transparency,
         )
 
+    card_bg = QColor("#18191C")
+    card_border = QColor("#2A2D35")
     return StudioPalette(
         theme=theme,
-        card_bg=QColor("#18191C"),
-        card_border=QColor("#2A2D35"),
+        card_bg=card_bg,
+        card_border=card_border,
         raised_bg="#222429",
         raised_hover="#2A2D34",
         well_bg="#111215",
@@ -342,6 +338,10 @@ def get_palette(theme: GlassTheme, reduce_transparency: bool = False) -> StudioP
         code_border="#2A2D35",
         scrollbar_handle="#343844",
         scrollbar_hover="#52586A",
+        glass_bg=QColor(card_bg) if reduce_transparency else QColor(24, 25, 28, 212),
+        glass_border=QColor(card_border) if reduce_transparency else QColor(255, 255, 255, 26),
+        glass_specular=QColor(255, 255, 255, 0 if reduce_transparency else 42),
+        reduce_transparency=reduce_transparency,
     )
 
 
@@ -640,6 +640,18 @@ def anchor_point_near_orb(
     )
 
 
+def top_center_anchor(size: QSize, work_area: QRect, top_margin: int = 18) -> QPoint:
+    """Position a floating surface centered along the top edge, clamped cleanly inside work_area."""
+    x = work_area.left() + (work_area.width() - size.width()) // 2
+    y = work_area.top() + top_margin
+    max_x = max(work_area.left(), work_area.right() - size.width() + 1)
+    max_y = max(work_area.top(), work_area.bottom() - size.height() + 1)
+    return QPoint(
+        max(work_area.left(), min(max_x, x)),
+        max(work_area.top(), min(max_y, y)),
+    )
+
+
 def paint_studio_card(
     painter: QPainter,
     rect: QRectF,
@@ -648,10 +660,36 @@ def paint_studio_card(
     shadow_inset: float = 10.0,
     accent_color: str | QColor | None = None,
     accent_height: float = 2.0,
+    native_dwm: bool = False,
 ) -> None:
-    """Paint crisp studio card with soft 4-layer elevation shadow, optional tapered top accent, and 1px hairline rim."""
+    """Paint crisp studio card (or full-bleed frosted DWM surface when native_dwm=True)."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+    if native_dwm:
+        painter.fillRect(rect, palette.glass_bg)
+        if accent_color is not None and accent_height > 0.0:
+            base_col = QColor(accent_color) if not isinstance(accent_color, QColor) else QColor(accent_color)
+            grad = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.top())
+            c_edge = QColor(base_col)
+            c_edge.setAlpha(40)
+            c_mid = QColor(base_col)
+            c_mid.setAlpha(220)
+            grad.setColorAt(0.0, c_edge)
+            grad.setColorAt(0.18, c_mid)
+            grad.setColorAt(0.82, c_mid)
+            grad.setColorAt(1.0, c_edge)
+            painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), accent_height), grad)
+        if palette.glass_specular.alpha() > 0:
+            painter.setPen(QPen(palette.glass_specular, 1.0))
+            painter.drawLine(
+                QPointF(rect.left() + 1.0, rect.top() + 0.5),
+                QPointF(rect.right() - 1.0, rect.top() + 0.5),
+            )
+        painter.setPen(QPen(palette.glass_border, 1.0))
+        painter.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+        painter.restore()
+        return
 
     panel_rect = rect.adjusted(shadow_inset, shadow_inset, -shadow_inset, -shadow_inset)
     if shadow_inset > 0.0:

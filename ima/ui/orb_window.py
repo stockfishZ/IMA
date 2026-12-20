@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QWidget
 from ima.config import ImaSettings
 from ima.models import GlassTheme, ImaState, MascotExpression
 from ima.ui.mascot_assets import (
+    AGY_ACCENT,
     CORAL_PUNCH,
     ELECTRIC_CYAN,
     MASCOT_PURPLE,
@@ -135,6 +136,8 @@ class OrbWindow(QWidget):
         self._last_anim_tick = self._last_tick
         self._breath_phase = 0.0
         self._orbit_angle = 0.0
+        self._audio_level = 0.0
+        self._target_audio_level = 0.0
         self._rendered_dpr = self.devicePixelRatioF() or 1.0
 
         self._prev_pixmap: QPixmap | None = None
@@ -201,6 +204,36 @@ class OrbWindow(QWidget):
             return
         self._blink_timer.start(delay_ms if delay_ms is not None else random.randint(3200, 5800))
 
+    def _needs_animation(self) -> bool:
+        """Return True only while live visual motion or audio reactivity requires 60Hz repaints."""
+        return (
+            self._state not in (ImaState.IDLE, ImaState.OFFLINE)
+            or self._hovered
+            or self._is_blinking
+            or self._expr_blend < 1.0
+            or self._dragging
+            or self._spring_timer.isActive()
+            or self._audio_level >= 0.02
+            or self._target_audio_level >= 0.02
+        )
+
+    def _sync_breath_timer(self) -> None:
+        if self._reduced_motion or not self.isVisible() or not self._needs_animation():
+            self._breath_timer.stop()
+            return
+        if not self._breath_timer.isActive():
+            self._last_anim_tick = time.perf_counter()
+            self._breath_timer.start()
+
+    def set_audio_level(self, level: float) -> None:
+        """Update smoothed microphone RMS level (0.0..1.0) for the LISTENING halo pulse."""
+        clamped = max(0.0, min(1.0, float(level)))
+        self._target_audio_level = clamped
+        if self._reduced_motion or not self.isVisible():
+            self._audio_level = clamped
+            self.update()
+        self._sync_breath_timer()
+
     def _trigger_blink(self, allow_double: bool = False) -> None:
         if self._reduced_motion or self._expression not in _BLINKABLE_EXPRESSIONS:
             return
@@ -209,6 +242,7 @@ class OrbWindow(QWidget):
         self.update()
         if self.isVisible():
             self._blink_end_timer.start(135)
+        self._sync_breath_timer()
 
     def _on_blink_timer(self) -> None:
         if self._reduced_motion or not self.isVisible():
@@ -221,6 +255,7 @@ class OrbWindow(QWidget):
     def _on_blink_end(self) -> None:
         self._is_blinking = False
         self.update()
+        self._sync_breath_timer()
         if self._double_blink_pending:
             self._double_blink_pending = False
             self._schedule_next_blink(delay_ms=120)
@@ -230,9 +265,7 @@ class OrbWindow(QWidget):
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
         if not self._reduced_motion:
-            if not self._breath_timer.isActive():
-                self._last_anim_tick = time.perf_counter()
-                self._breath_timer.start()
+            self._sync_breath_timer()
             if not self._blink_timer.isActive():
                 self._schedule_next_blink()
 
@@ -258,8 +291,7 @@ class OrbWindow(QWidget):
             self._prev_pixmap = None
             self._expr_blend = 1.0
         elif self.isVisible():
-            self._last_anim_tick = time.perf_counter()
-            self._breath_timer.start()
+            self._sync_breath_timer()
             self._schedule_next_blink()
         self.update()
 
@@ -289,11 +321,12 @@ class OrbWindow(QWidget):
         self.set_expression(expr)
         self._tilt_spring.retarget(_target_tilt_for_expression(expr), damping=0.85, response=0.28)
         self._ensure_spring_loop()
+        self._sync_breath_timer()
         self.state_changed.emit(state)
         self.update()
 
     def set_expression(self, expr: MascotExpression) -> None:
-        """Update pure-white eye expression rendered onto the #8C3BF7 silhouette."""
+        """Update pure-white eye expression rendered onto the #2563EB Cloud Blob silhouette."""
         dpr = self.devicePixelRatioF() or 1.0
         dpr_changed = abs(dpr - self._rendered_dpr) >= 0.01
         if dpr_changed:
@@ -325,6 +358,7 @@ class OrbWindow(QWidget):
             )
             self._tilt_spring.retarget(_target_tilt_for_expression(expr), damping=0.85, response=0.28)
             self._ensure_spring_loop()
+        self._sync_breath_timer()
         self.update()
 
     def move_with_spring(self, x: float, y: float, damping: float = 1.0) -> None:
@@ -338,6 +372,7 @@ class OrbWindow(QWidget):
         if not self._spring_timer.isActive():
             self._last_tick = time.perf_counter()
             self._spring_timer.start()
+        self._sync_breath_timer()
 
     def _on_breath_tick(self) -> None:
         now = time.perf_counter()
@@ -349,7 +384,15 @@ class OrbWindow(QWidget):
             self._expr_blend = min(1.0, self._expr_blend + dt / 0.22)
             if self._expr_blend >= 1.0:
                 self._prev_pixmap = None
+        if self._target_audio_level != self._audio_level:
+            rate = 18.0 if self._target_audio_level > self._audio_level else 9.0
+            blend = min(1.0, dt * rate)
+            self._audio_level += (self._target_audio_level - self._audio_level) * blend
+            if self._target_audio_level < 0.02 and self._audio_level < 0.005:
+                self._audio_level = 0.0
         self.update()
+        if not self._needs_animation():
+            self._breath_timer.stop()
 
     def _on_spring_tick(self) -> None:
         now = time.perf_counter()
@@ -368,6 +411,7 @@ class OrbWindow(QWidget):
 
         if not active and not self._dragging:
             self._spring_timer.stop()
+            self._sync_breath_timer()
 
     def enterEvent(self, event: QEnterEvent) -> None:
         self._hovered = True
@@ -590,7 +634,27 @@ class OrbWindow(QWidget):
             ImaState.ANSWERING,
             ImaState.SAFETY_GATE,
         )
-        if is_active or self._hovered:
+        # RMS-reactive #2563EB halo pulse when LISTENING or receiving live audio level
+        if self._state == ImaState.LISTENING or self._audio_level > 0.02:
+            rms = 0.0 if self._reduced_motion else self._audio_level
+            pulse = 0.0 if self._reduced_motion else 0.5 + 0.5 * math.sin(self._breath_phase)
+            halo_r = (48.0 + 18.0 * rms + 3.5 * pulse) * scale
+            halo_alpha = int(min(140, (34 + 22 * pulse) + 84 * rms))
+            if self._reduced_motion:
+                halo_r = 52.0 * scale
+                halo_alpha = 46 if self._audio_level <= 0.02 else int(min(120, 46 + 70 * self._audio_level))
+            halo_col = QColor(AGY_ACCENT)
+            c_center = QColor(halo_col)
+            c_center.setAlpha(halo_alpha)
+            c_edge = QColor(halo_col)
+            c_edge.setAlpha(0)
+            halo_grad = QRadialGradient(QPointF(cx, cy), halo_r)
+            halo_grad.setColorAt(0.28, c_center)
+            halo_grad.setColorAt(1.0, c_edge)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(halo_grad)
+            painter.drawEllipse(QPointF(cx, cy), halo_r, halo_r)
+        elif is_active or self._hovered:
             glow_r = 54.0 * scale
             glow_col = self._ambient_glow_color()
             glow_alpha = int((26 + 34 * breath) if is_active else 26)
@@ -635,9 +699,9 @@ class OrbWindow(QWidget):
             painter.drawPixmap(mascot_rect, self._pixmap, QRectF(self._pixmap.rect()))
         painter.restore()
 
-        # Discreet corner status dot tucked near the handle bottom-right (no surrounding ring)
-        pip_x = cx + 33.0 * scale
-        pip_y = cy + 36.0 * scale
+        # Discreet corner status dot tucked near the Cloud Blob's lower-right puff
+        pip_x = cx + 28.0 * scale
+        pip_y = cy + 22.0 * scale
         outline_col = QColor("#18191C") if self._theme == GlassTheme.DARK else QColor("#FFFFFF")
         painter.setPen(QPen(outline_col, 1.6))
         painter.setBrush(self._pip_color())

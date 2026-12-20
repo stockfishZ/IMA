@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, Signal
@@ -42,6 +43,9 @@ from ima.ui.mascot_assets import (
     secondary_btn_qss,
     ui_font,
 )
+from ima.ui.win_dwm import apply_dwm_backdrop, is_win11_backdrop_supported
+
+_PAINT_CARD_SUPPORTS_NATIVE_DWM = "native_dwm" in inspect.signature(paint_studio_card).parameters
 
 _ICON_EYE_OPEN = (
     '<path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8Z"/>'
@@ -158,6 +162,8 @@ class SettingsDialog(QDialog):
         self._drag_offset: QPointF | None = None
         _, reduce_transparency = detect_windows_accessibility()
         self._reduce_transparency = reduce_transparency
+        self._use_native_dwm = is_win11_backdrop_supported() and not self._reduce_transparency
+        self._native_dwm = False
 
         self.setWindowTitle("IMA · Desktop Companion Settings")
         self.setWindowFlags(
@@ -165,29 +171,27 @@ class SettingsDialog(QDialog):
             | Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
         )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        if not self._use_native_dwm:
+            self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
         self.setFixedWidth(496)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(
-            self.SHADOW_INSET + 22,
-            self.SHADOW_INSET + 20,
-            self.SHADOW_INSET + 22,
-            self.SHADOW_INSET + 20,
-        )
-        root.setSpacing(14)
+        self._root_layout = QVBoxLayout(self)
+        self._sync_margins()
+        self._root_layout.setSpacing(12)
+        root = self._root_layout
 
-        # Header: Expressive Mascot Avatar + Heading + Session Uptime badge + Live Status Pill
+        # Header: Clean Cloud Blob + Heading + compact uptime subtext + single crisp status pill
         head = QHBoxLayout()
         head.setSpacing(12)
 
         self.mascot_badge = QLabel(self)
         self.mascot_badge.setFixedSize(40, 40)
         self.mascot_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        head.addWidget(self.mascot_badge, 0, Qt.AlignmentFlag.AlignTop)
+        head.addWidget(self.mascot_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         title_col = QVBoxLayout()
-        title_col.setSpacing(4)
+        title_col.setSpacing(2)
         self.heading_label = QLabel("IMA Settings", self)
         self.heading_label.setFont(ui_font(13, QFont.Weight.Bold))
         title_col.addWidget(self.heading_label)
@@ -196,8 +200,8 @@ class SettingsDialog(QDialog):
         uptime_row.setContentsMargins(0, 0, 0, 0)
         self.ccu_label = QLabel("Session Uptime: 00:00", self)
         self.ccu_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-        self.ccu_label.setContentsMargins(8, 2, 8, 2)
-        self.ccu_label.setFont(ui_font(9, QFont.Weight.Medium))
+        self.ccu_label.setContentsMargins(0, 0, 0, 0)
+        self.ccu_label.setFont(ui_font(9, QFont.Weight.Normal))
         uptime_row.addWidget(self.ccu_label)
         uptime_row.addStretch(1)
         title_col.addLayout(uptime_row)
@@ -206,7 +210,7 @@ class SettingsDialog(QDialog):
         self.status_label = QLabel("Offline", self)
         self.status_label.setFont(ui_font(9, QFont.Weight.Bold))
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        head.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignTop)
+        head.addWidget(self.status_label, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.header_close_btn = QPushButton("✕", self)
         self.header_close_btn.setFixedSize(28, 28)
@@ -215,8 +219,12 @@ class SettingsDialog(QDialog):
         self.header_close_btn.setToolTip("Close (Esc)")
         self.header_close_btn.setAccessibleName("Close Settings")
         self.header_close_btn.clicked.connect(self.hide)
-        head.addWidget(self.header_close_btn, 0, Qt.AlignmentFlag.AlignTop)
+        head.addWidget(self.header_close_btn, 0, Qt.AlignmentFlag.AlignVCenter)
         root.addLayout(head)
+
+        self._header_divider = QFrame(self)
+        self._header_divider.setFixedHeight(1)
+        root.addWidget(self._header_divider)
 
         # Scrollable middle body so Close & Save buttons are ALWAYS pinned on-screen
         self._scroll_area = _WidthLockedScrollArea(self)
@@ -224,6 +232,7 @@ class SettingsDialog(QDialog):
         self._scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         self._scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll_area.viewport().setAutoFillBackground(False)
 
         self._scroll_body = QWidget(self._scroll_area)
         body_layout = QVBoxLayout(self._scroll_body)
@@ -448,6 +457,12 @@ class SettingsDialog(QDialog):
         colab_group_layout.addLayout(sync_row)
         fields_col.addWidget(self._colab_group)
 
+        self._voice_divider = QFrame(self._scroll_body)
+        self._voice_divider.setFixedHeight(1)
+        fields_col.addSpacing(2)
+        fields_col.addWidget(self._voice_divider)
+        fields_col.addSpacing(2)
+
         self._voice_caption = QLabel("Voice", self._scroll_body)
         self._voice_caption.setWordWrap(True)
         self._voice_caption.setFont(ui_font(9, QFont.Weight.Bold))
@@ -545,6 +560,10 @@ class SettingsDialog(QDialog):
         fields_col.addLayout(voice_row)
         body_layout.addLayout(fields_col)
 
+        self._appearance_divider = QFrame(self._scroll_body)
+        self._appearance_divider.setFixedHeight(1)
+        body_layout.addWidget(self._appearance_divider)
+
         # Appearance row with Dark / Light segmented pill toggle
         theme_row = QHBoxLayout()
         theme_row.setSpacing(10)
@@ -607,6 +626,10 @@ class SettingsDialog(QDialog):
         self._scroll_area.setWidget(self._scroll_body)
         root.addWidget(self._scroll_area, 1)
 
+        self._footer_divider = QFrame(self)
+        self._footer_divider.setFixedHeight(1)
+        root.addWidget(self._footer_divider)
+
         # Close / Launch Colab / Connect & Save buttons
         actions = QHBoxLayout()
         actions.setSpacing(8)
@@ -635,10 +658,38 @@ class SettingsDialog(QDialog):
         self._refresh_backend_widgets()
         self._refresh_styles()
 
+    def _sync_margins(self) -> None:
+        inset = 0 if (self._native_dwm or self._use_native_dwm) else self.SHADOW_INSET
+        self._root_layout.setContentsMargins(
+            inset + 22,
+            inset + 18,
+            inset + 22,
+            inset + 18,
+        )
+
+    def _apply_backdrop(self) -> None:
+        if not self._use_native_dwm:
+            self._native_dwm = False
+            self._sync_margins()
+            return
+        pal = get_palette(self._theme, self._reduce_transparency)
+        border_col = getattr(pal, "glass_border", pal.card_border)
+        border_hex = border_col.name() if isinstance(border_col, QColor) else str(border_col)
+        self._native_dwm = apply_dwm_backdrop(
+            self,
+            material="mica",
+            dark=(self._theme == GlassTheme.DARK),
+            reduce_transparency=self._reduce_transparency,
+            border_color=border_hex,
+        )
+        self._sync_margins()
+
     def set_theme(self, theme: GlassTheme) -> None:
         self._theme = theme
         self._refresh_backend_widgets()
         self._refresh_styles()
+        if self.isVisible() or self.testAttribute(Qt.WidgetAttribute.WA_WState_Created):
+            self._apply_backdrop()
         self.update()
 
     def _clamp_to_screen(self) -> None:
@@ -656,18 +707,26 @@ class SettingsDialog(QDialog):
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
+        self._apply_backdrop()
         self._clamp_to_screen()
 
     def set_connected(self, connected: bool, gpu_name: str = "") -> None:
         self._connected = connected
         if connected:
-            label = f"Connected · {gpu_name}" if gpu_name else "Connected"
-            self.status_label.setText(label)
+            full_label = f"Connected · {gpu_name}" if gpu_name else "Connected"
+            elided = self.status_label.fontMetrics().elidedText(
+                full_label,
+                Qt.TextElideMode.ElideRight,
+                186,
+            )
+            self.status_label.setText(elided)
+            self.status_label.setToolTip(full_label)
             self._diagnostic = ""
             self.diagnostic_label.setText("")
             self.diagnostic_label.setVisible(False)
         else:
             self.status_label.setText("Offline")
+            self.status_label.setToolTip("")
             self.diagnostic_label.setVisible(bool(self._diagnostic))
         self._refresh_backend_widgets()
         self._refresh_styles()
@@ -991,20 +1050,20 @@ class SettingsDialog(QDialog):
         dark = self._theme == GlassTheme.DARK
 
         expr = MascotExpression.HAPPY if self._connected else MascotExpression.TIRED
-        badge_bg = ("#142433" if dark else "#EFF6FF") if self._connected else pal.raised_bg
-        badge_border = pal.cyan_ink if self._connected else pal.well_rim
         self.mascot_badge.setPixmap(
-            render_mascot_pixmap(expr, size=28, device_pixel_ratio=dpr)
+            render_mascot_pixmap(expr, size=32, device_pixel_ratio=dpr)
         )
-        self.mascot_badge.setStyleSheet(
-            f"background: {badge_bg}; border: 1px solid {badge_border}; border-radius: 8px;"
-        )
+        self.mascot_badge.setStyleSheet("background: transparent; border: none;")
 
         self.heading_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
         self.ccu_label.setStyleSheet(
-            f"color: {pal.ink_2}; background: {pal.well_bg}; "
-            f"border: 1px solid {pal.well_rim}; border-radius: 7px;"
+            f"color: {pal.ink_3}; background: transparent; border: none;"
         )
+        divider_css = f"background: {pal.hairline}; border: none;"
+        self._header_divider.setStyleSheet(divider_css)
+        self._voice_divider.setStyleSheet(divider_css)
+        self._appearance_divider.setStyleSheet(divider_css)
+        self._footer_divider.setStyleSheet(divider_css)
         self._backend_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._opencode_model_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._gemini_model_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
@@ -1018,15 +1077,16 @@ class SettingsDialog(QDialog):
         self.theme_hint.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
 
         if self._connected:
-            pill_bg = "#142433" if dark else "#EFF6FF"
+            pill_bg = "rgba(56, 189, 248, 0.14)" if dark else "rgba(2, 132, 199, 0.10)"
             self.status_label.setStyleSheet(
                 f"color: {pal.cyan_ink}; background: {pill_bg}; "
-                f"border: 1px solid {pal.cyan_ink}; border-radius: 8px; padding: 4px 10px;"
+                "border: none; border-radius: 9px; padding: 4px 10px;"
             )
         else:
+            offline_bg = "rgba(255, 255, 255, 0.06)" if dark else "rgba(15, 23, 42, 0.05)"
             self.status_label.setStyleSheet(
-                f"color: {pal.ink_3}; background: {pal.well_bg}; "
-                f"border: 1px solid {pal.well_rim}; border-radius: 8px; padding: 4px 10px;"
+                f"color: {pal.ink_3}; background: {offline_bg}; "
+                "border: none; border-radius: 9px; padding: 4px 10px;"
             )
 
         diag_bg = "#29171A" if dark else "#FEF2F2"
@@ -1134,15 +1194,47 @@ class SettingsDialog(QDialog):
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
         pal = get_palette(self._theme, self._reduce_transparency)
-        paint_studio_card(
-            painter,
-            QRectF(self.rect()),
-            pal,
-            radius=self.PANEL_RADIUS,
-            shadow_inset=float(self.SHADOW_INSET),
-            accent_color=None,
-            accent_height=0.0,
-        )
+        rect = QRectF(self.rect())
+        if self._native_dwm:
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.fillRect(rect, Qt.GlobalColor.transparent)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            if _PAINT_CARD_SUPPORTS_NATIVE_DWM:
+                paint_studio_card(
+                    painter,
+                    rect,
+                    pal,
+                    radius=0.0,
+                    shadow_inset=0.0,
+                    accent_color=None,
+                    accent_height=0.0,
+                    native_dwm=True,
+                )
+            else:
+                tint = QColor(getattr(pal, "glass_bg", pal.card_bg))
+                if tint.alpha() == 255:
+                    tint.setAlpha(214 if self._theme == GlassTheme.DARK else 208)
+                painter.fillRect(rect, tint)
+                spec = QColor(
+                    getattr(
+                        pal,
+                        "glass_specular",
+                        QColor(255, 255, 255, 28 if self._theme == GlassTheme.DARK else 140),
+                    )
+                )
+                painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 1.0), spec)
+        else:
+            inset = 0.0 if self._use_native_dwm else float(self.SHADOW_INSET)
+            radius = 0.0 if self._use_native_dwm else self.PANEL_RADIUS
+            paint_studio_card(
+                painter,
+                rect,
+                pal,
+                radius=radius,
+                shadow_inset=inset,
+                accent_color=None,
+                accent_height=0.0,
+            )
         painter.end()
 
 

@@ -630,6 +630,7 @@ class ImaController(QObject):
     _kill_signal = Signal()
     _audio_rms_signal = Signal(float)
     _kill_registered_signal = Signal(bool, str)
+    _tts_speaking_signal = Signal(bool)
     audio_rms_changed = Signal(float)
 
     def __init__(
@@ -820,6 +821,8 @@ class ImaController(QObject):
         self._record_cancel_event = threading.Event()
         self._active_turn_task: asyncio.Task[Any] | None = None
         self._tts_task: asyncio.Task[Any] | None = None
+        self._tts_gen = 0
+        self._tts_speaking_allowed = False
         self._pending_proposal: ActionProposal | None = None
         self._last_capture: CaptureResult | None = None
         self._last_inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None
@@ -854,6 +857,8 @@ class ImaController(QObject):
         self._kill_signal.connect(self._on_kill_qt)
         self._audio_rms_signal.connect(self._on_audio_rms_qt)
         self._kill_registered_signal.connect(self._on_kill_registered_qt)
+        self._tts_speaking_signal.connect(self._on_tts_speaking_qt)
+        self.audio_rms_changed.connect(self._forward_audio_rms_to_ui)
 
         self.orb.clicked.connect(self._on_orb_clicked)
         self.orb.double_clicked.connect(self._on_orb_double_clicked)
@@ -1275,7 +1280,8 @@ class ImaController(QObject):
         self._sync_timer.stop()
         self._wink_timer.stop()
         self._record_cancel_event.set()
-        self.tts.stop()
+        self._reset_audio_level()
+        self._stop_tts()
         close_tts = getattr(self.tts, "close", None)
         if callable(close_tts):
             close_tts()
@@ -1297,7 +1303,8 @@ class ImaController(QObject):
     async def aclose(self) -> None:
         """Async shutdown ensuring active tasks and httpx AsyncClient close cleanly."""
         self._record_cancel_event.set()
-        self.tts.stop()
+        self._reset_audio_level()
+        self._stop_tts()
         self.executor.kill_active()
         if self.gateway_client is not None:
             self.gateway_client.abort()
@@ -1338,6 +1345,51 @@ class ImaController(QObject):
         self.last_audio_rms = float(level)
         self.audio_rms_changed.emit(self.last_audio_rms)
 
+    def _forward_audio_rms_to_ui(self, level: float) -> None:
+        val = max(0.0, min(1.0, float(level)))
+        if hasattr(self.hud, "set_audio_level"):
+            self.hud.set_audio_level(val)
+        if hasattr(self.orb, "set_audio_level"):
+            self.orb.set_audio_level(val)
+
+    def _reset_audio_level(self) -> None:
+        self.last_audio_rms = 0.0
+        self.audio_rms_changed.emit(0.0)
+
+    def _begin_tts_gen(self) -> int:
+        self._tts_gen += 1
+        self._tts_speaking_allowed = True
+        return self._tts_gen
+
+    def _stop_tts(self) -> None:
+        self._tts_gen += 1
+        self._tts_speaking_allowed = False
+        self.tts.stop()
+        self._tts_speaking_signal.emit(False)
+
+    def _on_tts_speaking_qt(self, speaking: bool) -> None:
+        want = bool(speaking)
+        if want and (not self.tts.enabled or not self._tts_speaking_allowed):
+            return
+        if hasattr(self.hud, "set_speaking"):
+            self.hud.set_speaking(want)
+
+    async def _run_speech_stream_tracked(self, stream: SpeechStream, gen: int) -> None:
+        try:
+            await stream.wait()
+        finally:
+            if gen == self._tts_gen:
+                self._tts_speaking_allowed = False
+                self._tts_speaking_signal.emit(False)
+
+    async def _run_speak_tts_tracked(self, text: str, on_first_audio: Any, gen: int) -> None:
+        try:
+            await self._speak_tts(text, on_first_audio)
+        finally:
+            if gen == self._tts_gen:
+                self._tts_speaking_allowed = False
+                self._tts_speaking_signal.emit(False)
+
     def _on_kill_switch_registered_from_thread(self, registered: bool, active_label: str) -> None:
         """Called from KillSwitch's Win32 thread once RegisterHotKey finishes."""
         self._kill_registered_signal.emit(bool(registered), str(active_label or ""))
@@ -1373,6 +1425,7 @@ class ImaController(QObject):
         self._record_cancel_event.set()
         self.tts.stop()
         self.executor.kill_active()
+        self._tts_speaking_signal.emit(False)
         self._kill_signal.emit()
 
     def trigger_kill_switch(self) -> None:
@@ -1383,7 +1436,8 @@ class ImaController(QObject):
         """Complete kill-switch cancellation on the Qt/asyncio thread."""
         self._wink_timer.stop()
         self._record_cancel_event.set()
-        self.tts.stop()
+        self._reset_audio_level()
+        self._stop_tts()
         self.executor.kill_active()
 
         if self.gateway_client is not None:
@@ -1414,7 +1468,7 @@ class ImaController(QObject):
     def _on_orb_clicked(self) -> None:
         # Barge-in if IMA is currently speaking
         if self.tts.is_speaking:
-            self.tts.stop()
+            self._stop_tts()
         if self.gateway_client is None or not self.orb.gpu_connected:
             self.tray.open_settings_dialog()
             return
@@ -1432,12 +1486,13 @@ class ImaController(QObject):
             self._record_cancel_event.set()
             if self._active_turn_task is not None and not self._active_turn_task.done():
                 self._active_turn_task.cancel()
+            self._reset_audio_level()
             self.orb.set_state(ImaState.IDLE)
         self.hud.open_chat(anchor_center=self.orb.center_point())
 
     def _on_orb_double_clicked(self) -> None:
         if self.tts.is_speaking:
-            self.tts.stop()
+            self._stop_tts()
         if self.gateway_client is None or not self.orb.gpu_connected:
             self.tray.open_settings_dialog()
             return
@@ -1445,7 +1500,7 @@ class ImaController(QObject):
 
     def _on_hud_voice_requested(self) -> None:
         if self.tts.is_speaking:
-            self.tts.stop()
+            self._stop_tts()
         if self.gateway_client is None or not self.orb.gpu_connected:
             self.tray.open_settings_dialog()
             return
@@ -1456,12 +1511,13 @@ class ImaController(QObject):
         if self._active_turn_task is not None and not self._active_turn_task.done():
             self._active_turn_task.cancel()
         if self.orb.state == ImaState.LISTENING:
+            self._reset_audio_level()
             self.orb.set_state(ImaState.IDLE)
         self.open_chat_hud()
 
     def _on_wake_qt(self, source: str) -> None:
         # Instant barge-in on wake word / Alt+Space / orb click
-        self.tts.stop()
+        self._stop_tts()
         prev_task = self._active_turn_task
         if prev_task is not None and not prev_task.done():
             self._record_cancel_event.set()
@@ -1474,7 +1530,7 @@ class ImaController(QObject):
         clean = (prompt or "").strip()
         if not clean:
             return
-        self.tts.stop()
+        self._stop_tts()
         prev_task = self._active_turn_task
         if prev_task is not None and not prev_task.done():
             self._record_cancel_event.set()
@@ -1929,7 +1985,7 @@ class ImaController(QObject):
         with turn_clock.stage("dispatch"):
             if kind in ("stop", "cancel"):
                 self._record_cancel_event.set()
-                self.tts.stop()
+                self._stop_tts()
                 self.guide_overlay.clear()
                 current_task = asyncio.current_task() if self._active_turn_task is not None else None
                 if (
@@ -1976,14 +2032,19 @@ class ImaController(QObject):
                     self.hud.show_reply(prev_reply, anchor_center=self.orb.center_point())
                     if self.tts.enabled:
                         turn_clock.mark_tts_start()
+                        tts_gen = self._begin_tts_gen()
+
+                        def _repeat_first_audio() -> None:
+                            if turn_clock.tts_first_audio_t is None:
+                                turn_clock.mark_tts_first_audio()
+                            if tts_gen == self._tts_gen and self._tts_speaking_allowed:
+                                self._tts_speaking_signal.emit(True)
+
                         self._tts_task = self._schedule_coro(
-                            self._speak_tts(
+                            self._run_speak_tts_tracked(
                                 prev_reply.spoken_text,
-                                lambda: (
-                                    turn_clock.mark_tts_first_audio()
-                                    if turn_clock.tts_first_audio_t is None
-                                    else None
-                                ),
+                                _repeat_first_audio,
+                                tts_gen,
                             )
                         )
                     reply = prev_reply
@@ -2070,14 +2131,19 @@ class ImaController(QObject):
                 self.hud.show_reply(reply, anchor_center=self.orb.center_point())
                 if self.tts.enabled and spoken_text:
                     turn_clock.mark_tts_start()
+                    tts_gen = self._begin_tts_gen()
+
+                    def _instant_first_audio() -> None:
+                        if turn_clock.tts_first_audio_t is None:
+                            turn_clock.mark_tts_first_audio()
+                        if tts_gen == self._tts_gen and self._tts_speaking_allowed:
+                            self._tts_speaking_signal.emit(True)
+
                     self._tts_task = self._schedule_coro(
-                        self._speak_tts(
+                        self._run_speak_tts_tracked(
                             spoken_text,
-                            lambda: (
-                                turn_clock.mark_tts_first_audio()
-                                if turn_clock.tts_first_audio_t is None
-                                else None
-                            ),
+                            _instant_first_audio,
+                            tts_gen,
                         )
                     )
                 turn_clock.finish()
@@ -2118,7 +2184,7 @@ class ImaController(QObject):
             except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                 pass
 
-        self.tts.stop()
+        self._stop_tts()
         self.guide_overlay.clear()
         self.session_monitor.record_activity()
         turn_clock = TurnClock(session_id=self.session_id)
@@ -2192,6 +2258,7 @@ class ImaController(QObject):
         finally:
             if my_seq == self._turn_seq:
                 self.wake_word.resume()
+                self._reset_audio_level()
 
         if not wav_bytes:
             if capture_task is not None:
@@ -2308,7 +2375,7 @@ class ImaController(QObject):
             if ctrl_cmd is not None:
                 return self._execute_local_control(ctrl_cmd, turn_clock=clock)
 
-        self.tts.stop()
+        self._stop_tts()
         self.guide_overlay.clear()
         self._last_inspect_crop = None
 
@@ -2420,8 +2487,17 @@ class ImaController(QObject):
             if speech_stream is None:
                 if clock.tts_start_t is None:
                     clock.mark_tts_start()
-                speech_stream = self._open_tts_stream(_mark_first_audio)
-                self._tts_task = self._schedule_coro(speech_stream.wait())
+                tts_gen = self._begin_tts_gen()
+
+                def _stream_first_audio() -> None:
+                    _mark_first_audio()
+                    if tts_gen == self._tts_gen and self._tts_speaking_allowed:
+                        self._tts_speaking_signal.emit(True)
+
+                speech_stream = self._open_tts_stream(_stream_first_audio)
+                self._tts_task = self._schedule_coro(
+                    self._run_speech_stream_tracked(speech_stream, tts_gen)
+                )
             for chunk in chunks:
                 if not self.tts.enabled:
                     break
@@ -2431,7 +2507,7 @@ class ImaController(QObject):
         def _abort_speech_stream() -> None:
             if speech_stream is not None:
                 speech_stream.abort()
-            self.tts.stop()
+            self._stop_tts()
 
         try:
             for round_idx in range(MAX_TOOL_ROUNDS):
@@ -2791,7 +2867,16 @@ class ImaController(QObject):
         elif self.tts.enabled and spoken_text and not streamed_any_speech:
             if clock.tts_start_t is None:
                 clock.mark_tts_start()
-            self._tts_task = self._schedule_coro(self._speak_tts(spoken_text, _mark_first_audio))
+            tts_gen = self._begin_tts_gen()
+
+            def _speak_first_audio() -> None:
+                _mark_first_audio()
+                if tts_gen == self._tts_gen and self._tts_speaking_allowed:
+                    self._tts_speaking_signal.emit(True)
+
+            self._tts_task = self._schedule_coro(
+                self._run_speak_tts_tracked(spoken_text, _speak_first_audio, tts_gen)
+            )
 
         clock.finish()
         self._record_telemetry(clock)
@@ -2938,6 +3023,8 @@ class ImaController(QObject):
     def set_muted(self, muted: bool) -> None:
         self.settings.tts_enabled = not muted
         self.tts.set_enabled(not muted)
+        if muted:
+            self._stop_tts()
         self.hud.set_muted(muted)
         save_settings(self.settings, self._settings_path)
 
@@ -2946,7 +3033,7 @@ class ImaController(QObject):
         self._wink_timer.start()
 
     def _on_hud_closed(self) -> None:
-        self.tts.stop()
+        self._stop_tts()
         self.guide_overlay.clear()
         if self._pending_proposal is None:
             self._set_idle_or_offline()
@@ -2998,7 +3085,7 @@ class ImaController(QObject):
 
     def start_new_session(self) -> str:
         """Start a fresh SQLite conversation session so prior replies stop biasing the prompt."""
-        self.tts.stop()
+        self._stop_tts()
         self.guide_overlay.clear()
         self._pending_proposal = None
         self._last_capture = None

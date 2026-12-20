@@ -1,8 +1,10 @@
-"""Opaque Tactile Studio Screen Q&A card, Listening capsule, and inline follow-up bar."""
+"""Skydive-style floating glass Dynamic-Island pill, Screen Q&A card, and inline follow-up bar."""
 
 from __future__ import annotations
 
+import inspect
 import math
+import sys
 from types import SimpleNamespace
 from urllib.parse import urlparse
 
@@ -12,6 +14,7 @@ from PySide6.QtCore import (
     QPoint,
     QPropertyAnimation,
     QRectF,
+    QSize,
     Qt,
     QTimer,
     QUrl,
@@ -23,6 +26,7 @@ from PySide6.QtGui import (
     QFont,
     QGuiApplication,
     QIcon,
+    QLinearGradient,
     QMouseEvent,
     QPainter,
     QPainterPath,
@@ -35,13 +39,15 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
 
 from ima.formatting import has_wide_markdown, render_markdown_html
-from ima.models import ActionProposal, AssistantReply, GlassTheme, MascotExpression
+from ima.models import ActionProposal, AssistantReply, GlassTheme
+from ima.ui import mascot_assets
 from ima.ui.mascot_assets import (
     CORAL_PUNCH,
     ELECTRIC_CYAN,
@@ -53,11 +59,18 @@ from ima.ui.mascot_assets import (
     mono_font,
     paint_studio_card,
     primary_btn_qss,
-    render_mascot_pixmap,
     render_svg_icon,
+    screen_work_area,
     scrollbar_qss,
     ui_font,
 )
+
+try:
+    from ima.ui.win_dwm import apply_dwm_backdrop
+except ImportError:
+    apply_dwm_backdrop = None  # type: ignore[assignment]
+
+_COBALT_HEX = getattr(mascot_assets, "AGY_ACCENT", MASCOT_PURPLE)
 
 _ICON_PIN = (
     '<path d="M9.8 2.4 13.6 6.2 11.4 8.4l.4 2.8-2.4-2.4-3.6 3.6-1-1 3.6-3.6-2.4-2.4 2.8.4 1-3.4Z"/>'
@@ -103,6 +116,271 @@ def _format_prose_html(
     return render_markdown_html(text, palette, streaming=streaming)
 
 
+_PAINT_CARD_SUPPORTS_DWM: bool | None = None
+
+
+def _paint_card(
+    painter: QPainter,
+    rect: QRectF,
+    palette,  # noqa: ANN001
+    *,
+    radius: float,
+    shadow_inset: float,
+    accent_color: str | QColor | None = None,
+    accent_height: float = 0.0,
+    native_dwm: bool = False,
+) -> None:
+    """Invoke paint_studio_card, forwarding native_dwm when supported."""
+    global _PAINT_CARD_SUPPORTS_DWM
+    if _PAINT_CARD_SUPPORTS_DWM is None:
+        _PAINT_CARD_SUPPORTS_DWM = "native_dwm" in inspect.signature(paint_studio_card).parameters
+    if _PAINT_CARD_SUPPORTS_DWM:
+        paint_studio_card(
+            painter,
+            rect,
+            palette,
+            radius=radius,
+            shadow_inset=shadow_inset,
+            accent_color=accent_color,
+            accent_height=accent_height,
+            native_dwm=native_dwm,
+        )
+    else:
+        paint_studio_card(
+            painter,
+            rect,
+            palette,
+            radius=radius,
+            shadow_inset=shadow_inset,
+            accent_color=accent_color,
+            accent_height=accent_height,
+        )
+
+
+def _compute_top_center_anchor(
+    width: int,
+    height: int,
+    anchor_center: QPoint | None,
+    top_margin: int = 18,
+) -> QPoint:
+    """Return top-center floating pill position on the active monitor's work area."""
+    work_area = screen_work_area(anchor_center)
+    fn = getattr(mascot_assets, "top_center_anchor", None)
+    if callable(fn):
+        try:
+            pt = fn(QSize(width, height), work_area, top_margin=top_margin)
+            if isinstance(pt, QPoint):
+                return pt
+        except (TypeError, AttributeError):
+            pass
+    left, top, right, bottom = work_area
+    margin = 16
+    x = left + (right - left - width) // 2
+    y = top + top_margin
+    max_x = max(left + margin, right - width - margin)
+    max_y = max(top + margin, bottom - height - margin)
+    return QPoint(max(left + margin, min(max_x, x)), max(top + margin, min(max_y, y)))
+
+
+class _PulseDot(QWidget):
+    """Lightweight QPainter status dot with soft expanding halo (zero QSS churn)."""
+
+    def __init__(self, parent: QWidget | None = None, *, reduced_motion: bool = False) -> None:
+        super().__init__(parent)
+        self._color = QColor(CORAL_PUNCH)
+        self._phase = 0.0
+        self._active = False
+        self._reduced_motion = reduced_motion
+        self.setFixedSize(14, 14)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+
+    def _sync_timer(self) -> None:
+        if self._active and not self._reduced_motion and self.isVisible():
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+
+    def set_color(self, color: str | QColor) -> None:
+        self._color = QColor(color)
+        self.update()
+
+    def set_reduced_motion(self, enabled: bool) -> None:
+        self._reduced_motion = bool(enabled)
+        self._sync_timer()
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        self._active = bool(active)
+        self._sync_timer()
+        self.update()
+
+    def showEvent(self, event) -> None:  # noqa: ANN001
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event) -> None:  # noqa: ANN001
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _tick(self) -> None:
+        self._phase = (self._phase + 0.14) % (2.0 * math.pi)
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: ANN001
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        cx = self.width() * 0.5
+        cy = self.height() * 0.5
+        pulse = 0.5 if (self._reduced_motion or not self._active) else (0.5 + 0.5 * math.sin(self._phase))
+
+        halo_col = QColor(self._color)
+        halo_col.setAlpha(int(26 + 68 * pulse))
+        halo_r = 4.6 + 2.1 * pulse
+        painter.setBrush(halo_col)
+        painter.drawEllipse(QRectF(cx - halo_r, cy - halo_r, halo_r * 2.0, halo_r * 2.0))
+
+        core_col = QColor(self._color)
+        core_col.setAlpha(255 if self._reduced_motion else int(195 + 60 * pulse))
+        core_r = 3.2 + (0.0 if self._reduced_motion else 0.45 * pulse)
+        painter.setBrush(core_col)
+        painter.drawEllipse(QRectF(cx - core_r, cy - core_r, core_r * 2.0, core_r * 2.0))
+        painter.end()
+
+
+class _LiveWaveform(QWidget):
+    """Skydive-style 5-bar dynamic vertical pill waveform driven by microphone RMS level."""
+
+    _BAR_WEIGHTS = (0.56, 0.84, 1.0, 0.82, 0.54)
+    _BAR_PHASES = (0.0, 0.85, 1.7, 2.55, 3.4)
+
+    def __init__(self, parent: QWidget | None = None, *, reduced_motion: bool = False) -> None:
+        super().__init__(parent)
+        self._reduced_motion = reduced_motion
+        self._active = False
+        self._thinking = False
+        self._target_level = 0.0
+        self._smooth_level = 0.0
+        self._bars: list[float] = [0.22, 0.34, 0.42, 0.32, 0.22]
+        self._phase = 0.0
+        self._primary_color = QColor(_COBALT_HEX)
+        self._secondary_color = QColor(ELECTRIC_CYAN)
+        self.setFixedSize(34, 22)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+
+    def _sync_timer(self) -> None:
+        if self._active and not self._reduced_motion and self.isVisible():
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+
+    def set_palette_colors(self, primary: str | QColor, secondary: str | QColor) -> None:
+        self._primary_color = QColor(primary)
+        self._secondary_color = QColor(secondary)
+        self.update()
+
+    def set_mode(self, *, thinking: bool) -> None:
+        self._thinking = bool(thinking)
+        self.update()
+
+    def set_active(self, active: bool) -> None:
+        self._active = bool(active)
+        if not self._active:
+            self._target_level = 0.0
+        self._sync_timer()
+        self.update()
+
+    def set_reduced_motion(self, enabled: bool) -> None:
+        self._reduced_motion = bool(enabled)
+        self._sync_timer()
+        if self._reduced_motion:
+            self._bars = [0.26, 0.40, 0.50, 0.38, 0.26]
+        self.update()
+
+    def set_audio_level(self, level: float) -> None:
+        clamped = max(0.0, min(1.0, float(level)))
+        self._target_level = clamped
+        if self._reduced_motion:
+            prev = self._smooth_level
+            self._smooth_level = clamped
+            if abs(clamped - prev) >= 0.05:
+                boost = 0.20 + 0.72 * clamped
+                self._bars = [max(0.18, min(1.0, w * boost)) for w in self._BAR_WEIGHTS]
+                self.update()
+
+    def showEvent(self, event) -> None:  # noqa: ANN001
+        super().showEvent(event)
+        self._sync_timer()
+
+    def hideEvent(self, event) -> None:  # noqa: ANN001
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _tick(self) -> None:
+        self._phase = (self._phase + 0.22) % (2.0 * math.pi)
+        alpha = 0.45 if self._target_level > self._smooth_level else 0.16
+        self._smooth_level += (self._target_level - self._smooth_level) * alpha
+
+        for i, (weight, ph) in enumerate(zip(self._BAR_WEIGHTS, self._BAR_PHASES)):
+            wave = 0.5 + 0.5 * math.sin(self._phase + ph)
+            if self._thinking:
+                target = 0.20 + 0.42 * weight * wave
+            else:
+                idle_floor = 0.18 + 0.14 * weight * wave
+                reactive = self._smooth_level * weight * (0.68 + 0.36 * wave)
+                target = max(idle_floor, min(1.0, reactive + 0.14 * weight))
+            bar_alpha = 0.48 if target > self._bars[i] else 0.20
+            self._bars[i] += (target - self._bars[i]) * bar_alpha
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: ANN001
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(Qt.PenStyle.NoPen)
+
+        bar_w = 3.2
+        gap = 3.6
+        total_w = len(self._bars) * bar_w + (len(self._bars) - 1) * gap
+        start_x = (self.width() - total_w) * 0.5
+        mid_y = self.height() * 0.5
+        max_h = self.height() - 4.0
+        min_h = 3.6
+
+        for i, frac in enumerate(self._bars):
+            h = max(min_h, min(max_h, frac * max_h))
+            x = start_x + i * (bar_w + gap)
+            y = mid_y - h * 0.5
+
+            if frac > 0.35 and not self._reduced_motion:
+                glow = QColor(self._primary_color if not self._thinking else self._secondary_color)
+                glow.setAlpha(int(24 + 54 * frac))
+                painter.setBrush(glow)
+                painter.drawRoundedRect(QRectF(x - 1.2, y - 1.0, bar_w + 2.4, h + 2.0), (bar_w + 2.4) * 0.5, (bar_w + 2.4) * 0.5)
+
+            grad = QLinearGradient(x, y, x, y + h)
+            if self._thinking:
+                grad.setColorAt(0.0, self._secondary_color)
+                grad.setColorAt(1.0, self._primary_color)
+            else:
+                grad.setColorAt(0.0, self._secondary_color)
+                grad.setColorAt(0.45, self._primary_color)
+                grad.setColorAt(1.0, self._primary_color)
+            painter.setBrush(grad)
+            painter.drawRoundedRect(QRectF(x, y, bar_w, h), bar_w * 0.5, bar_w * 0.5)
+        painter.end()
+
+
 class _FollowupLineEdit(QLineEdit):
     """QLineEdit that activates its non-stealing parent HUD only when intentionally clicked."""
 
@@ -115,11 +393,12 @@ class _FollowupLineEdit(QLineEdit):
 
 
 class VoiceWaveButton(QPushButton):
-    """Clear speaker + animated soundwave mute toggle in the HUD header."""
+    """Clear speaker + TTS-gated animated soundwave mute toggle in the HUD header."""
 
     def __init__(self, parent: QWidget | None = None, *, reduced_motion: bool = False) -> None:
         super().__init__(parent)
         self._muted = False
+        self._speaking = False
         self._reduced_motion = reduced_motion
         self._phase = 0.0
         self._accent = QColor(ELECTRIC_CYAN)
@@ -143,17 +422,31 @@ class VoiceWaveButton(QPushButton):
     def is_muted(self) -> bool:
         return self._muted
 
+    @property
+    def is_speaking(self) -> bool:
+        return self._speaking
+
+    def _sync_timer(self) -> None:
+        if self._speaking and not self._muted and not self._reduced_motion and self.isVisible():
+            if not self._timer.isActive():
+                self._timer.start()
+        else:
+            self._timer.stop()
+
+    def set_speaking(self, speaking: bool) -> None:
+        """Animate the wave bars only while TTS playback is actively running."""
+        self._speaking = bool(speaking)
+        self._sync_timer()
+        self.update()
+
     def set_reduced_motion(self, enabled: bool) -> None:
         self._reduced_motion = enabled
-        if enabled:
-            self._timer.stop()
-        elif not self._muted and self.isVisible():
-            self._timer.start()
+        self._sync_timer()
+        self.update()
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
-        if not self._muted and not self._reduced_motion and not self._timer.isActive():
-            self._timer.start()
+        self._sync_timer()
 
     def hideEvent(self, event) -> None:  # noqa: ANN001
         self._timer.stop()
@@ -163,10 +456,7 @@ class VoiceWaveButton(QPushButton):
         self._muted = muted
         self.setChecked(muted)
         self.setToolTip("Voice Muted — Click to unmute" if muted else "Voice On — Click to mute")
-        if muted or self._reduced_motion or not self.isVisible():
-            self._timer.stop()
-        else:
-            self._timer.start()
+        self._sync_timer()
         self.update()
 
     def set_palette_colors(
@@ -225,10 +515,12 @@ class VoiceWaveButton(QPushButton):
             painter.setBrush(self._accent)
             base_heights = (7.5, 13.0, 9.5)
             delays = (0.0, 0.9, 1.8)
+            idle_scales = (0.68, 0.84, 0.72)
             start_x = 22.5
-            for idx, (base_h, delay) in enumerate(zip(base_heights, delays)):
-                scale = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(self._phase + delay))
-                h = base_h * (0.85 if self._reduced_motion else scale)
+            animate = self._speaking and not self._reduced_motion
+            for idx, (base_h, delay, idle_s) in enumerate(zip(base_heights, delays, idle_scales)):
+                scale = 0.55 + 0.45 * (0.5 + 0.5 * math.sin(self._phase + delay)) if animate else idle_s
+                h = base_h * scale
                 x = start_x + idx * 5.0
                 y = y_mid - h * 0.5
                 painter.drawRoundedRect(QRectF(x, y, 2.6, h), 1.3, 1.3)
@@ -248,22 +540,32 @@ class HudWindow(QWidget):
     closed = Signal()
 
     SHADOW_INSET = 10
-    PANEL_RADIUS = 12.0
+    PANEL_RADIUS = 16.0
+    PILL_MAX_RADIUS = 24.0
     MAX_ANSWER_SCROLL_HEIGHT = 256
+    STREAM_COALESCE_MS = 36
+    TOP_CENTER_MARGIN = 18
 
-    def __init__(self, theme: GlassTheme = GlassTheme.DARK, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        theme: GlassTheme = GlassTheme.DARK,
+        parent: QWidget | None = None,
+        top_center_mode: bool = True,
+    ) -> None:
         super().__init__(parent)
         self._theme = theme
         reduce_motion, reduce_transparency = detect_windows_accessibility()
         self._reduced_motion = reduce_motion
         self._reduce_transparency = reduce_transparency
+        self._top_center_mode = bool(top_center_mode)
+        self._native_dwm = False
 
         self._pinned = False
         self._current_reply: AssistantReply | None = None
         self._stream_buffer = ""
+        self._stream_dirty = False
         self._anchor_center: QPoint | None = None
         self._last_fitted_size: tuple[int, int] = (0, 0)
-        self._listen_pulse_phase = 0.0
         self._capsule_mode = "listening"
 
         self.setWindowFlags(
@@ -277,25 +579,25 @@ class HudWindow(QWidget):
         self.setMinimumWidth(400)
         self.setMaximumWidth(520)
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(
+        self._root_layout = QVBoxLayout(self)
+        self._root_layout.setContentsMargins(
             self.SHADOW_INSET + 18,
             self.SHADOW_INSET + 16,
             self.SHADOW_INSET + 18,
             self.SHADOW_INSET + 16,
         )
-        root.setSpacing(0)
+        self._root_layout.setSpacing(0)
 
         self._stack = QStackedWidget(self)
-        root.addWidget(self._stack)
+        self._root_layout.addWidget(self._stack)
 
-        # Page 0: Tactile Studio Screen Q&A Card
+        # Page 0: Frosted Glass Screen Q&A Card
         self._qa_page = QWidget(self)
         qa_layout = QVBoxLayout(self._qa_page)
         qa_layout.setContentsMargins(0, 0, 0, 0)
-        qa_layout.setSpacing(12)
+        qa_layout.setSpacing(10)
 
-        # Compact right-aligned header actions (ghost Pin + Close)
+        # Compact header actions (Voice wave toggle + Pin + Close)
         top_bar = QHBoxLayout()
         top_bar.setContentsMargins(0, 0, 0, 0)
         top_bar.setSpacing(6)
@@ -324,6 +626,11 @@ class HudWindow(QWidget):
         self.close_btn.clicked.connect(self._on_close_clicked)
         top_bar.addWidget(self.close_btn)
         qa_layout.addLayout(top_bar)
+
+        self._header_divider = QFrame(self._qa_page)
+        self._header_divider.setFrameShape(QFrame.Shape.HLine)
+        self._header_divider.setFixedHeight(1)
+        qa_layout.addWidget(self._header_divider)
 
         # Editorial answer prose (bounded scrollable area prevents taskbar overflow)
         self._answer_scroll = QScrollArea(self._qa_page)
@@ -415,16 +722,13 @@ class HudWindow(QWidget):
         qa_layout.addWidget(self.followup_container)
         self._stack.addWidget(self._qa_page)
 
-        # Page 1: Compact Listening / Thinking Capsule
-        from PySide6.QtWidgets import QSizePolicy
-
+        # Page 1: Skydive Dynamic-Island Listening / Thinking Pill
         self._listen_page = QWidget(self)
         listen_layout = QHBoxLayout(self._listen_page)
-        listen_layout.setContentsMargins(4, 2, 4, 2)
-        listen_layout.setSpacing(8)
+        listen_layout.setContentsMargins(2, 0, 2, 0)
+        listen_layout.setSpacing(9)
 
-        self._rec_dot = QLabel("●", self._listen_page)
-        self._rec_dot.setStyleSheet(f"color: {CORAL_PUNCH}; font-size: 10px; background: transparent;")
+        self._rec_dot = _PulseDot(self._listen_page, reduced_motion=self._reduced_motion)
         listen_layout.addWidget(self._rec_dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.status_badge = QLabel("Listening", self._listen_page)
@@ -434,6 +738,9 @@ class HudWindow(QWidget):
         self.status_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
         listen_layout.addWidget(self.status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self._live_waveform = _LiveWaveform(self._listen_page, reduced_motion=self._reduced_motion)
+        listen_layout.addWidget(self._live_waveform, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.transcript_label = QLabel("Speak now…", self._listen_page)
         self.transcript_label.setWordWrap(True)
@@ -454,9 +761,10 @@ class HudWindow(QWidget):
         self._copy_reset_timer.setInterval(1500)
         self._copy_reset_timer.timeout.connect(self._refresh_styles)
 
-        self._listen_pulse_timer = QTimer(self)
-        self._listen_pulse_timer.setInterval(40)
-        self._listen_pulse_timer.timeout.connect(self._on_listen_pulse)
+        self._stream_flush_timer = QTimer(self)
+        self._stream_flush_timer.setSingleShot(True)
+        self._stream_flush_timer.setInterval(self.STREAM_COALESCE_MS)
+        self._stream_flush_timer.timeout.connect(self._on_stream_flush_timeout)
 
         self._fade_anim = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade_anim.setDuration(190)
@@ -470,6 +778,121 @@ class HudWindow(QWidget):
 
         self._refresh_styles()
 
+    def _shadow_inset(self) -> int:
+        return 0 if self._native_dwm else self.SHADOW_INSET
+
+    def _apply_mode_geometry(self, *, qa: bool) -> None:
+        inset = self._shadow_inset()
+        if qa:
+            self._root_layout.setContentsMargins(inset + 18, inset + 14, inset + 18, inset + 14)
+            self.setMinimumWidth(400)
+            self.setMaximumWidth(520)
+        else:
+            self._root_layout.setContentsMargins(inset + 14, inset + 8, inset + 12, inset + 8)
+            self.setMinimumWidth(260)
+            self.setMaximumWidth(468)
+
+    def _target_position(self, width: int, height: int) -> QPoint | None:
+        if self._top_center_mode:
+            return _compute_top_center_anchor(
+                width,
+                height,
+                self._anchor_center,
+                top_margin=self.TOP_CENTER_MARGIN,
+            )
+        if self._anchor_center is not None:
+            return anchor_point_near_orb(self._anchor_center, width, height)
+        return None
+
+    def _set_capsule_anim_active(self, active: bool) -> None:
+        self._rec_dot.set_active(active)
+        self._live_waveform.set_active(active)
+
+    def _sync_dwm_backdrop(self) -> None:
+        if apply_dwm_backdrop is None or sys.platform != "win32" or not self.isVisible():
+            return
+        pal = get_palette(self._theme, self._reduce_transparency)
+        border_col = getattr(pal, "glass_border", pal.card_border)
+        border_hex = border_col.name() if isinstance(border_col, QColor) else str(border_col)
+        try:
+            applied = bool(
+                apply_dwm_backdrop(
+                    self,
+                    material="acrylic",
+                    dark=(self._theme == GlassTheme.DARK),
+                    reduce_transparency=self._reduce_transparency,
+                    border_color=border_hex,
+                )
+            )
+        except Exception:
+            applied = False
+        if applied != self._native_dwm:
+            self._native_dwm = applied
+            on_qa = self._stack.currentWidget() is self._qa_page
+            if on_qa:
+                self._fit_and_anchor()
+            else:
+                self._fit_and_anchor_pill()
+            self.update()
+
+    def _fit_and_anchor_pill(self) -> None:
+        self._apply_mode_geometry(qa=False)
+        self._listen_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+        self._qa_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        self._answer_scroll.setMinimumHeight(0)
+        self._stack.setCurrentWidget(self._listen_page)
+        self._root_layout.activate()
+        hint = self.sizeHint()
+        target_w = max(260, min(468, hint.width()))
+        target_h = max(44, hint.height())
+        self.resize(target_w, target_h)
+        pos = self._target_position(self.width(), self.height())
+        if pos is not None:
+            self.move(pos)
+
+    def set_top_center_mode(self, enabled: bool) -> None:
+        """Toggle top-center Dynamic-Island placement vs anchoring beside the orb."""
+        self._top_center_mode = bool(enabled)
+        if self.isVisible():
+            pos = self._target_position(self.width(), self.height())
+            if pos is not None:
+                self.move(pos)
+
+    def set_audio_level(self, level: float) -> None:
+        """Drive the 5-bar Listening pill waveform from normalized mic level (0.0–1.0)."""
+        self._live_waveform.set_audio_level(level)
+
+    def flush_stream(self) -> None:
+        """Immediately flush any coalesced streamed tokens to the answer label."""
+        self._stream_flush_timer.stop()
+        if self._stream_dirty:
+            self._stream_dirty = False
+            self._render_answer(streaming=True, refit=True)
+
+    def _on_stream_flush_timeout(self) -> None:
+        if self._stream_dirty:
+            self._stream_dirty = False
+            self._render_answer(streaming=True, refit=True)
+            self._stream_flush_timer.start()
+
+    def _render_answer(self, *, streaming: bool, refit: bool = False) -> None:
+        pal = get_palette(self._theme, self._reduce_transparency)
+        self.answer_label.setText(
+            _format_prose_html(
+                self._stream_buffer,
+                pal.ink,
+                pal.cyan_ink,
+                code_bg=pal.code_bg,
+                code_border=pal.code_border,
+                muted_color=pal.ink_3,
+                ink_2=pal.ink_2,
+                accent_border=pal.accent_border,
+                streaming=streaming,
+            )
+        )
+        if refit and self._measure_qa_bounds() != self._last_fitted_size:
+            self._fit_and_anchor()
+
     def _on_link_activated(self, url: str) -> None:
         cleaned = (url or "").strip()
         parsed = urlparse(cleaned)
@@ -480,31 +903,15 @@ class HudWindow(QWidget):
         self._theme = theme
         self._refresh_styles()
         if self._stream_buffer or self._current_reply is not None:
-            pal = get_palette(self._theme, self._reduce_transparency)
-            self.answer_label.setText(
-                _format_prose_html(
-                    self._stream_buffer,
-                    pal.ink,
-                    pal.cyan_ink,
-                    code_bg=pal.code_bg,
-                    code_border=pal.code_border,
-                    muted_color=pal.ink_3,
-                    ink_2=pal.ink_2,
-                    accent_border=pal.accent_border,
-                    streaming=False,
-                )
-            )
+            self._render_answer(streaming=False, refit=False)
+        self._sync_dwm_backdrop()
         self.update()
 
     def set_reduced_motion(self, enabled: bool) -> None:
         self._reduced_motion = enabled
         self.mute_btn.set_reduced_motion(enabled)
-        if enabled:
-            self._listen_pulse_timer.stop()
-            dot_hex = ELECTRIC_CYAN if self._capsule_mode == "thinking" else CORAL_PUNCH
-            self._rec_dot.setStyleSheet(
-                f"color: {dot_hex}; font-size: 11px; background: transparent;"
-            )
+        self._rec_dot.set_reduced_motion(enabled)
+        self._live_waveform.set_reduced_motion(enabled)
 
     @property
     def capsule_mode(self) -> str:
@@ -522,20 +929,11 @@ class HudWindow(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: ANN001
         super().showEvent(event)
+        self._sync_dwm_backdrop()
 
     def hideEvent(self, event) -> None:  # noqa: ANN001
-        self._listen_pulse_timer.stop()
+        self._set_capsule_anim_active(False)
         super().hideEvent(event)
-
-    def _on_listen_pulse(self) -> None:
-        self._listen_pulse_phase = (self._listen_pulse_phase + 0.18) % (2.0 * math.pi)
-        alpha = int(115 + 140 * (0.5 + 0.5 * math.sin(self._listen_pulse_phase)))
-        dot_col = QColor(ELECTRIC_CYAN if self._capsule_mode == "thinking" else CORAL_PUNCH)
-        dot_col.setAlpha(alpha)
-        self._rec_dot.setStyleSheet(
-            f"color: rgba({dot_col.red()}, {dot_col.green()}, {dot_col.blue()}, {dot_col.alpha()}); "
-            "font-size: 11px; background: transparent;"
-        )
 
     def _reveal(self) -> None:
         was_visible = self.isVisible()
@@ -546,7 +944,8 @@ class HudWindow(QWidget):
             self.show()
             return
         self.setWindowOpacity(0.0)
-        start_pos = QPoint(target_pos.x(), target_pos.y() + 8)
+        offset_y = -8 if self._top_center_mode else 8
+        start_pos = QPoint(target_pos.x(), target_pos.y() + offset_y)
         self.move(start_pos)
         self.show()
         self._fade_anim.setStartValue(0.0)
@@ -567,8 +966,8 @@ class HudWindow(QWidget):
         return 408
 
     def _measure_qa_bounds(self) -> tuple[int, int]:
-        target_w = max(self.minimumWidth(), min(self.maximumWidth(), self._ideal_qa_width()))
-        content_w = max(240, target_w - 2 * (self.SHADOW_INSET + 18) - 10)
+        target_w = max(400, min(520, self._ideal_qa_width()))
+        content_w = max(240, target_w - 2 * (self._shadow_inset() + 18) - 10)
         text_h = self.answer_label.heightForWidth(content_w)
         if text_h <= 0:
             text_h = self.answer_label.sizeHint().height()
@@ -576,8 +975,7 @@ class HudWindow(QWidget):
         return (target_w, hint_h)
 
     def _fit_and_anchor(self) -> None:
-        from PySide6.QtWidgets import QSizePolicy
-
+        self._apply_mode_geometry(qa=True)
         self._qa_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self._listen_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
 
@@ -592,8 +990,9 @@ class HudWindow(QWidget):
         if self.height() > 520:
             self.resize(self.width(), 520)
 
-        if self._anchor_center is not None:
-            self.move(anchor_point_near_orb(self._anchor_center, self.width(), self.height()))
+        pos = self._target_position(self.width(), self.height())
+        if pos is not None:
+            self.move(pos)
 
     def is_chat_mode(self) -> bool:
         """Return True when the Q&A/chat composer view is currently visible."""
@@ -605,8 +1004,9 @@ class HudWindow(QWidget):
         *,
         greeting: str = "Hey! Type a message below or tap the mic to talk.",
     ) -> None:
-        """Open HUD directly in focused text-chat mode beside the mascot."""
-        self._listen_pulse_timer.stop()
+        """Open HUD directly in focused text-chat mode."""
+        self._set_capsule_anim_active(False)
+        self.flush_stream()
         if anchor_center is not None:
             self._anchor_center = anchor_center
         self._stack.setCurrentWidget(self._qa_page)
@@ -636,9 +1036,7 @@ class HudWindow(QWidget):
         transcript: str = "Listening…",
         anchor_center: QPoint | None = None,
     ) -> None:
-        """Display the Dynamic-Island listening capsule near the orb."""
-        from PySide6.QtWidgets import QSizePolicy
-
+        """Display the Skydive Dynamic-Island listening pill."""
         self._capsule_mode = "listening"
         pal = get_palette(self._theme, self._reduce_transparency)
         self._refresh_capsule_style(pal=pal)
@@ -653,16 +1051,10 @@ class HudWindow(QWidget):
             self.transcript_label.setText(clean)
             self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
         self.transcript_label.setVisible(True)
+        self.transcript_label.setWordWrap(len(self.transcript_label.text()) > 38)
 
-        self._listen_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        self._qa_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
-        self._answer_scroll.setMinimumHeight(0)
-        self._stack.setCurrentWidget(self._listen_page)
-        self.adjustSize()
-        if self._anchor_center is not None:
-            self.move(anchor_point_near_orb(self._anchor_center, self.width(), self.height()))
-        if not self._reduced_motion and not self._listen_pulse_timer.isActive():
-            self._listen_pulse_timer.start()
+        self._fit_and_anchor_pill()
+        self._set_capsule_anim_active(True)
         self._reveal()
         self.update()
 
@@ -673,9 +1065,7 @@ class HudWindow(QWidget):
         detail: str = "",
         anchor_center: QPoint | None = None,
     ) -> None:
-        """Display the compact Thinking/Transcribing capsule clearly distinct from Listening."""
-        from PySide6.QtWidgets import QSizePolicy
-
+        """Display the compact Thinking/Transcribing pill clearly distinct from Listening."""
         self._capsule_mode = "thinking"
         pal = get_palette(self._theme, self._reduce_transparency)
         self._refresh_capsule_style(pal=pal)
@@ -695,15 +1085,9 @@ class HudWindow(QWidget):
         else:
             self.transcript_label.setText("")
             self.transcript_label.setVisible(False)
-        self._listen_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        self._qa_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
-        self._answer_scroll.setMinimumHeight(0)
-        self._stack.setCurrentWidget(self._listen_page)
-        self.adjustSize()
-        if self._anchor_center is not None:
-            self.move(anchor_point_near_orb(self._anchor_center, self.width(), self.height()))
-        if not self._reduced_motion and not self._listen_pulse_timer.isActive():
-            self._listen_pulse_timer.start()
+        self.transcript_label.setWordWrap(len(self.transcript_label.text()) > 38)
+        self._fit_and_anchor_pill()
+        self._set_capsule_anim_active(True)
         self._reveal()
         self.update()
 
@@ -712,29 +1096,17 @@ class HudWindow(QWidget):
         reply: AssistantReply,
         anchor_center: QPoint | None = None,
     ) -> None:
-        """Populate the fluid Screen Q&A speech bubble and anchor beside the orb."""
-        self._listen_pulse_timer.stop()
+        """Populate the frosted glass Screen Q&A card and position it."""
+        self._set_capsule_anim_active(False)
+        self._stream_flush_timer.stop()
+        self._stream_dirty = False
         self._last_fitted_size = (0, 0)
         if anchor_center is not None:
             self._anchor_center = anchor_center
         self._current_reply = reply
         self._stream_buffer = reply.text
         self._stack.setCurrentWidget(self._qa_page)
-
-        pal = get_palette(self._theme, self._reduce_transparency)
-        self.answer_label.setText(
-            _format_prose_html(
-                reply.text,
-                pal.ink,
-                pal.cyan_ink,
-                code_bg=pal.code_bg,
-                code_border=pal.code_border,
-                muted_color=pal.ink_3,
-                ink_2=pal.ink_2,
-                accent_border=pal.accent_border,
-                streaming=False,
-            )
-        )
+        self._render_answer(streaming=False, refit=False)
 
         has_snippet = bool(reply.snippet)
         has_proposal = reply.proposal is not None
@@ -751,32 +1123,26 @@ class HudWindow(QWidget):
         self._reveal()
 
     def stream_token(self, delta: str) -> None:
-        """Append streamed VLM delta token directly into prose."""
-        self._listen_pulse_timer.stop()
+        """Append streamed VLM delta token with 36 ms burst coalescing."""
+        self._set_capsule_anim_active(False)
+        switched_from_capsule = self._stack.currentWidget() is not self._qa_page
         self._stack.setCurrentWidget(self._qa_page)
+        if switched_from_capsule:
+            self._apply_mode_geometry(qa=True)
+        is_new_stream = not self._stream_buffer
         self._stream_buffer += delta
-        pal = get_palette(self._theme, self._reduce_transparency)
-        self.answer_label.setText(
-            _format_prose_html(
-                self._stream_buffer,
-                pal.ink,
-                pal.cyan_ink,
-                code_bg=pal.code_bg,
-                code_border=pal.code_border,
-                muted_color=pal.ink_3,
-                ink_2=pal.ink_2,
-                accent_border=pal.accent_border,
-                streaming=True,
-            )
-        )
-        if self._measure_qa_bounds() != self._last_fitted_size:
-            self._fit_and_anchor()
+        self._stream_dirty = True
+        if is_new_stream or switched_from_capsule or not self._stream_flush_timer.isActive():
+            self._stream_dirty = False
+            self._render_answer(streaming=True, refit=True)
+            self._stream_flush_timer.start()
 
     def hide_animated(self) -> None:
-        """Collapse HUD cleanly back toward the orb."""
+        """Collapse HUD cleanly and flush any pending streamed tokens."""
         self._reveal_group.stop()
-        self._listen_pulse_timer.stop()
+        self._set_capsule_anim_active(False)
         self._copy_reset_timer.stop()
+        self.flush_stream()
         self.hide()
 
     def _on_followup_submit(self) -> None:
@@ -831,6 +1197,7 @@ class HudWindow(QWidget):
             QColor(pal.coral_ink),
         )
 
+        self._header_divider.setStyleSheet(f"background: {pal.hairline}; border: none;")
         self._answer_scroll.setStyleSheet(scrollbar_qss(pal))
         self.answer_label.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
@@ -841,7 +1208,7 @@ class HudWindow(QWidget):
         )
 
         self.followup_container.setStyleSheet(
-            f"#followupBar {{ background: {pal.well_bg}; border: 1px solid {pal.well_rim}; border-radius: 10px; }}"
+            f"#followupBar {{ background: {pal.well_bg}; border: 1px solid {pal.well_rim}; border-radius: 12px; }}"
         )
         self.followup_input.setStyleSheet(
             f"QLineEdit {{ background: transparent; border: none; color: {pal.ink}; padding: 5px 8px; font-size: 12px; }}"
@@ -853,11 +1220,11 @@ class HudWindow(QWidget):
         )
         self.switch_to_chat_btn.setIcon(QIcon(render_svg_icon(_ICON_KEYBOARD, pal.ink_2, size=14)))
         self.switch_to_chat_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none; border-radius: 8px; }"
+            "QPushButton { background: transparent; border: none; border-radius: 14px; }"
             f"QPushButton:hover {{ background: {pal.well_hover}; }}"
         )
         self.followup_send_btn.setIcon(QIcon(render_svg_icon(_ICON_RETURN, "#FFFFFF", size=14)))
-        self.followup_send_btn.setStyleSheet(primary_btn_qss(pal, radius=8, padding="0px"))
+        self.followup_send_btn.setStyleSheet(primary_btn_qss(pal, radius=9, padding="0px"))
 
         dark = self._theme == GlassTheme.DARK
         pin_icon_color = pal.gold_ink if self._pinned else pal.ink_3
@@ -893,39 +1260,158 @@ class HudWindow(QWidget):
         thinking = self._capsule_mode == "thinking"
 
         dot_hex = ELECTRIC_CYAN if thinking else CORAL_PUNCH
-        self._rec_dot.setStyleSheet(f"color: {dot_hex}; font-size: 10px; background: transparent;")
+        self._rec_dot.set_color(dot_hex)
+        self._live_waveform.set_palette_colors(_COBALT_HEX, pal.cyan_ink)
+        self._live_waveform.set_mode(thinking=thinking)
 
         if thinking:
-            pill_bg = "#142433" if dark else "#EFF6FF"
+            pill_bg = "rgba(56, 189, 248, 0.14)" if dark else "rgba(37, 99, 235, 0.10)"
             pill_fg = pal.cyan_ink
-            pill_border = ELECTRIC_CYAN
+            pill_border = "rgba(56, 189, 248, 0.55)" if dark else "rgba(2, 132, 199, 0.45)"
             self.status_badge.setText("Thinking")
         else:
-            pill_bg = "#29171A" if dark else "#FEF2F2"
+            pill_bg = "rgba(239, 68, 68, 0.14)" if dark else "rgba(220, 38, 38, 0.08)"
             pill_fg = pal.coral_ink
-            pill_border = CORAL_PUNCH
+            pill_border = "rgba(239, 68, 68, 0.52)" if dark else "rgba(220, 38, 38, 0.40)"
             self.status_badge.setText("Listening")
 
         self.status_badge.setStyleSheet(
             f"color: {pill_fg}; background: {pill_bg}; "
-            f"border: 1px solid {pill_border}; border-radius: 6px; padding: 0px 8px;"
+            f"border: 1px solid {pill_border}; border-radius: 11px; padding: 0px 9px;"
         )
         self.switch_to_chat_btn.setVisible(not thinking)
+
+    def _resolve_glass_fill(self, pal) -> QColor:  # noqa: ANN001
+        if self._reduce_transparency:
+            return QColor(pal.card_bg)
+        raw = getattr(pal, "glass_bg", pal.card_bg)
+        col = QColor(raw)
+        dark = self._theme == GlassTheme.DARK
+        if self._native_dwm:
+            col.setAlpha(min(col.alpha(), 176 if dark else 196))
+        elif col.alpha() >= 255:
+            col.setAlpha(228 if dark else 238)
+        return col
+
+    def _resolve_glass_border(self, pal) -> QColor:  # noqa: ANN001
+        raw = getattr(pal, "glass_border", pal.card_border)
+        return QColor(raw)
+
+    def _resolve_glass_specular(self, pal) -> QColor:  # noqa: ANN001
+        dark = self._theme == GlassTheme.DARK
+        fallback = QColor(255, 255, 255, 42 if dark else 178)
+        raw = getattr(pal, "glass_specular", fallback)
+        return QColor(raw)
+
+    def _paint_dynamic_island_pill(self, painter: QPainter, rect: QRectF, pal, inset: float) -> None:  # noqa: ANN001
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        panel_rect = rect.adjusted(inset, inset, -inset, -inset)
+        radius = min(self.PILL_MAX_RADIUS, max(12.0, panel_rect.height() * 0.5))
+
+        if inset > 0.0:
+            for step, y_off, alpha_scale in (
+                (7.0, 5.5, 0.08),
+                (4.5, 3.5, 0.14),
+                (2.5, 2.0, 0.22),
+                (1.0, 1.0, 0.30),
+            ):
+                sc = QColor(pal.shadow_color)
+                sc.setAlpha(int(sc.alpha() * alpha_scale))
+                sp = QPainterPath()
+                sp.addRoundedRect(
+                    panel_rect.adjusted(-step * 0.5, y_off, step * 0.5, y_off + step),
+                    radius + step * 0.5,
+                    radius + step * 0.5,
+                )
+                painter.fillPath(sp, sc)
+
+        pill_path = QPainterPath()
+        pill_path.addRoundedRect(panel_rect, radius, radius)
+        painter.fillPath(pill_path, self._resolve_glass_fill(pal))
+
+        thinking = self._capsule_mode == "thinking"
+        accent = QColor(ELECTRIC_CYAN if thinking else _COBALT_HEX)
+        dark = self._theme == GlassTheme.DARK
+
+        painter.save()
+        painter.setClipPath(pill_path)
+        tint = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.bottom())
+        c_left = QColor(accent if thinking else CORAL_PUNCH)
+        c_left.setAlpha(28 if dark else 16)
+        c_mid = QColor(accent)
+        c_mid.setAlpha(14 if dark else 8)
+        c_right = QColor(accent)
+        c_right.setAlpha(0)
+        tint.setColorAt(0.0, c_left)
+        tint.setColorAt(0.45, c_mid)
+        tint.setColorAt(1.0, c_right)
+        painter.fillRect(panel_rect, tint)
+
+        spec_col = self._resolve_glass_specular(pal)
+        spec_grad = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.top())
+        s_edge = QColor(spec_col)
+        s_edge.setAlpha(0)
+        s_mid = QColor(spec_col)
+        spec_grad.setColorAt(0.0, s_edge)
+        spec_grad.setColorAt(0.22, s_mid)
+        spec_grad.setColorAt(0.78, s_mid)
+        spec_grad.setColorAt(1.0, s_edge)
+        painter.fillRect(
+            QRectF(panel_rect.left() + radius * 0.35, panel_rect.top() + 0.5, max(0.0, panel_rect.width() - radius * 0.7), 1.0),
+            spec_grad,
+        )
+        painter.restore()
+
+        rim = self._resolve_glass_border(pal)
+        if not self._reduce_transparency:
+            rim_accent = QColor(accent if thinking else CORAL_PUNCH)
+            rim_accent.setAlpha(95 if dark else 75)
+            painter.setPen(QPen(rim, 1.0))
+            painter.drawPath(pill_path)
+            inner_path = QPainterPath()
+            inner_rect = panel_rect.adjusted(1.0, 1.0, -1.0, -1.0)
+            inner_path.addRoundedRect(inner_rect, max(1.0, radius - 1.0), max(1.0, radius - 1.0))
+            painter.setPen(QPen(rim_accent, 0.75))
+            painter.drawPath(inner_path)
+        else:
+            painter.setPen(QPen(rim, 1.0))
+            painter.drawPath(pill_path)
+
+        painter.restore()
 
     def paintEvent(self, event) -> None:  # noqa: ANN001
         painter = QPainter(self)
         pal = get_palette(self._theme, self._reduce_transparency)
+        inset = float(self._shadow_inset())
+        rect = QRectF(self.rect())
+
         if self._stack.currentWidget() is self._listen_page:
-            accent: str | None = ELECTRIC_CYAN if self._capsule_mode == "thinking" else CORAL_PUNCH
+            self._paint_dynamic_island_pill(painter, rect, pal, inset)
         else:
-            accent = None
-        paint_studio_card(
-            painter,
-            QRectF(self.rect()),
-            pal,
-            radius=self.PANEL_RADIUS,
-            shadow_inset=float(self.SHADOW_INSET),
-            accent_color=accent,
-            accent_height=2.0,
-        )
+            _paint_card(
+                painter,
+                rect,
+                pal,
+                radius=self.PANEL_RADIUS,
+                shadow_inset=inset,
+                accent_color=None,
+                accent_height=0.0,
+                native_dwm=self._native_dwm,
+            )
+            if not self._reduce_transparency:
+                panel_rect = rect.adjusted(inset, inset, -inset, -inset)
+                spec_col = self._resolve_glass_specular(pal)
+                spec_grad = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.top())
+                s_edge = QColor(spec_col)
+                s_edge.setAlpha(0)
+                spec_grad.setColorAt(0.0, s_edge)
+                spec_grad.setColorAt(0.20, spec_col)
+                spec_grad.setColorAt(0.80, spec_col)
+                spec_grad.setColorAt(1.0, s_edge)
+                painter.fillRect(
+                    QRectF(panel_rect.left() + 14.0, panel_rect.top() + 0.8, max(0.0, panel_rect.width() - 28.0), 1.0),
+                    spec_grad,
+                )
         painter.end()
