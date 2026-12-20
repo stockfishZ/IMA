@@ -612,6 +612,10 @@ class ActionExecutor:
         if proc is not None:
             _kill_process_tree(proc)
 
+    def clear_kill(self) -> None:
+        """Reset sticky kill state before starting a new turn."""
+        self._killed_event.clear()
+
     def _audit_entry(
         self,
         proposal: ActionProposal,

@@ -32,6 +32,7 @@ RETRY_CROP_SCALE = 5.0
 RETRY_MIN_CROP_FRAC = 0.35
 _MIN_RETRY_BUDGET_S = 0.3
 DEFAULT_MAX_EDGE = 1024
+DEFAULT_FULL_WINDOW_MAX_EDGE = 1600
 POINT_HALF_EXTENT = 20.0
 GUI_POINT_HALF_EXTENT = 28.0
 MAX_REFINES_PER_CALL = 3
@@ -71,6 +72,21 @@ class RefineOutcome:
     refined: Box2D
     retried_wide: bool = False
     crop_rect: PixelRect | None = None
+    not_found: bool = False
+    full_window_attempted: bool = False
+    stage: str = "tight"
+
+
+@dataclass(frozen=True)
+class _RefineBoxResult:
+    """Internal result of refining one box, preserving explicit-null vs error distinction."""
+
+    refined: Box2D | None
+    retried_wide: bool = False
+    crop_rect: PixelRect | None = None
+    explicit_null: bool = False
+    full_window_attempted: bool = False
+    stage: str = "tight"
 
 
 def _num(val: Any) -> float | None:
@@ -282,6 +298,25 @@ def build_refine_prompt(target: str, context: str = "") -> str:
     return "\n".join(lines)
 
 
+def build_full_window_locate_prompt(target: str, context: str = "") -> str:
+    """Full-window fallback localisation prompt used after tight + wide crops returned null."""
+    tgt = (target or "").strip() or "the item the user asked about"
+    ctx = (context or "").strip()
+    lines = [
+        f"Locate {tgt!s} on this FULL window screenshot (it was not found near the initial guess).",
+    ]
+    if ctx:
+        lines.append(f"User request for context: {ctx[:300]}")
+    lines.append(
+        'Return ONLY JSON {"box_2d":[ymin,xmin,ymax,xmax]} in 0-1000 coordinates relative to this FULL image '
+        "(0=top/left, 1000=bottom/right). Box the component symbol/body itself (e.g. capacitor plates, "
+        "inductor coil, resistor zig-zag, button body), NOT its reference-designator or value text, "
+        "unless the target is explicitly that text. "
+        'If it is absent or not visible anywhere in the window, return {"box_2d":null}.'
+    )
+    return "\n".join(lines)
+
+
 def _fmt_box(box: Box2D) -> list[int]:
     return [round(v) for v in box]
 
@@ -320,23 +355,30 @@ async def _build_refine_messages_async(
     target: str,
     context: str,
     max_edge: int,
+    *,
+    full_window: bool = False,
 ) -> list[dict[str, Any]]:
     if _crop_area(crop_rect) >= 16_384:
         uri = await asyncio.to_thread(encode_crop, image, crop_rect, max_edge=max_edge)
     else:
         uri = encode_crop(image, crop_rect, max_edge=max_edge)
+    prompt_text = (
+        build_full_window_locate_prompt(target, context)
+        if full_window
+        else build_refine_prompt(target, context)
+    )
     return [
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": build_refine_prompt(target, context)},
+                {"type": "text", "text": prompt_text},
                 {"type": "image_url", "image_url": {"url": uri}},
             ],
         }
     ]
 
 
-async def _refine_box_detailed(
+async def _refine_box_status(
     image: Any,
     box: Box2D,
     target: str,
@@ -346,11 +388,16 @@ async def _refine_box_detailed(
     context: str = "",
     max_edge: int = DEFAULT_MAX_EDGE,
     deadline: float | None = None,
-) -> tuple[Box2D | None, bool, PixelRect | None]:
-    """Refine one box with a single wide-crop retry on explicit ``{"box_2d": null}``."""
+    allow_full_window: bool = False,
+    full_window_max_edge: int = DEFAULT_FULL_WINDOW_MAX_EDGE,
+) -> _RefineBoxResult:
+    """Refine one box with wide retry on explicit null and optional full-window relocate."""
     stage = "tight"
     retried_wide = False
+    full_window_attempted = False
+    confirmed_wide_null = False
     last_crop: PixelRect | None = None
+    wide_crop_for_not_found: PixelRect | None = None
     try:
         size = (int(image.size[0]), int(image.size[1]))
         loop = asyncio.get_running_loop()
@@ -366,7 +413,7 @@ async def _refine_box_detailed(
         messages = await _build_refine_messages_async(image, crop_rect, target, context, max_edge)
         remaining = eff_deadline - loop.time()
         if remaining <= 0.05:
-            return None, False, crop_rect
+            return _RefineBoxResult(None, False, crop_rect, False, False, "tight")
         reply = await asyncio.wait_for(model_call(messages), timeout=max(0.1, remaining))
         crop_box, is_explicit_null = _parse_refine_status(reply)
         if crop_box is not None:
@@ -379,14 +426,14 @@ async def _refine_box_detailed(
                     crop_rect,
                     _fmt_box(refined),
                 )
-                return refined, False, crop_rect
+                return _RefineBoxResult(refined, False, crop_rect, False, False, "tight")
             log.info(
                 "Grounding refine fallback (degenerate mapped box, tight): target=%r orig=%s crop=%s",
                 target,
                 _fmt_box(box),
                 crop_rect,
             )
-            return None, False, crop_rect
+            return _RefineBoxResult(None, False, crop_rect, False, False, "tight")
         if not is_explicit_null:
             log.info(
                 "Grounding refine fallback (invalid/non-null reply, tight): target=%r orig=%s crop=%s",
@@ -394,7 +441,7 @@ async def _refine_box_detailed(
                 _fmt_box(box),
                 crop_rect,
             )
-            return None, False, crop_rect
+            return _RefineBoxResult(None, False, crop_rect, False, False, "tight")
 
         if _is_full_image_crop(crop_rect, size):
             log.info(
@@ -403,7 +450,7 @@ async def _refine_box_detailed(
                 _fmt_box(box),
                 crop_rect,
             )
-            return None, False, crop_rect
+            return _RefineBoxResult(None, False, crop_rect, True, allow_full_window, "not_found")
 
         wide_crop = compute_refine_crop(
             box,
@@ -418,7 +465,7 @@ async def _refine_box_detailed(
                 _fmt_box(box),
                 crop_rect,
             )
-            return None, False, crop_rect
+            return _RefineBoxResult(None, False, crop_rect, True, False, "not_found")
 
         remaining = eff_deadline - loop.time()
         if remaining <= _MIN_RETRY_BUDGET_S:
@@ -429,7 +476,7 @@ async def _refine_box_detailed(
                 _fmt_box(box),
                 crop_rect,
             )
-            return None, False, crop_rect
+            return _RefineBoxResult(None, False, crop_rect, False, False, "tight")
 
         log.info(
             "Grounding refine null on tight crop; retrying wide: target=%r orig=%s tight=%s wide=%s remaining=%.2fs",
@@ -445,7 +492,7 @@ async def _refine_box_detailed(
         wide_messages = await _build_refine_messages_async(image, wide_crop, target, context, max_edge)
         remaining = eff_deadline - loop.time()
         if remaining <= 0.05:
-            return None, True, wide_crop
+            return _RefineBoxResult(None, True, wide_crop, False, False, "wide")
         wide_reply = await asyncio.wait_for(model_call(wide_messages), timeout=max(0.1, remaining))
         wide_box, wide_explicit_null = _parse_refine_status(wide_reply)
         if wide_box is not None:
@@ -458,26 +505,123 @@ async def _refine_box_detailed(
                     wide_crop,
                     _fmt_box(refined),
                 )
-                return refined, True, wide_crop
+                return _RefineBoxResult(refined, True, wide_crop, False, False, "wide")
             log.info(
                 "Grounding refine fallback (degenerate mapped box, wide): target=%r orig=%s crop=%s",
                 target,
                 _fmt_box(box),
                 wide_crop,
             )
-            return None, True, wide_crop
-        reason = "null" if wide_explicit_null else "invalid/non-null reply"
+            return _RefineBoxResult(None, True, wide_crop, False, False, "wide")
+
+        if not wide_explicit_null:
+            log.info(
+                "Grounding refine fallback (invalid/non-null reply, wide): target=%r orig=%s crop=%s",
+                target,
+                _fmt_box(box),
+                wide_crop,
+            )
+            return _RefineBoxResult(None, True, wide_crop, False, False, "wide")
+
+        confirmed_wide_null = True
+        wide_crop_for_not_found = wide_crop
+
+        if allow_full_window and not _is_full_image_crop(wide_crop, size):
+            remaining = eff_deadline - loop.time()
+            if remaining > _MIN_RETRY_BUDGET_S:
+                full_rect: PixelRect = (0, 0, size[0], size[1])
+                log.info(
+                    "Grounding refine null on tight+wide; trying full-window relocate: target=%r orig=%s wide=%s remaining=%.2fs",
+                    target,
+                    _fmt_box(box),
+                    wide_crop,
+                    remaining,
+                )
+                stage = "full_window"
+                full_window_attempted = True
+                last_crop = wide_crop
+                full_messages = await _build_refine_messages_async(
+                    image,
+                    full_rect,
+                    target,
+                    context,
+                    full_window_max_edge,
+                    full_window=True,
+                )
+                remaining = eff_deadline - loop.time()
+                if remaining > 0.05:
+                    full_reply = await asyncio.wait_for(
+                        model_call(full_messages),
+                        timeout=max(0.1, remaining),
+                    )
+                    full_box, full_explicit_null = _parse_refine_status(full_reply)
+                    if full_box is not None:
+                        refined = crop_box_to_window_box(full_box, full_rect, size)
+                        if normalize_box_2d(list(refined)) is not None:
+                            log.info(
+                                "Grounding refine hit (full_window): target=%r orig=%s refined=%s",
+                                target,
+                                _fmt_box(box),
+                                _fmt_box(refined),
+                            )
+                            return _RefineBoxResult(refined, True, full_rect, False, True, "full_window")
+                    reason = "null" if full_explicit_null else "invalid/non-null reply"
+                    log.info(
+                        "Grounding refine not_found (%s, full_window): target=%r orig=%s wide_crop=%s",
+                        reason,
+                        target,
+                        _fmt_box(box),
+                        wide_crop,
+                    )
+                    return _RefineBoxResult(None, True, wide_crop, True, True, "not_found")
+                log.info(
+                    "Grounding refine not_found (budget exhausted before full_window call): target=%r wide_crop=%s",
+                    target,
+                    wide_crop,
+                )
+                return _RefineBoxResult(None, True, wide_crop, True, False, "not_found")
+            log.info(
+                "Grounding refine not_found (insufficient budget %.2fs for full_window): target=%r wide_crop=%s",
+                remaining,
+                target,
+                wide_crop,
+            )
+            return _RefineBoxResult(None, True, wide_crop, True, False, "not_found")
+
         log.info(
-            "Grounding refine fallback (%s, wide): target=%r orig=%s crop=%s",
-            reason,
+            "Grounding refine fallback (null, wide): target=%r orig=%s crop=%s",
             target,
             _fmt_box(box),
             wide_crop,
         )
-        return None, True, wide_crop
+        return _RefineBoxResult(
+            None,
+            True,
+            wide_crop,
+            True,
+            allow_full_window and _is_full_image_crop(wide_crop, size),
+            "not_found" if allow_full_window else "wide",
+        )
     except asyncio.CancelledError:
         raise
-    except Exception as exc:  # timeouts, transport, decode: keep original box
+    except Exception as exc:  # timeouts, transport, decode
+        if confirmed_wide_null:
+            log.info(
+                "Grounding refine not_found (error after explicit wide null on %s): target=%r orig=%s wide_crop=%s err=%s",
+                stage,
+                target,
+                _fmt_box(box),
+                wide_crop_for_not_found,
+                exc,
+            )
+            return _RefineBoxResult(
+                None,
+                retried_wide,
+                wide_crop_for_not_found,
+                True,
+                full_window_attempted,
+                "not_found",
+            )
         log.info(
             "Grounding refine fallback (error on %s): target=%r orig=%s crop=%s err=%s",
             stage,
@@ -486,7 +630,33 @@ async def _refine_box_detailed(
             last_crop,
             exc,
         )
-        return None, retried_wide, last_crop
+        return _RefineBoxResult(None, retried_wide, last_crop, False, full_window_attempted, stage)
+
+
+async def _refine_box_detailed(
+    image: Any,
+    box: Box2D,
+    target: str,
+    model_call: ModelCall,
+    *,
+    timeout: float,
+    context: str = "",
+    max_edge: int = DEFAULT_MAX_EDGE,
+    deadline: float | None = None,
+) -> tuple[Box2D | None, bool, PixelRect | None]:
+    """Refine one box with a single wide-crop retry on explicit ``{"box_2d": null}``."""
+    res = await _refine_box_status(
+        image,
+        box,
+        target,
+        model_call,
+        timeout=timeout,
+        context=context,
+        max_edge=max_edge,
+        deadline=deadline,
+        allow_full_window=False,
+    )
+    return res.refined, res.retried_wide, res.crop_rect
 
 
 async def refine_box(
@@ -785,12 +955,15 @@ async def refine_gui_target(
     context: str = "",
     seed_box_override: Box2D | None = None,
     max_edge: int = DEFAULT_MAX_EDGE,
+    full_window_max_edge: int = DEFAULT_FULL_WINDOW_MAX_EDGE,
 ) -> tuple[dict[str, Any], RefineOutcome | None]:
     """Refine a single non-``element_id`` GUI action target using native-resolution crops.
 
-    Returns ``(updated_args, outcome)``. Skips ``element_id``, ``zoom_relative``, raw pixel-only
-    calls without ``point_2d``/``box_2d``, and explicit empty-canvas/dismiss labels. On any
-    refine failure or timeout, returns the original ``args`` and ``None``.
+    When both tight and wide crops return explicit ``{"box_2d": null}``, performs ONE
+    full-window locate pass on ``image`` (bounded by ``full_window_max_edge``). If that
+    also fails to locate the target, returns ``(args, RefineOutcome(..., not_found=True))``
+    so callers never click empty space. On non-null transport/parse errors before wide
+    ``null``, keeps the original ``args`` and returns ``None``.
     """
     action_norm = str(action_name or "").strip().lower()
     if image is None or not isinstance(args, dict) or action_norm not in _GUI_REFINE_ACTIONS:
@@ -817,7 +990,7 @@ async def refine_gui_target(
 
     loop = asyncio.get_running_loop()
     deadline = loop.time() + max(0.1, float(timeout))
-    refined, retried_wide, crop_rect = await _refine_box_detailed(
+    res = await _refine_box_status(
         image,
         seed_box,
         target,
@@ -826,11 +999,26 @@ async def refine_gui_target(
         context=context,
         max_edge=max_edge,
         deadline=deadline,
+        allow_full_window=True,
+        full_window_max_edge=full_window_max_edge,
     )
+    if res.refined is None and res.explicit_null:
+        return args, RefineOutcome(
+            index=0,
+            target=target,
+            original=seed_box,
+            refined=seed_box,
+            retried_wide=res.retried_wide,
+            crop_rect=res.crop_rect,
+            not_found=True,
+            full_window_attempted=res.full_window_attempted,
+            stage="not_found",
+        )
+
     updated = dict(args)
     outcome: RefineOutcome | None = None
-    if refined is not None:
-        ymin, xmin, ymax, xmax = refined
+    if res.refined is not None:
+        ymin, xmin, ymax, xmax = res.refined
         updated["box_2d"] = [ymin, xmin, ymax, xmax]
         updated["point_2d"] = [(ymin + ymax) * 0.5, (xmin + xmax) * 0.5]
         updated.pop("start_point_2d", None)
@@ -840,9 +1028,12 @@ async def refine_gui_target(
             index=0,
             target=target,
             original=seed_box,
-            refined=refined,
-            retried_wide=retried_wide,
-            crop_rect=crop_rect,
+            refined=res.refined,
+            retried_wide=res.retried_wide,
+            crop_rect=res.crop_rect,
+            not_found=False,
+            full_window_attempted=res.full_window_attempted,
+            stage=res.stage,
         )
 
     if action_norm == "drag":

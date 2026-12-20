@@ -66,6 +66,44 @@ OPENAI_COMPATIBLE_HOSTS = frozenset(
 
 BackendMode = Literal["auto", "gemini", "opencode_cli", "openai_compatible", "colab"]
 EffectiveBackendMode = Literal["gemini", "opencode_cli", "openai_compatible", "colab"]
+SecurityTier = Literal["strict", "balanced", "turbo"]
+
+SECURITY_TIER_PRESETS: dict[SecurityTier, dict[str, bool]] = {
+    "strict": {
+        "agent_tier1_auto": False,
+        "auto_approve_copy": False,
+        "auto_approve_allowlisted_apps": False,
+    },
+    "balanced": {
+        "agent_tier1_auto": True,
+        "auto_approve_copy": True,
+        "auto_approve_allowlisted_apps": True,
+    },
+    "turbo": {
+        "agent_tier1_auto": True,
+        "auto_approve_copy": True,
+        "auto_approve_allowlisted_apps": True,
+    },
+}
+
+
+def normalize_security_tier(tier: str | None) -> SecurityTier:
+    """Normalize arbitrary tier text to a valid ``SecurityTier`` (defaults to ``'balanced'``)."""
+    cleaned = str(tier or "").strip().lower()
+    if cleaned in SECURITY_TIER_PRESETS:
+        return cleaned  # type: ignore[return-value]
+    return "balanced"
+
+
+def apply_security_tier_to_settings(settings: "ImaSettings", tier: str) -> SecurityTier:
+    """Apply a ``strict`` / ``balanced`` / ``turbo`` preset onto ``settings`` in place."""
+    normalized = normalize_security_tier(tier)
+    preset = SECURITY_TIER_PRESETS[normalized]
+    settings.security_tier = normalized
+    settings.agent_tier1_auto = preset["agent_tier1_auto"]
+    settings.auto_approve_copy = preset["auto_approve_copy"]
+    settings.auto_approve_allowlisted_apps = preset["auto_approve_allowlisted_apps"]
+    return normalized
 
 
 _OPENCODE_HOST_PROVIDER: dict[str, tuple[str, str]] = {
@@ -162,6 +200,7 @@ class ImaSettings(BaseSettings):
     tts_speed: float = 1.0
     assistant_persona: str = ""
     assistant_mode: Literal["buddy", "work"] = "buddy"
+    security_tier: SecurityTier = "balanced"
     agent_tier1_auto: bool = True
     agent_max_steps: int = 15
     agent_settle_ms: int = 250
@@ -190,6 +229,9 @@ class ImaSettings(BaseSettings):
 
     hot_image_limit: int = 2
     hot_text_turns: int = 8
+    work_history_turns: int = 2
+    session_idle_reset_minutes: float = 10.0
+    session_max_turns: int = 20
     idle_ccu_warning_minutes: int = 20
     health_poll_seconds: int = 30
 

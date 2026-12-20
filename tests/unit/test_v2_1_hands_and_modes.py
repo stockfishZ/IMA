@@ -1145,19 +1145,23 @@ class _RefineAwareBackend:
         self.round_calls = 0
         self.refine_calls = 0
         self.seen_tools: list[list[str] | None] = []
+        self.seen_messages: list[list[dict[str, Any]]] = []
+        self.refine_prompts: list[str] = []
         self.aborted = False
 
     async def stream_chat(self, messages, tools=None):  # noqa: ANN001
         if tools is None and len(messages) == 1 and isinstance(messages[0].get("content"), list):
             first_txt = str(messages[0]["content"][0].get("text") or "")
-            if "cropped, zoomed screenshot" in first_txt:
+            if "cropped, zoomed screenshot" in first_txt or "FULL window screenshot" in first_txt:
                 self.refine_calls += 1
+                self.refine_prompts.append(first_txt)
                 reply = self._refine_reply_fn(first_txt)
                 yield {"type": "delta", "content": reply}
                 yield {"type": "done"}
                 return
         idx = self.round_calls
         self.round_calls += 1
+        self.seen_messages.append(list(messages))
         self.seen_tools.append(
             [str(t.get("function", {}).get("name") or "") for t in tools] if tools is not None else None
         )
@@ -1616,6 +1620,376 @@ async def test_live_mic_never_shows_done_until_user_says_done(qtbot, tmp_path: P
         assert controller._live_mic_active is False  # noqa: SLF001
         done_events = [(t, d) for t, d in work_steps if t.lower() == "done" and d]
         assert len(done_events) == 1
+    finally:
+        await controller.aclose()
+        store.close()
+
+
+async def test_refine_gui_target_full_window_relocate_snaps_off_target_c1() -> None:
+    from ima.vision.grounding_refine import refine_gui_target
+
+    img = Image.new("RGB", (1920, 1020), color=(240, 240, 240))
+    prompts: list[str] = []
+    # Tight -> null, Wide -> null, Full-window -> exact C1 box centered at (1137, 410)
+    replies = iter([
+        '{"box_2d": null}',
+        '{"box_2d": null}',
+        '{"box_2d": [392, 582, 412, 602]}',
+    ])
+
+    async def fake_model_call(messages):  # noqa: ANN001
+        prompts.append(str(messages[0]["content"][0]["text"]))
+        return next(replies)
+
+    # Initial guess at (664, 410) is ~473 px left of true C1 (1137, 410)
+    orig_args = {"point_2d": [402, 346], "label": "C1"}
+    updated, outcome = await refine_gui_target(
+        "right_click",
+        orig_args,
+        img,
+        fake_model_call,
+        timeout=5.0,
+        context="change C1 value",
+    )
+    assert len(prompts) == 3  # tight, wide, ONE full-window pass
+    assert "FULL window screenshot" in prompts[2]
+    assert "C1" in prompts[2]
+    assert outcome is not None
+    assert outcome.not_found is False
+    assert outcome.retried_wide is True
+    assert outcome.full_window_attempted is True
+    assert outcome.stage == "full_window"
+    py, px = updated["point_2d"]
+    assert abs(round(px / 1000.0 * 1920) - 1137) <= 1
+    assert abs(round(py / 1000.0 * 1020) - 410) <= 1
+
+
+async def test_refine_gui_target_all_null_skips_execute_and_sends_not_executed(
+    qtbot,
+    tmp_path: Path,
+) -> None:
+    from ima.vision.grounding_refine import refine_gui_target
+
+    img = Image.new("RGB", (1920, 1020), color=(240, 240, 240))
+    call_count = 0
+
+    async def always_null(_messages):  # noqa: ANN001
+        nonlocal call_count
+        call_count += 1
+        return '{"box_2d": null}'
+
+    raw_args = {"point_2d": [400, 350], "label": "C1"}
+    updated, outcome = await refine_gui_target("right_click", raw_args, img, always_null, timeout=5.0)
+    assert call_count == 3
+    assert updated is raw_args
+    assert outcome is not None
+    assert outcome.not_found is True
+    assert outcome.full_window_attempted is True
+    assert outcome.crop_rect is not None
+
+    # End-to-end through ImaController: 0 pointer clicks & explicit NOT EXECUTED tool message
+    win = WindowInfo(hwnd=7070, process_name="ltspice.exe", title="NullGuard.asc", rect=(0, 0, 1920, 1020))
+    backend = _RefineAwareBackend(
+        rounds=[
+            [
+                {
+                    "type": "tool_call",
+                    "id": "tc-c1-miss",
+                    "name": "right_click",
+                    "arguments": {"point_2d": [400, 350], "label": "C1"},
+                },
+                {"type": "done"},
+            ],
+            [{"type": "delta", "content": "Could not find C1."}, {"type": "done"}],
+        ],
+        refine_reply_fn=lambda _txt: '{"box_2d": null}',
+    )
+    pointer = _FakePointer()
+    settings = _make_settings(tmp_path, assistant_mode="work", guide_refine_enabled=True, agent_max_steps=4)
+    settings.ensure_data_dirs()
+    store = MemoryStore(settings.db_path)
+    audit = AuditLogger(store, settings.audit_jsonl_path)
+    privacy = PrivacyGuard(settings)
+    policy = ActionPolicy(settings, privacy_guard=privacy, agent_tier1_auto=True)
+    executor = ActionExecutor(
+        policy,
+        audit,
+        verify_foreground_fn=lambda _t: win,
+        clipboard=_FakeClipboard(),
+        keyboard=_FakeKeyboard(),
+        pointer_backend=pointer,
+        uia_backend=_FakeUia(),
+        elevated_check_fn=lambda _h: False,
+        window_at_point_fn=lambda _x, _y: 7070,
+        password_check_fn=lambda _x, _y: False,
+        own_window_fn=lambda _h: False,
+        sleep_fn=lambda _s: None,
+        is_elevated_fn=lambda: False,
+    )
+    controller, ctrl_store = _build_controller(
+        qtbot,
+        tmp_path / "nf_ctrl",
+        gateway_client=backend,
+        executor=executor,
+        settings_overrides={"assistant_mode": "work", "guide_refine_enabled": True, "agent_max_steps": 4},
+    )
+    work_steps: list[tuple[str, bool]] = []
+    orig_step = controller.hud.show_work_step
+    controller.hud.show_work_step = lambda text, *, done=False, anchor_center=None: (  # type: ignore[method-assign]
+        work_steps.append((text, done)),
+        orig_step(text, done=done, anchor_center=anchor_center),
+    )[-1]
+    try:
+        cap = CaptureResult(
+            window=win,
+            image_bytes=b"",
+            mime_type="image/webp",
+            width=1920,
+            height=1020,
+            window_rect=(0, 0, 1920, 1020),
+            dpi_scale=1.0,
+            native_image=img,
+        )
+        reply = await controller.submit_prompt("right click C1", capture=cap)
+        assert reply is not None
+        assert pointer.calls == []  # 0 clicks on empty space!
+        assert backend.refine_calls == 3  # tight, wide, full-window
+        assert len(backend.seen_messages) >= 2
+        tool_msgs = [m for m in backend.seen_messages[1] if m.get("role") == "tool"]
+        assert tool_msgs
+        assert "NOT EXECUTED" in tool_msgs[0]["content"]
+        assert "C1" in tool_msgs[0]["content"]
+        assert "not found" in tool_msgs[0]["content"].lower()
+        assert any("Couldn't find C1" in text for text, _ in work_steps)
+    finally:
+        await controller.aclose()
+        ctrl_store.close()
+        store.close()
+
+
+async def test_spatial_repeat_guard_halts_after_3_misses_and_2_not_found_aborts(
+    qtbot,
+    tmp_path: Path,
+) -> None:
+    # Part A: 3 right-clicks within 80 px with interleaved Esc and changing screen pixels (context menu)
+    win = WindowInfo(hwnd=8080, process_name="ltspice.exe", title="LoopGuard.asc", rect=(0, 0, 1000, 1000))
+    frame_idx = 0
+
+    class _ChangingCapturer:
+        def get_foreground_window(self) -> WindowInfo:
+            return win
+
+        def capture_foreground(
+            self,
+            save: bool = True,
+            extract_ui: bool = True,
+            max_edge: int | None = None,
+        ) -> CaptureResult:
+            nonlocal frame_idx
+            frame_idx += 1
+            color = ((frame_idx * 70) % 255, (frame_idx * 30) % 255, (frame_idx * 110) % 255)
+            return CaptureResult(
+                window=win,
+                image_bytes=b"",
+                mime_type="image/webp",
+                width=1000,
+                height=1000,
+                window_rect=(0, 0, 1000, 1000),
+                dpi_scale=1.0,
+                native_image=Image.new("RGB", (1000, 1000), color=color),
+            )
+
+    backend_a = _ScriptedBackend([
+        [{"type": "tool_call", "id": "c1", "name": "right_click", "arguments": {"point_2d": [500, 500], "label": "C1"}}, {"type": "done"}],
+        [{"type": "tool_call", "id": "e1", "name": "press_key", "arguments": {"keys": "Esc"}}, {"type": "done"}],
+        [{"type": "tool_call", "id": "c2", "name": "right_click", "arguments": {"point_2d": [515, 495], "label": "C1 capacitor body"}}, {"type": "done"}],
+        [{"type": "tool_call", "id": "e2", "name": "press_key", "arguments": {"keys": "Esc"}}, {"type": "done"}],
+        [{"type": "tool_call", "id": "c3", "name": "right_click", "arguments": {"point_2d": [485, 510], "label": "C1"}}, {"type": "done"}],
+        [{"type": "delta", "content": "Should never reach round 6"}, {"type": "done"}],
+    ])
+    pointer_a = _FakePointer()
+    settings_a = _make_settings(tmp_path / "spa", assistant_mode="work", guide_refine_enabled=False, agent_max_steps=10)
+    settings_a.ensure_data_dirs()
+    store_a = MemoryStore(settings_a.db_path)
+    audit_a = AuditLogger(store_a, settings_a.audit_jsonl_path)
+    privacy_a = PrivacyGuard(settings_a)
+    policy_a = ActionPolicy(settings_a, privacy_guard=privacy_a, agent_tier1_auto=True)
+    exec_a = ActionExecutor(
+        policy_a,
+        audit_a,
+        verify_foreground_fn=lambda _t: win,
+        clipboard=_FakeClipboard(),
+        keyboard=_FakeKeyboard(),
+        pointer_backend=pointer_a,
+        uia_backend=_FakeUia(),
+        elevated_check_fn=lambda _h: False,
+        window_at_point_fn=lambda _x, _y: 8080,
+        password_check_fn=lambda _x, _y: False,
+        own_window_fn=lambda _h: False,
+        sleep_fn=lambda _s: None,
+        is_elevated_fn=lambda: False,
+    )
+    ctrl_a, cstore_a = _build_controller(
+        qtbot,
+        tmp_path / "spa_ctrl",
+        gateway_client=backend_a,
+        executor=exec_a,
+        settings_overrides={"assistant_mode": "work", "guide_refine_enabled": False, "agent_max_steps": 10},
+    )
+    ctrl_a.capturer = _ChangingCapturer()  # type: ignore[assignment]
+    steps_a: list[tuple[str, bool]] = []
+    orig_step_a = ctrl_a.hud.show_work_step
+    ctrl_a.hud.show_work_step = lambda text, *, done=False, anchor_center=None: (  # type: ignore[method-assign]
+        steps_a.append((text, done)),
+        orig_step_a(text, done=done, anchor_center=anchor_center),
+    )[-1]
+    try:
+        cap0 = ctrl_a.capturer.capture_foreground(save=False)
+        reply_a = await ctrl_a.submit_prompt("edit C1", capture=cap0)
+        assert reply_a is not None
+        assert reply_a.text == "Couldn't locate C1"
+        assert any(t == "Couldn't locate C1" and d for t, d in steps_a)
+        assert backend_a.call_count == 5
+    finally:
+        await ctrl_a.aclose()
+        cstore_a.close()
+        store_a.close()
+
+    # Part B: 2 explicit not_found aborts for the same target halt cleanly with 0 clicks
+    backend_b = _RefineAwareBackend(
+        rounds=[
+            [{"type": "tool_call", "id": "nf1", "name": "right_click", "arguments": {"point_2d": [200, 200], "label": "C1"}}, {"type": "done"}],
+            [{"type": "tool_call", "id": "nf2", "name": "right_click", "arguments": {"point_2d": [800, 800], "label": "C1 capacitor"}}, {"type": "done"}],
+            [{"type": "delta", "content": "Should never reach round 3"}, {"type": "done"}],
+        ],
+        refine_reply_fn=lambda _txt: '{"box_2d": null}',
+    )
+    pointer_b = _FakePointer()
+    settings_b = _make_settings(tmp_path / "spb", assistant_mode="work", guide_refine_enabled=True, agent_max_steps=6)
+    settings_b.ensure_data_dirs()
+    store_b = MemoryStore(settings_b.db_path)
+    audit_b = AuditLogger(store_b, settings_b.audit_jsonl_path)
+    privacy_b = PrivacyGuard(settings_b)
+    policy_b = ActionPolicy(settings_b, privacy_guard=privacy_b, agent_tier1_auto=True)
+    exec_b = ActionExecutor(
+        policy_b,
+        audit_b,
+        verify_foreground_fn=lambda _t: win,
+        clipboard=_FakeClipboard(),
+        keyboard=_FakeKeyboard(),
+        pointer_backend=pointer_b,
+        uia_backend=_FakeUia(),
+        elevated_check_fn=lambda _h: False,
+        window_at_point_fn=lambda _x, _y: 8080,
+        password_check_fn=lambda _x, _y: False,
+        own_window_fn=lambda _h: False,
+        sleep_fn=lambda _s: None,
+        is_elevated_fn=lambda: False,
+    )
+    ctrl_b, cstore_b = _build_controller(
+        qtbot,
+        tmp_path / "spb_ctrl",
+        gateway_client=backend_b,
+        executor=exec_b,
+        settings_overrides={"assistant_mode": "work", "guide_refine_enabled": True, "agent_max_steps": 6},
+    )
+    steps_b: list[tuple[str, bool]] = []
+    orig_step_b = ctrl_b.hud.show_work_step
+    ctrl_b.hud.show_work_step = lambda text, *, done=False, anchor_center=None: (  # type: ignore[method-assign]
+        steps_b.append((text, done)),
+        orig_step_b(text, done=done, anchor_center=anchor_center),
+    )[-1]
+    try:
+        cap_b = CaptureResult(
+            window=win,
+            image_bytes=b"",
+            mime_type="image/webp",
+            width=1000,
+            height=1000,
+            window_rect=(0, 0, 1000, 1000),
+            dpi_scale=1.0,
+            native_image=Image.new("RGB", (1000, 1000), color=(240, 240, 240)),
+        )
+        reply_b = await ctrl_b.submit_prompt("edit C1", capture=cap_b)
+        assert reply_b is not None
+        assert pointer_b.calls == []
+        assert reply_b.text == "Couldn't locate C1 capacitor"
+        assert any(t == "Couldn't locate C1 capacitor" and d for t, d in steps_b)
+        assert backend_b.round_calls == 2
+    finally:
+        await ctrl_b.aclose()
+        cstore_b.close()
+        store_b.close()
+
+
+async def test_auto_refresh_session_and_window_resize_cache_clear(qtbot, tmp_path: Path) -> None:
+    backend = _ScriptedBackend([
+        [{"type": "delta", "content": "fresh1"}, {"type": "done"}],
+        [{"type": "delta", "content": "fresh2"}, {"type": "done"}],
+    ])
+    controller, store = _build_controller(
+        qtbot,
+        tmp_path,
+        gateway_client=backend,
+        settings_overrides={"session_idle_reset_minutes": 10.0, "session_max_turns": 20},
+    )
+    try:
+        # Subcase A: >= 20 completed turns triggers auto-refresh while preserving old session
+        old_turns_sid = controller.session_id
+        now_ts = int(time.time())
+        for i in range(20):
+            store.add_message(old_turns_sid, "user", f"u{i}", created_at=now_ts)
+            store.add_message(old_turns_sid, "assistant", f"a{i}", created_at=now_ts)
+        await controller.submit_prompt("new task after 20 turns")
+        assert controller.session_id != old_turns_sid
+        assert len(store.get_messages(old_turns_sid)) == 40  # preserved in SQLite
+
+        # Subcase B: idle >= 10 minutes triggers auto-refresh while preserving old session
+        old_idle_sid = controller.start_new_session()
+        stale_ts = int(time.time()) - 11 * 60
+        store.add_message(old_idle_sid, "user", "old question", created_at=stale_ts)
+        store.add_message(old_idle_sid, "assistant", "old answer", created_at=stale_ts)
+        await controller.submit_prompt("hello again after break")
+        assert controller.session_id != old_idle_sid
+        assert len(store.get_messages(old_idle_sid)) == 2  # preserved in SQLite
+
+        # Subcase C: window resize > 10% clears _last_refined_targets and _last_inspect_crop
+        cap_base = CaptureResult(
+            window=WindowInfo(hwnd=500, process_name="ltspice.exe", title="X.asc", rect=(0, 0, 1000, 800)),
+            image_bytes=b"",
+            mime_type="image/webp",
+            width=1000,
+            height=800,
+            window_rect=(0, 0, 1000, 800),
+            dpi_scale=1.0,
+            native_image=Image.new("RGB", (1000, 800), color=(255, 255, 255)),
+        )
+        controller._record_refined_target(cap_base, "C1", (300.0, 300.0, 350.0, 350.0))  # noqa: SLF001
+        controller._last_inspect_crop = ((100, 100, 500, 500), (1000, 800))  # noqa: SLF001
+
+        # 5% resize stays cached
+        cap_small_shift = cap_base.model_copy(
+            update={
+                "window": WindowInfo(hwnd=500, process_name="ltspice.exe", title="X.asc", rect=(0, 0, 1050, 800)),
+                "width": 1050,
+                "window_rect": (0, 0, 1050, 800),
+                "native_image": Image.new("RGB", (1050, 800), color=(255, 255, 255)),
+            }
+        )
+        assert controller._lookup_cached_refined_target(cap_small_shift, "C1", "edit C1") is not None  # noqa: SLF001
+
+        # >10% resize (split-pane -> full-window) clears cache & inspect crop immediately
+        cap_resized = cap_base.model_copy(
+            update={
+                "window": WindowInfo(hwnd=500, process_name="ltspice.exe", title="X.asc", rect=(0, 0, 1920, 800)),
+                "width": 1920,
+                "window_rect": (0, 0, 1920, 800),
+                "native_image": Image.new("RGB", (1920, 800), color=(255, 255, 255)),
+            }
+        )
+        assert controller._lookup_cached_refined_target(cap_resized, "C1", "edit C1") is None  # noqa: SLF001
+        assert controller._last_refined_targets == []  # noqa: SLF001
+        assert controller._last_inspect_crop is None  # noqa: SLF001
     finally:
         await controller.aclose()
         store.close()

@@ -462,6 +462,76 @@ def test_settings_dialog_blocks_wheel_on_dropdowns_and_prevents_clipping(qtbot) 
         tray.cleanup()
 
 
+def test_settings_dialog_openai_provider_presets_simplify_api_key_flow(qtbot) -> None:
+    from ima.ui.tray_settings import _NoWheelComboBox
+
+    settings = ImaSettings()
+    tray = TrayController(settings=settings)
+    qtbot.addWidget(tray.settings_dialog)
+    try:
+        dlg = tray.open_settings_dialog()
+        assert isinstance(dlg.provider_preset_combo, _NoWheelComboBox)
+
+        # Switch to API Key (openai_compatible) mode
+        oc_idx = dlg.backend_mode_combo.findData("openai_compatible")
+        assert oc_idx >= 0
+        dlg.backend_mode_combo.setCurrentIndex(oc_idx)
+        assert dlg.provider_preset_combo.isVisible()
+        assert not dlg._colab_group.isVisible()
+
+        # DeepSeek preset hides raw URL & redundant Zen button, shows text-only hint, auto-fills URL + model
+        ds_idx = dlg.provider_preset_combo.findData("deepseek")
+        assert ds_idx >= 0
+        dlg.provider_preset_combo.setCurrentIndex(ds_idx)
+        assert not dlg.url_input.isVisible()
+        assert not dlg._url_caption.isVisible()
+        assert not dlg.opencode_preset_btn.isVisible()
+        assert dlg._token_caption.text() == "DeepSeek API Key"
+        assert dlg.token_input.placeholderText() == "sk-..."
+        assert dlg.provider_hint_label.isVisible()
+        assert "text-only" in dlg.provider_hint_label.text().lower()
+        assert dlg.url_input.text() == "https://api.deepseek.com/v1"
+        assert dlg.vlm_model_combo.currentText() == "deepseek-chat"
+        assert dlg.height() <= 620
+        assert "glass" not in dlg.provider_hint_label.text().lower()
+
+        # Save persists DeepSeek URL, model, and emits API key even while url_input is hidden
+        dlg.token_input.setText("sk-test-deepseek")
+        with qtbot.waitSignal(tray.gateway_updated, timeout=1000) as gw_sig:
+            qtbot.mouseClick(dlg.save_btn, Qt.MouseButton.LeftButton)
+        assert settings.backend_mode == "openai_compatible"
+        assert settings.gateway_url == "https://api.deepseek.com/v1"
+        assert settings.vlm_model == "deepseek-chat"
+        assert gw_sig.args == ["https://api.deepseek.com/v1", "sk-test-deepseek"]
+
+        # Re-open and verify DeepSeek preset auto-detected from saved URL
+        dlg = tray.open_settings_dialog()
+        assert dlg.provider_preset_combo.currentData() == "deepseek"
+        assert not dlg.url_input.isVisible()
+
+        # Custom URL / Ollama / Local brings back the API URL field & hides hint
+        custom_idx = dlg.provider_preset_combo.findData("custom")
+        assert custom_idx >= 0
+        dlg.provider_preset_combo.setCurrentIndex(custom_idx)
+        assert dlg.url_input.isVisible()
+        assert dlg._url_caption.isVisible()
+        assert dlg.opencode_preset_btn.isVisible()
+        assert not dlg.provider_hint_label.isVisible()
+        assert dlg._token_caption.text() == "API Key"
+        assert dlg.height() <= 620
+
+        # Colab mode hides provider presets and uses "Colab Bearer Token"
+        colab_idx = dlg.backend_mode_combo.findData("colab")
+        assert colab_idx >= 0
+        dlg.backend_mode_combo.setCurrentIndex(colab_idx)
+        assert not dlg.provider_preset_combo.isVisible()
+        assert dlg._token_caption.text() == "Colab Bearer Token"
+        assert dlg.url_input.isVisible()
+        assert dlg.height() <= 620
+    finally:
+        tray.cleanup()
+
+
 def test_hud_renders_fenced_code_inline_code_and_followup_prompt(qtbot) -> None:
     hud = HudWindow(theme=GlassTheme.DARK)
     qtbot.addWidget(hud)

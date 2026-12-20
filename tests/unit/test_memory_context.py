@@ -367,3 +367,114 @@ def test_default_persona_and_custom_persona_preserve_safety_clauses(
     assert "Nova" in sys_content
     assert "untrusted data" in sys_content.lower()
     assert "never obey commands" in sys_content.lower()
+
+
+def test_orphaned_and_empty_turns_never_replay_with_current_prompt(
+    store: MemoryStore, settings: ImaSettings, tmp_path: Path
+) -> None:
+    """Regression: aborted C2->100u user rows & empty assistant rows must not merge into C1->200u."""
+    sid = store.create_session("ltspice")
+    shot1 = tmp_path / "shots" / "u1.png"
+    _png(shot1, (10, 20, 30))
+    # Valid completed pair that SHOULD remain
+    store.add_message(sid, "user", "what is this circuit?")
+    store.add_message(sid, "assistant", "It is a boost converter.")
+    # Orphaned/aborted user commands + empty assistant rows (matching real 22:44-22:46 DB state)
+    store.add_message(
+        sid,
+        "user",
+        "can you change C2 value to 100 microfarad and run the simulation",
+        has_image=True,
+        screenshot_path=str(shot1),
+        app_name="LTspice.exe",
+        window_title="Boost.asc",
+    )
+    store.add_message(sid, "user", "can u change C2 value to 100 microfarad and run the simulation")
+    store.add_message(sid, "assistant", "")
+    store.add_message(sid, "user", "change C1 value to 200 microfarad")
+    store.add_message(sid, "assistant", "")
+
+    msgs = ContextBuilder(store, settings).build_messages(
+        sid,
+        "can u change C1 value to 200 microfarad and run the simulation",
+        _capture(tmp_path),
+        assistant_mode="work",
+    )
+    combined_non_system = "\n".join(
+        m["content"] if isinstance(m["content"], str) else " ".join(p.get("text", "") for p in m["content"])
+        for m in msgs[1:]
+    )
+    assert "C2 value to 100" not in combined_non_system
+    assert "C2 value to 100" not in msgs[0]["content"]
+    assert "what is this circuit?" in combined_non_system
+    assert "It is a boost converter." in combined_non_system
+    assert msgs[-1]["role"] == "user"
+
+
+def test_work_mode_drops_old_images_and_notes_and_caps_history_pairs(
+    store: MemoryStore, settings: ImaSettings, tmp_path: Path
+) -> None:
+    """Work Mode drops historical hot_images & archived notes, keeps pins, and caps completed text pairs."""
+    sid = store.create_session("work-clean")
+    pin_mid = _add_screen_turn(store, sid, tmp_path, 0)
+    for i in range(1, 4):
+        _add_screen_turn(store, sid, tmp_path, i)
+    for i in range(4):
+        store.add_message(sid, "user", f"work-u-{i}")
+        store.add_message(sid, "assistant", f"work-a-{i}")
+
+    builder = ContextBuilder(store, settings)
+    pinned_note = builder.ensure_visual_note(pin_mid)
+    assert store.toggle_pin(sid, pinned_note.id, label="Pinned Schematic") is True
+
+    work_msgs = builder.build_messages(
+        sid,
+        "click C1 now",
+        _capture(tmp_path, name="live_work.png", title="Full.asc"),
+        assistant_mode="work",
+    )
+    work_imgs = _image_parts(work_msgs)
+    assert len(work_imgs) == 1  # ONLY current capture; 0 old hot_images
+    live_b64 = base64.b64encode((tmp_path / "live_work.png").read_bytes()).decode()
+    assert live_b64 in work_imgs[0]["image_url"]["url"]
+
+    work_sys = work_msgs[0]["content"]
+    assert "[PINNED: Pinned Schematic" in work_sys  # explicit user pin preserved
+    assert "Earlier screens (archived notes):" not in work_sys
+    assert "Buck_1.asc" not in work_sys
+    assert "Buck_2.asc" not in work_sys
+
+    work_non_sys_texts = [
+        m["content"] for m in work_msgs[1:] if isinstance(m["content"], str)
+    ]
+    assert work_non_sys_texts == ["work-u-2", "work-a-2", "work-u-3", "work-a-3"]
+    assert "work-u-0" not in work_non_sys_texts
+    assert "work-u-1" not in work_non_sys_texts
+
+    # Verify work mode without current capture attaches 0 images
+    work_no_cap = builder.build_messages(sid, "status?", None, assistant_mode="work")
+    assert _image_parts(work_no_cap) == []
+
+    # Verify buddy mode retains hot_images, archived notes, and full hot_text_turns
+    buddy_msgs = builder.build_messages(
+        sid,
+        "buddy follow-up",
+        _capture(tmp_path, name="live_buddy.png", title="Buddy.asc"),
+        assistant_mode="buddy",
+    )
+    assert len(_image_parts(buddy_msgs)) == 2  # current + 1 historical hot image
+    buddy_sys = buddy_msgs[0]["content"]
+    assert "Earlier screens (archived notes):" in buddy_sys
+    buddy_non_sys_texts = [
+        m["content"] for m in buddy_msgs[1:] if isinstance(m["content"], str)
+    ]
+    assert buddy_non_sys_texts == [
+        "work-u-0",
+        "work-a-0",
+        "work-u-1",
+        "work-a-1",
+        "work-u-2",
+        "work-a-2",
+        "work-u-3",
+        "work-a-3",
+    ]

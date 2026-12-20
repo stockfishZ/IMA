@@ -6,7 +6,18 @@ import inspect
 import os
 
 from PySide6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QColor,
+    QFont,
+    QIcon,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -25,7 +36,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ima.config import ImaSettings, is_windows_autostart_enabled, resolve_opencode_auth_key
+from ima.config import (
+    ImaSettings,
+    apply_security_tier_to_settings,
+    is_windows_autostart_enabled,
+    normalize_security_tier,
+    resolve_opencode_auth_key,
+)
 from ima.models import GlassTheme, MascotExpression
 from ima.ui.mascot_assets import (
     ELECTRIC_CYAN,
@@ -58,11 +75,11 @@ _ICON_EYE_CLOSED = (
 )
 
 BACKEND_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
-    ("Auto (Gemini Cloud if key found, else Colab)", "auto"),
-    ("OpenCode Local (Free Vision — Zero API Key)", "opencode_cli"),
-    ("Gemini Cloud (Fastest - Zero GPU)", "gemini"),
-    ("OpenAI-Compatible (OpenCode Zen / DeepSeek / Groq)", "openai_compatible"),
-    ("Google Colab Gateway", "colab"),
+    ("Auto (Gemini if key set, else Colab)", "auto"),
+    ("Gemini (Just paste API Key)", "gemini"),
+    ("API Key (DeepSeek / OpenAI / Groq / OpenRouter / Zen)", "openai_compatible"),
+    ("OpenCode CLI (Free, Local)", "opencode_cli"),
+    ("Colab GPU Tunnel (Advanced)", "colab"),
 )
 
 OPENCODE_FREE_VISION_MODELS: tuple[str, ...] = (
@@ -70,6 +87,103 @@ OPENCODE_FREE_VISION_MODELS: tuple[str, ...] = (
     "nemotron-3.5-super-vl-free",
     "mimo-v2.6-flash-free",
 )
+
+OPENAI_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
+    {
+        "id": "opencode_zen",
+        "label": "OpenCode Zen (Free Vision)",
+        "url": "https://opencode.ai/zen/v1",
+        "models": OPENCODE_FREE_VISION_MODELS,
+        "key_label": "API Key (optional if logged into OpenCode)",
+        "key_placeholder": "Auto-loaded from OpenCode auth.json (or paste key)",
+        "hint": "",
+    },
+    {
+        "id": "deepseek",
+        "label": "DeepSeek",
+        "url": "https://api.deepseek.com/v1",
+        "models": ("deepseek-chat", "deepseek-reasoner"),
+        "key_label": "DeepSeek API Key",
+        "key_placeholder": "sk-...",
+        "hint": (
+            "Note: DeepSeek's API is text-only — screen vision/clicking needs a "
+            "vision model (e.g., Gemini, OpenAI, or OpenCode Zen)."
+        ),
+    },
+    {
+        "id": "openai",
+        "label": "OpenAI",
+        "url": "https://api.openai.com/v1",
+        "models": ("gpt-4o-mini", "gpt-4o"),
+        "key_label": "OpenAI API Key",
+        "key_placeholder": "sk-...",
+        "hint": "",
+    },
+    {
+        "id": "groq",
+        "label": "Groq",
+        "url": "https://api.groq.com/openai/v1",
+        "models": ("meta-llama/llama-4-scout-17b-16e-instruct", "llama-3.3-70b-versatile"),
+        "key_label": "Groq API Key",
+        "key_placeholder": "gsk_...",
+        "hint": "",
+    },
+    {
+        "id": "openrouter",
+        "label": "OpenRouter",
+        "url": "https://openrouter.ai/api/v1",
+        "models": ("google/gemini-2.5-flash", "anthropic/claude-3.7-sonnet"),
+        "key_label": "OpenRouter API Key",
+        "key_placeholder": "sk-or-...",
+        "hint": "",
+    },
+    {
+        "id": "custom",
+        "label": "Custom URL / Ollama / Local",
+        "url": "",
+        "models": ("Qwen/Qwen2.5-VL-7B-Instruct",),
+        "key_label": "API Key",
+        "key_placeholder": "Optional for local Ollama / LM Studio",
+        "hint": "",
+    },
+)
+
+
+def _detect_openai_provider_preset(raw_url: str) -> str:
+    """Return the preset id matching ``raw_url``, defaulting empty URLs to OpenCode Zen."""
+    clean = (raw_url or "").strip().lower().rstrip("/")
+    if not clean:
+        return "opencode_zen"
+    for preset in OPENAI_PROVIDER_PRESETS:
+        p_url = str(preset["url"]).strip().lower().rstrip("/")
+        if not p_url:
+            continue
+        p_base = p_url[:-3] if p_url.endswith("/v1") else p_url
+        if clean.startswith(p_url) or clean == p_base:
+            return str(preset["id"])
+    return "custom"
+
+
+def _get_openai_provider_preset(preset_id: str) -> dict[str, object]:
+    for preset in OPENAI_PROVIDER_PRESETS:
+        if preset["id"] == preset_id:
+            return preset
+    return OPENAI_PROVIDER_PRESETS[-1]
+
+SECURITY_TIER_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("Strict — Ask every action", "strict"),
+    ("Balanced — Tier-1 auto", "balanced"),
+    ("Turbo — Auto type & edit", "turbo"),
+)
+
+SECURITY_TIER_HINTS: dict[str, str] = {
+    "strict": "Confirms every click, copy, and app launch.",
+    "balanced": "Auto-runs safe clicks, copy, and allowlisted apps.",
+    "turbo": (
+        "Also auto-types and presses Enter/Ctrl+S outside terminals. "
+        "Passwords, UIPI & destructive actions stay blocked."
+    ),
+}
 
 
 def is_linux_drive_sync_path(raw_path: str) -> bool:
@@ -343,7 +457,20 @@ class SettingsDialog(QDialog):
         gateway_group_layout.setContentsMargins(0, 0, 0, 0)
         gateway_group_layout.setSpacing(8)
 
-        self._url_caption = QLabel("Gateway URL", self._gateway_group)
+        self._provider_caption = QLabel("Provider", self._gateway_group)
+        self._provider_caption.setFont(ui_font(9, QFont.Weight.Bold))
+        gateway_group_layout.addWidget(self._provider_caption)
+
+        self.provider_preset_combo = _NoWheelComboBox(self._gateway_group)
+        self.provider_preset_combo.setMinimumWidth(0)
+        self.provider_preset_combo.setMinimumHeight(34)
+        self.provider_preset_combo.setFont(ui_font(10))
+        for preset in OPENAI_PROVIDER_PRESETS:
+            self.provider_preset_combo.addItem(str(preset["label"]), str(preset["id"]))
+        self.provider_preset_combo.currentIndexChanged.connect(self._on_provider_preset_changed)
+        gateway_group_layout.addWidget(self.provider_preset_combo)
+
+        self._url_caption = QLabel("API URL", self._gateway_group)
         self._url_caption.setFont(ui_font(9, QFont.Weight.Bold))
         gateway_group_layout.addWidget(self._url_caption)
 
@@ -354,7 +481,7 @@ class SettingsDialog(QDialog):
         self.url_input.returnPressed.connect(self._on_save)
         gateway_group_layout.addWidget(self.url_input)
 
-        self._token_caption = QLabel("Bearer Token", self._gateway_group)
+        self._token_caption = QLabel("API Key", self._gateway_group)
         self._token_caption.setFont(ui_font(9, QFont.Weight.Bold))
         gateway_group_layout.addWidget(self._token_caption)
 
@@ -365,7 +492,7 @@ class SettingsDialog(QDialog):
         self.token_input = QLineEdit(settings.gateway_token, self._gateway_group)
         self.token_input.setMinimumWidth(0)
         self.token_input.setFont(ui_font(10))
-        self.token_input.setPlaceholderText("256-bit Bearer Token")
+        self.token_input.setPlaceholderText("API key")
         self.token_input.setEchoMode(QLineEdit.EchoMode.Password)
         self.token_input.returnPressed.connect(self._on_save)
         token_row.addWidget(self.token_input, 1)
@@ -374,8 +501,8 @@ class SettingsDialog(QDialog):
         self.token_toggle_btn.setCheckable(True)
         self.token_toggle_btn.setFixedSize(36, 36)
         self.token_toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.token_toggle_btn.setToolTip("Show token")
-        self.token_toggle_btn.setAccessibleName("Toggle bearer token visibility")
+        self.token_toggle_btn.setToolTip("Show API key")
+        self.token_toggle_btn.setAccessibleName("Toggle API key visibility")
         self.token_toggle_btn.clicked.connect(self._toggle_token_visibility)
         token_row.addWidget(self.token_toggle_btn)
         gateway_group_layout.addLayout(token_row)
@@ -396,7 +523,7 @@ class SettingsDialog(QDialog):
         for m_id in (*OPENCODE_FREE_VISION_MODELS, "Qwen/Qwen2.5-VL-7B-Instruct"):
             self.vlm_model_combo.addItem(m_id)
         self.vlm_model_combo.setToolTip(
-            "Model ID for OpenCode Zen, DeepSeek, Groq, OpenRouter, Ollama, or Colab"
+            "Model ID for OpenCode Zen, DeepSeek, OpenAI, Groq, OpenRouter, Ollama, or Colab"
         )
         self.vlm_model_combo.currentTextChanged.connect(self._on_vlm_model_changed)
         vlm_row.addWidget(self.vlm_model_combo, 1)
@@ -411,6 +538,12 @@ class SettingsDialog(QDialog):
         self.opencode_preset_btn.clicked.connect(self._apply_opencode_zen_preset)
         vlm_row.addWidget(self.opencode_preset_btn)
         gateway_group_layout.addLayout(vlm_row)
+
+        self.provider_hint_label = QLabel("", self._gateway_group)
+        self.provider_hint_label.setWordWrap(True)
+        self.provider_hint_label.setFont(ui_font(8))
+        self.provider_hint_label.setVisible(False)
+        gateway_group_layout.addWidget(self.provider_hint_label)
         fields_col.addWidget(self._gateway_group)
 
         # Colab-only group
@@ -610,6 +743,33 @@ class SettingsDialog(QDialog):
         self.instant_commands_cb.setChecked(bool(settings.instant_commands_enabled))
         checks_col.addWidget(self.instant_commands_cb)
 
+        security_tier_col = QVBoxLayout()
+        security_tier_col.setContentsMargins(0, 4, 0, 2)
+        security_tier_col.setSpacing(4)
+
+        security_tier_row = QHBoxLayout()
+        security_tier_row.setContentsMargins(0, 0, 0, 0)
+        security_tier_row.setSpacing(8)
+        self._security_tier_caption = QLabel("Security Tier", self._scroll_body)
+        self._security_tier_caption.setFont(ui_font(9, QFont.Weight.Bold))
+        security_tier_row.addWidget(self._security_tier_caption)
+
+        self.security_tier_combo = _NoWheelComboBox(self._scroll_body)
+        self.security_tier_combo.setMinimumHeight(32)
+        self.security_tier_combo.setFont(ui_font(9, QFont.Weight.Medium))
+        for label, tier_id in SECURITY_TIER_OPTIONS:
+            self.security_tier_combo.addItem(label, tier_id)
+        self.security_tier_combo.currentIndexChanged.connect(self._on_security_tier_changed)
+        security_tier_row.addWidget(self.security_tier_combo, 1)
+        security_tier_col.addLayout(security_tier_row)
+
+        self.security_tier_hint = QLabel("", self._scroll_body)
+        self.security_tier_hint.setWordWrap(True)
+        self.security_tier_hint.setMinimumWidth(0)
+        self.security_tier_hint.setFont(ui_font(8, QFont.Weight.Normal))
+        security_tier_col.addWidget(self.security_tier_hint)
+        checks_col.addLayout(security_tier_col)
+
         self.local_only_cb = QCheckBox("Local-only privacy", self._scroll_body)
         self.local_only_cb.setFont(ui_font(9, QFont.Weight.Medium))
         self.local_only_cb.setChecked(bool(settings.local_only_privacy))
@@ -800,11 +960,20 @@ class SettingsDialog(QDialog):
         )
         self.vlm_model_combo.blockSignals(False)
 
+        self._sync_provider_preset_from_url(self._settings.gateway_url, preserve_model=True)
+
         self.opencode_model_combo.blockSignals(True)
         self.opencode_model_combo.setCurrentText(
             (getattr(self._settings, "opencode_model", "opencode/deepseek-v4.1-flash-free") or "opencode/deepseek-v4.1-flash-free").strip()
         )
         self.opencode_model_combo.blockSignals(False)
+
+        cur_tier = normalize_security_tier(getattr(self._settings, "security_tier", "balanced"))
+        tier_idx = self.security_tier_combo.findData(cur_tier)
+        self.security_tier_combo.blockSignals(True)
+        self.security_tier_combo.setCurrentIndex(tier_idx if tier_idx >= 0 else 1)
+        self.security_tier_combo.blockSignals(False)
+        self._update_security_tier_hint()
 
         env_has_key = bool(
             os.environ.get("GEMINI_API_KEY", "").strip()
@@ -815,6 +984,50 @@ class SettingsDialog(QDialog):
         else:
             self.gemini_key_input.setPlaceholderText("AIza... (or set GEMINI_API_KEY env var)")
 
+        self._update_backend_field_visibility()
+
+    def _current_provider_preset(self) -> dict[str, object]:
+        preset_id = str(self.provider_preset_combo.currentData() or "opencode_zen")
+        return _get_openai_provider_preset(preset_id)
+
+    def _populate_vlm_models_for_preset(
+        self, preset: dict[str, object], *, preserve_current: bool
+    ) -> None:
+        current = self.vlm_model_combo.currentText().strip()
+        models = tuple(str(m) for m in (preset.get("models") or ()))
+        if preset["id"] == "custom":
+            if not preserve_current:
+                return
+            items = (*OPENCODE_FREE_VISION_MODELS, "Qwen/Qwen2.5-VL-7B-Instruct")
+        else:
+            items = models
+        self.vlm_model_combo.blockSignals(True)
+        self.vlm_model_combo.clear()
+        for m_id in items:
+            self.vlm_model_combo.addItem(m_id)
+        if preserve_current and current:
+            self.vlm_model_combo.setCurrentText(current)
+        elif items:
+            self.vlm_model_combo.setCurrentText(items[0])
+        self.vlm_model_combo.blockSignals(False)
+
+    def _sync_provider_preset_from_url(self, raw_url: str, *, preserve_model: bool = True) -> None:
+        preset_id = _detect_openai_provider_preset(raw_url)
+        p_idx = self.provider_preset_combo.findData(preset_id)
+        self.provider_preset_combo.blockSignals(True)
+        self.provider_preset_combo.setCurrentIndex(p_idx if p_idx >= 0 else 0)
+        self.provider_preset_combo.blockSignals(False)
+        self._populate_vlm_models_for_preset(
+            _get_openai_provider_preset(preset_id),
+            preserve_current=preserve_model,
+        )
+
+    def _on_provider_preset_changed(self, _index: int) -> None:
+        preset = self._current_provider_preset()
+        p_url = str(preset.get("url") or "").strip()
+        if p_url:
+            self.url_input.setText(p_url)
+        self._populate_vlm_models_for_preset(preset, preserve_current=(preset["id"] == "custom"))
         self._update_backend_field_visibility()
 
     def _update_backend_field_visibility(self) -> None:
@@ -837,29 +1050,80 @@ class SettingsDialog(QDialog):
             self._gateway_group.setVisible(True)
             self._colab_group.setVisible(False)
             self.launch_btn.setVisible(False)
-            self._token_caption.setText("API Key / Bearer Token")
-            self.url_input.setPlaceholderText("https://opencode.ai/zen/v1")
-            if not self.token_input.text().strip():
-                if self._settings.resolve_gateway_token():
+
+            preset = self._current_provider_preset()
+            is_named = preset["id"] != "custom"
+            self._provider_caption.setVisible(True)
+            self.provider_preset_combo.setVisible(True)
+            self._url_caption.setVisible(not is_named)
+            self.url_input.setVisible(not is_named)
+            self.opencode_preset_btn.setVisible(not is_named)
+
+            if is_named:
+                self._vlm_model_caption.setText("Model")
+                self._token_caption.setText(str(preset["key_label"]))
+                hint = str(preset.get("hint") or "")
+                self.provider_hint_label.setText(hint)
+                self.provider_hint_label.setVisible(bool(hint))
+                if (
+                    preset["id"] == "opencode_zen"
+                    and not self.token_input.text().strip()
+                    and self._settings.resolve_gateway_token()
+                ):
                     self.token_input.setPlaceholderText("Using API key from OpenCode auth.json / env")
                 else:
-                    self.token_input.setPlaceholderText("Auto-loaded from OpenCode auth.json (or paste key)")
+                    self.token_input.setPlaceholderText(str(preset["key_placeholder"]))
+            else:
+                self._url_caption.setText("API URL")
+                self.url_input.setPlaceholderText("http://localhost:11434/v1")
+                self._vlm_model_caption.setText("Model ID")
+                self._token_caption.setText(str(preset["key_label"]))
+                self.token_input.setPlaceholderText(str(preset["key_placeholder"]))
+                self.provider_hint_label.setText("")
+                self.provider_hint_label.setVisible(False)
+
+            self.token_toggle_btn.setToolTip("Hide API key" if self._token_visible else "Show API key")
+            self.token_toggle_btn.setAccessibleName("Toggle API key visibility")
         elif mode == "colab":
             self._opencode_group.setVisible(False)
             self._gemini_group.setVisible(False)
             self._gateway_group.setVisible(True)
             self._colab_group.setVisible(True)
             self.launch_btn.setVisible(True)
-            self._token_caption.setText("Bearer Token")
+
+            self._provider_caption.setVisible(False)
+            self.provider_preset_combo.setVisible(False)
+            self.provider_hint_label.setVisible(False)
+            self._url_caption.setText("Gateway URL")
+            self._url_caption.setVisible(True)
+            self.url_input.setVisible(True)
             self.url_input.setPlaceholderText("https://<tunnel>.trycloudflare.com")
+            self._vlm_model_caption.setText("Model ID")
+            self.opencode_preset_btn.setVisible(True)
+            self._token_caption.setText("Colab Bearer Token")
+            self.token_input.setPlaceholderText("256-bit Bearer Token")
+            self.token_toggle_btn.setToolTip("Hide token" if self._token_visible else "Show token")
+            self.token_toggle_btn.setAccessibleName("Toggle bearer token visibility")
         else:  # auto
             self._opencode_group.setVisible(False)
             self._gemini_group.setVisible(True)
             self._gateway_group.setVisible(True)
             self._colab_group.setVisible(True)
             self.launch_btn.setVisible(True)
-            self._token_caption.setText("Bearer Token")
+
+            self._provider_caption.setVisible(False)
+            self.provider_preset_combo.setVisible(False)
+            self.provider_hint_label.setVisible(False)
+            self._url_caption.setText("API / Gateway URL")
+            self._url_caption.setVisible(True)
+            self.url_input.setVisible(True)
             self.url_input.setPlaceholderText("https://<tunnel>.trycloudflare.com")
+            self._vlm_model_caption.setText("Model ID")
+            self.opencode_preset_btn.setVisible(True)
+            self._token_caption.setText("API Key")
+            self.token_input.setPlaceholderText("API key or Colab token")
+            self.token_toggle_btn.setToolTip("Hide API key" if self._token_visible else "Show API key")
+            self.token_toggle_btn.setAccessibleName("Toggle API key visibility")
         self._clamp_to_screen()
 
     def _on_backend_mode_changed(self, _index: int) -> None:
@@ -874,6 +1138,14 @@ class SettingsDialog(QDialog):
 
     def _on_tts_provider_changed(self, _index: int) -> None:
         self._update_tts_field_visibility()
+
+    def _update_security_tier_hint(self) -> None:
+        tier = normalize_security_tier(str(self.security_tier_combo.currentData() or "balanced"))
+        self.security_tier_hint.setText(SECURITY_TIER_HINTS[tier])
+
+    def _on_security_tier_changed(self, _index: int) -> None:
+        self._update_security_tier_hint()
+        self._clamp_to_screen()
 
     def _on_browse_chatterbox_prompt(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -892,9 +1164,12 @@ class SettingsDialog(QDialog):
         cur_url = self.url_input.text().strip().lower()
         if not cur_url or "trycloudflare.com" in cur_url or "ngrok" in cur_url:
             self.url_input.setText("https://opencode.ai/zen/v1")
+        self._sync_provider_preset_from_url(self.url_input.text(), preserve_model=True)
         oc_idx = self.backend_mode_combo.findData("openai_compatible")
         if oc_idx >= 0 and self.backend_mode_combo.currentData() != "openai_compatible":
             self.backend_mode_combo.setCurrentIndex(oc_idx)
+        else:
+            self._update_backend_field_visibility()
 
     def _apply_opencode_zen_preset(self) -> None:
         oc_idx = self.backend_mode_combo.findData("opencode_cli")
@@ -907,11 +1182,11 @@ class SettingsDialog(QDialog):
         self.opencode_model_combo.blockSignals(False)
 
     def sync_from_settings(self) -> None:
+        self.url_input.setText(self._settings.gateway_url)
+        self.token_input.setText(self._settings.gateway_token)
         self._refresh_backend_widgets()
         self.gemini_model_input.setText(self._settings.gemini_model)
         self.gemini_key_input.setText(self._settings.gemini_api_key)
-        self.url_input.setText(self._settings.gateway_url)
-        self.token_input.setText(self._settings.gateway_token)
         self.notebook_input.setText(self._settings.colab_notebook_url)
         self.sync_file_input.setText(self._settings.gateway_sync_file)
         self.guide_overlay_cb.setChecked(bool(self._settings.guide_overlay_enabled))
@@ -951,7 +1226,9 @@ class SettingsDialog(QDialog):
             QLineEdit.EchoMode.Normal if self._token_visible else QLineEdit.EchoMode.Password
         )
         self.token_toggle_btn.setChecked(self._token_visible)
-        self.token_toggle_btn.setToolTip("Hide token" if self._token_visible else "Show token")
+        mode = str(self.backend_mode_combo.currentData() or "auto")
+        noun = "token" if mode == "colab" else "API key"
+        self.token_toggle_btn.setToolTip(f"Hide {noun}" if self._token_visible else f"Show {noun}")
         self._refresh_token_toggle_icon()
 
     def _toggle_gemini_key_visibility(self) -> None:
@@ -1009,6 +1286,12 @@ class SettingsDialog(QDialog):
         mode = str(self.backend_mode_combo.currentData() or "auto")
         if mode in ("auto", "gemini", "opencode_cli", "openai_compatible", "colab"):
             self._settings.backend_mode = mode  # type: ignore[assignment]
+        if mode == "openai_compatible":
+            p_url = str(self._current_provider_preset().get("url") or "").strip()
+            if p_url:
+                url = p_url
+                self.url_input.setText(p_url)
+                self._settings.gateway_url = p_url
         self._settings.opencode_model = (
             self.opencode_model_combo.currentText().strip() or "opencode/deepseek-v4.1-flash-free"
         )
@@ -1031,6 +1314,8 @@ class SettingsDialog(QDialog):
 
         was_local_only = bool(self._settings.local_only_privacy)
         now_local_only = self.local_only_cb.isChecked()
+        selected_tier = str(self.security_tier_combo.currentData() or "balanced")
+        apply_security_tier_to_settings(self._settings, selected_tier)
         self._settings.guide_overlay_enabled = self.guide_overlay_cb.isChecked()
         self._settings.instant_commands_enabled = self.instant_commands_cb.isChecked()
         self._settings.local_only_privacy = now_local_only
@@ -1068,12 +1353,16 @@ class SettingsDialog(QDialog):
         self._opencode_model_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._gemini_model_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._gemini_key_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
+        self._provider_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._url_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._token_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._vlm_model_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
+        self.provider_hint_label.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
         self._notebook_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._sync_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self._voice_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
+        self._security_tier_caption.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
+        self.security_tier_hint.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
         self.theme_hint.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
 
         if self._connected:
@@ -1118,12 +1407,14 @@ class SettingsDialog(QDialog):
         )
         for combo in (
             self.backend_mode_combo,
+            self.provider_preset_combo,
             self.opencode_model_combo,
             self.vlm_model_combo,
             self.tts_provider_combo,
             self.chatterbox_variant_combo,
             self.pocket_voice_combo,
             self.edge_voice_combo,
+            self.security_tier_combo,
         ):
             combo.setStyleSheet(combo_css)
             combo.set_chevron_color(pal.ink_2)
@@ -1243,6 +1534,7 @@ class TrayController(QObject):
 
     theme_changed = Signal(object)  # GlassTheme
     mode_toggle_requested = Signal(str)
+    security_tier_changed = Signal(str)
     chat_requested = Signal()
     voice_requested = Signal()
     gateway_updated = Signal(str, str)
@@ -1269,6 +1561,9 @@ class TrayController(QObject):
             if str(getattr(self._settings, "assistant_mode", "buddy") or "buddy").strip().lower() == "work"
             else "buddy"
         )
+        self._security_tier: str = normalize_security_tier(
+            getattr(self._settings, "security_tier", "balanced")
+        )
         self._dialog = SettingsDialog(self._settings)
         self._dialog.gateway_updated.connect(self.gateway_updated.emit)
         self._dialog.settings_updated.connect(self.settings_updated.emit)
@@ -1283,6 +1578,9 @@ class TrayController(QObject):
         self._hotkey_action: QAction | None = None
         self._theme_action: QAction | None = None
         self._mode_action: QAction | None = None
+        self._security_tier_menu: QMenu | None = None
+        self._security_tier_group: QActionGroup | None = None
+        self._security_tier_actions: dict[str, QAction] = {}
         self._privacy_action: QAction | None = None
         self._autostart_action: QAction | None = None
 
@@ -1309,6 +1607,24 @@ class TrayController(QObject):
             )
             self._mode_action = self._menu.addAction(mode_label)
             self._mode_action.triggered.connect(self._on_mode_action_triggered)
+
+            self._security_tier_menu = self._menu.addMenu("Security Tier")
+            self._security_tier_group = QActionGroup(self)
+            self._security_tier_group.setExclusive(True)
+            for tier_label, tier_id in (
+                ("Strict", "strict"),
+                ("Balanced", "balanced"),
+                ("Turbo", "turbo"),
+            ):
+                tier_act = self._security_tier_menu.addAction(tier_label)
+                tier_act.setCheckable(True)
+                tier_act.setData(tier_id)
+                tier_act.setChecked(tier_id == self._security_tier)
+                tier_act.triggered.connect(
+                    lambda _checked=False, t=tier_id: self._on_security_tier_triggered(t)
+                )
+                self._security_tier_group.addAction(tier_act)
+                self._security_tier_actions[tier_id] = tier_act
             self._menu.addSeparator()
 
             connect_act = self._menu.addAction("Settings…")
@@ -1350,7 +1666,7 @@ class TrayController(QObject):
         if self._menu is None:
             return
         pal = get_palette(self._theme)
-        self._menu.setStyleSheet(
+        menu_css = (
             f"QMenu {{ background: {pal.card_bg.name()}; color: {pal.ink}; "
             f"border: 1px solid {pal.card_border.name()}; border-radius: 10px; padding: 6px; }}"
             f"QMenu::item {{ padding: 6px 14px; border-radius: 6px; }}"
@@ -1358,6 +1674,9 @@ class TrayController(QObject):
             f"QMenu::item:disabled {{ color: {pal.ink_3}; }}"
             f"QMenu::separator {{ height: 1px; background: {pal.hairline}; margin: 4px 8px; }}"
         )
+        self._menu.setStyleSheet(menu_css)
+        if self._security_tier_menu is not None:
+            self._security_tier_menu.setStyleSheet(menu_css)
 
     @property
     def settings_dialog(self) -> SettingsDialog:
@@ -1390,6 +1709,20 @@ class TrayController(QObject):
         next_mode = "buddy" if self._assistant_mode == "work" else "work"
         self.set_assistant_mode(next_mode)
         self.mode_toggle_requested.emit(next_mode)
+
+    def set_security_tier(self, tier: str) -> None:
+        """Sync tray Security Tier submenu checkmark without emitting."""
+        normalized = normalize_security_tier(tier)
+        self._security_tier = normalized
+        for tier_id, act in self._security_tier_actions.items():
+            act.blockSignals(True)
+            act.setChecked(tier_id == normalized)
+            act.blockSignals(False)
+
+    def _on_security_tier_triggered(self, tier: str) -> None:
+        normalized = normalize_security_tier(tier)
+        self.set_security_tier(normalized)
+        self.security_tier_changed.emit(normalized)
 
     def set_autostart_checked(self, enabled: bool) -> None:
         if self._autostart_action is not None:
@@ -1431,6 +1764,8 @@ class TrayController(QObject):
         if self._menu is not None:
             self._menu.deleteLater()
             self._menu = None
+            self._security_tier_menu = None
+            self._security_tier_actions.clear()
         self._dialog.deleteLater()
 
     def set_theme(self, theme: GlassTheme) -> None:

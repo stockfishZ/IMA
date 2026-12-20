@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import ntpath
 import os
 import re
@@ -47,8 +48,10 @@ from ima.client.session_monitor import SessionMonitor
 from ima.config import (
     OPENAI_COMPATIBLE_HOSTS,
     ImaSettings,
+    apply_security_tier_to_settings,
     default_settings_path,
     load_settings,
+    normalize_security_tier,
     save_settings,
     set_windows_autostart,
 )
@@ -103,6 +106,7 @@ from ima.vision.capture import (
 )
 from ima.vision.change_gate import ChangeGate, diff_score, thumbnail
 from ima.vision.grounding_refine import (
+    RefineOutcome,
     apply_zoom_relative_payload,
     box_around_point,
     crop_box_to_window_box,
@@ -121,6 +125,17 @@ _WORK_CAPTURE_MIN_MAX_EDGE = 1920
 _REFINED_TARGET_CACHE_MAX = 16
 _REFINED_TARGET_TTL_S = 90.0
 _REFINED_TARGET_MAX_MAD = 15.0
+_REFINED_WINDOW_SHIFT_FRAC = 0.10
+_SPATIAL_MISS_RADIUS_PX = 80.0
+_SPATIAL_MISS_LIMIT = 3
+_NOT_FOUND_ABORT_LIMIT = 2
+_SPATIAL_GUARD_ACTIONS = frozenset(
+    {
+        ActionType.CLICK,
+        ActionType.DOUBLE_CLICK,
+        ActionType.RIGHT_CLICK,
+    }
+)
 _DESIGNATOR_TOKEN_RE = re.compile(r"\b[A-Za-z]{1,3}\d+\b")
 
 # OpenAI-compatible tool definitions exposed to the VLM.
@@ -938,6 +953,30 @@ def _gui_action_signature(proposal: ActionProposal) -> tuple[Any, ...]:
     )
 
 
+def _gui_target_key(raw_ev: dict[str, Any], proposal: ActionProposal) -> str:
+    """Normalized key for spatial repeat guarding (action+designator or lowercased label)."""
+    raw_args = raw_ev.get("arguments")
+    label = str(raw_args.get("label") or "").strip().lower() if isinstance(raw_args, dict) else ""
+    if label:
+        desigs = {m.lower() for m in _DESIGNATOR_TOKEN_RE.findall(label)}
+        if len(desigs) == 1:
+            return f"{proposal.action_type.value}:{next(iter(desigs))}"
+        return label
+    return proposal.action_type.value
+
+
+def _gui_not_found_key(raw_ev: dict[str, Any], proposal: ActionProposal, target_label: str) -> str:
+    """Normalized key for explicit not_found abort counting across actions on the same target."""
+    raw_args = raw_ev.get("arguments")
+    label = str(raw_args.get("label") or target_label or "").strip().lower() if isinstance(raw_args, dict) else (target_label or "").strip().lower()
+    if label:
+        desigs = {m.lower() for m in _DESIGNATOR_TOKEN_RE.findall(label)}
+        if len(desigs) == 1:
+            return next(iter(desigs))
+        return label
+    return proposal.action_type.value
+
+
 def _format_capture_user_message(capture: CaptureResult, tool_summary: str) -> dict[str, Any]:
     """Build a follow-up user multimodal message carrying a fresh screenshot + UI element table."""
     import base64
@@ -1410,6 +1449,7 @@ class ImaController(QObject):
             auto_approve_copy=self.settings.auto_approve_copy,
             auto_approve_allowlisted_apps=self.settings.auto_approve_allowlisted_apps,
             agent_tier1_auto=self.settings.agent_tier1_auto,
+            security_tier=self.settings.security_tier,
         )
         self.executor = executor or ActionExecutor(
             self.policy,
@@ -1521,6 +1561,8 @@ class ImaController(QObject):
             self.hud.set_assistant_mode(self.assistant_mode.value)
         if hasattr(self.tray, "set_assistant_mode"):
             self.tray.set_assistant_mode(self.assistant_mode.value)
+        if hasattr(self.tray, "set_security_tier"):
+            self.tray.set_security_tier(self.settings.security_tier)
         if hasattr(self.hud, "set_live_mic_active"):
             self.hud.set_live_mic_active(False)
 
@@ -1547,6 +1589,7 @@ class ImaController(QObject):
         self._last_capture: CaptureResult | None = None
         self._last_inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None
         self._last_refined_targets: list[dict[str, Any]] = []
+        self._last_refined_window_state: tuple[int, int, int] | None = None
         self._last_user_message_id: str | None = None
         self._last_reply: AssistantReply | None = None
         self._last_visual_note_id: str | None = None
@@ -1618,6 +1661,8 @@ class ImaController(QObject):
         self.tray.theme_changed.connect(self.set_theme)
         if hasattr(self.tray, "mode_toggle_requested"):
             self.tray.mode_toggle_requested.connect(self.set_assistant_mode)
+        if hasattr(self.tray, "security_tier_changed"):
+            self.tray.security_tier_changed.connect(self.set_security_tier)
         self.tray.chat_requested.connect(self.open_chat_hud)
         self.tray.voice_requested.connect(self._on_hud_voice_requested)
         self.tray.gateway_updated.connect(self.update_gateway)
@@ -2410,6 +2455,55 @@ class ImaController(QObject):
             if not self._live_mic_active:
                 self._schedule_work_pill_hide(2000)
 
+    def _sync_policy_from_settings(self) -> None:
+        if hasattr(self.policy, "_security_tier"):
+            self.policy._security_tier = normalize_security_tier(
+                getattr(self.settings, "security_tier", "balanced")
+            )
+        if hasattr(self.policy, "_auto_approve_copy"):
+            self.policy._auto_approve_copy = bool(self.settings.auto_approve_copy)
+        if hasattr(self.policy, "_auto_approve_allowlisted_apps"):
+            self.policy._auto_approve_allowlisted_apps = bool(
+                self.settings.auto_approve_allowlisted_apps
+            )
+        if hasattr(self.policy, "_agent_tier1_auto"):
+            self.policy._agent_tier1_auto = bool(self.settings.agent_tier1_auto)
+
+    def set_security_tier(
+        self,
+        tier: str,
+        *,
+        persist: bool = True,
+        show_feedback: bool = True,
+    ) -> None:
+        """Switch Security Tier preset ('strict', 'balanced', 'turbo') live."""
+        normalized = apply_security_tier_to_settings(self.settings, tier)
+        self._sync_policy_from_settings()
+        if hasattr(self.tray, "set_security_tier"):
+            self.tray.set_security_tier(normalized)
+        settings_dlg = getattr(self.tray, "settings_dialog", None)
+        if settings_dlg is not None and hasattr(settings_dlg, "sync_from_settings"):
+            settings_dlg.sync_from_settings()
+        if persist:
+            try:
+                save_settings(self.settings, self._settings_path)
+            except Exception as exc:
+                log.warning("Failed to persist security_tier=%s: %s", normalized, exc)
+        log.info("Security tier set to %s", normalized)
+        if show_feedback and hasattr(self.hud, "show_work_step"):
+            labels = {
+                "strict": "Security: Strict — confirming every action",
+                "balanced": "Security: Balanced — Tier-1 auto",
+                "turbo": "Security: Turbo — auto type & edit",
+            }
+            self.hud.show_work_step(
+                labels[normalized],
+                done=True,
+                anchor_center=self.orb.center_point(),
+            )
+            if not self._live_mic_active:
+                self._schedule_work_pill_hide(2000)
+
     def set_live_mic(self, active: bool, *, start_turn: bool = False) -> None:
         """Enable or disable continuous hands-free listening mode."""
         want = bool(active)
@@ -2782,6 +2876,37 @@ class ImaController(QObject):
             if (cur - float(entry.get("timestamp", 0.0))) <= _REFINED_TARGET_TTL_S
         ][-_REFINED_TARGET_CACHE_MAX:]
 
+    def _sync_refined_cache_window(self, cap: CaptureResult | None) -> bool:
+        """Clear refined target & inspect-crop caches when hwnd changes or size shifts >10%."""
+        if cap is None or cap.window is None:
+            return False
+        hwnd = int(cap.window.hwnd)
+        win_rect = _capture_window_rect(cap)
+        if win_rect is not None:
+            w, h = int(win_rect[2]), int(win_rect[3])
+        else:
+            w, h = int(getattr(cap, "width", 0) or 0), int(getattr(cap, "height", 0) or 0)
+        new_state = (hwnd, w, h)
+        cleared = False
+        prev_state = self._last_refined_window_state
+        if prev_state is not None:
+            prev_hwnd, prev_w, prev_h = prev_state
+            hwnd_changed = hwnd != prev_hwnd
+            w_shifted = prev_w > 0 and w > 0 and (abs(w - prev_w) / float(prev_w)) > _REFINED_WINDOW_SHIFT_FRAC
+            h_shifted = prev_h > 0 and h > 0 and (abs(h - prev_h) / float(prev_h)) > _REFINED_WINDOW_SHIFT_FRAC
+            if hwnd_changed or w_shifted or h_shifted:
+                if self._last_refined_targets or self._last_inspect_crop is not None:
+                    log.info(
+                        "Cleared refined target cache (window state %s -> %s)",
+                        prev_state,
+                        new_state,
+                    )
+                self._last_refined_targets.clear()
+                self._last_inspect_crop = None
+                cleared = True
+        self._last_refined_window_state = new_state
+        return cleared
+
     @staticmethod
     def _capture_thumbnail(cap: CaptureResult | None) -> Any:
         if cap is None:
@@ -2815,6 +2940,7 @@ class ImaController(QObject):
         if not target or cap is None or cap.window is None:
             return
         now = time.monotonic()
+        self._sync_refined_cache_window(cap)
         self._prune_refined_targets(now)
         hwnd = int(cap.window.hwnd)
         if self._last_refined_targets and any(int(e.get("hwnd", 0)) != hwnd for e in self._last_refined_targets):
@@ -2844,6 +2970,8 @@ class ImaController(QObject):
         prompt: str,
     ) -> dict[str, Any] | None:
         if cap is None or cap.window is None or not self._last_refined_targets:
+            return None
+        if self._sync_refined_cache_window(cap):
             return None
         now = time.monotonic()
         self._prune_refined_targets(now)
@@ -2888,40 +3016,40 @@ class ImaController(QObject):
             return entry
         return None
 
-    async def _maybe_refine_gui_proposal(
+    async def _maybe_refine_gui_proposal_detailed(
         self,
         raw_ev: dict[str, Any],
         prop: ActionProposal,
         cap: CaptureResult | None,
         *,
         context: str = "",
-    ) -> ActionProposal:
-        """Refine non-element_id GUI click/drag/scroll targets via native-resolution crops."""
+    ) -> tuple[ActionProposal, RefineOutcome | None]:
+        """Refine non-element_id GUI targets and return ``(proposal, outcome)``."""
         if (
             not self.settings.guide_refine_enabled
             or self.gateway_client is None
             or cap is None
         ):
-            return prop
+            return prop, None
         native_img = getattr(cap, "native_image", None)
         if native_img is None:
-            return prop
+            return prop, None
         raw_args = raw_ev.get("arguments")
         if not isinstance(raw_args, dict):
-            return prop
+            return prop, None
         raw_eid = raw_args.get("element_id")
         if raw_eid is not None and str(raw_eid).strip():
-            return prop
+            return prop, None
         if raw_args.get("zoom_relative"):
-            return prop
+            return prop, None
         raw_label = str(raw_args.get("label") or "").strip()
         if raw_label and is_canvas_dismiss_label(raw_label):
-            return prop
+            return prop, None
         if (
             normalize_box_2d(raw_args.get("box_2d")) is None
             and box_around_point(raw_args.get("point_2d") or raw_args.get("start_point_2d")) is None
         ):
-            return prop
+            return prop, None
 
         seed_override: tuple[float, float, float, float] | None = None
         cached = self._lookup_cached_refined_target(cap, raw_label, context)
@@ -2949,9 +3077,11 @@ class ImaController(QObject):
             raise
         except Exception as exc:
             log.debug("GUI grounding refine hook skipped: %s", exc)
-            return prop
+            return prop, None
+        if outcome is not None and outcome.not_found:
+            return prop, outcome
         if updated_args is raw_args:
-            return prop
+            return prop, None
         if outcome is not None:
             self._record_refined_target(cap, outcome.target or raw_label, outcome.refined)
         rebuilt = _build_action_proposal(
@@ -2959,7 +3089,24 @@ class ImaController(QObject):
             cap,
             inspect_crop=self._last_inspect_crop,
         )
-        return rebuilt if rebuilt is not None else prop
+        return (rebuilt if rebuilt is not None else prop), outcome
+
+    async def _maybe_refine_gui_proposal(
+        self,
+        raw_ev: dict[str, Any],
+        prop: ActionProposal,
+        cap: CaptureResult | None,
+        *,
+        context: str = "",
+    ) -> ActionProposal:
+        """Refine non-element_id GUI click/drag/scroll targets via native-resolution crops."""
+        rebuilt, _ = await self._maybe_refine_gui_proposal_detailed(
+            raw_ev,
+            prop,
+            cap,
+            context=context,
+        )
+        return rebuilt
 
     def _execute_annotate_screen(self, prop: ActionProposal, cap: CaptureResult | None) -> str:
         """Validate and render read-only Guide Mode annotations on the Qt overlay."""
@@ -3815,9 +3962,14 @@ class ImaController(QObject):
                     turn_clock=clock,
                 )
 
+        if self._maybe_auto_refresh_session():
+            clock.session_id = self.session_id
+
         is_work_mode = self.assistant_mode == AssistantMode.WORK
         turn_cancel = threading.Event()
         self._turn_cancel_event = turn_cancel
+        if hasattr(self.executor, "clear_kill"):
+            self.executor.clear_kill()
 
         if capture is None and capture_screen:
             capture, blocked = await self._capture_screen_safe(
@@ -3856,6 +4008,8 @@ class ImaController(QObject):
                 log.debug("ChangeGate check skipped: %s", exc)
 
         effective_capture = capture if use_screen else None
+        if capture is not None:
+            self._sync_refined_cache_window(capture)
         dedup_omitted = False
         if (
             not is_work_mode
@@ -3926,6 +4080,8 @@ class ImaController(QObject):
         takeover_armed = False
         last_gui_sig: tuple[Any, ...] | None = None
         no_change_streak = 0
+        recent_gui_clicks: list[tuple[str, int, int, int]] = []
+        not_found_counts: dict[str, int] = {}
         work_notice_shown = False
 
         def _mark_first_audio() -> None:
@@ -4239,7 +4395,7 @@ class ImaController(QObject):
                         auto_read_results.append((raw_ev, prop, out_txt))
                         continue
 
-                    prop = await self._maybe_refine_gui_proposal(
+                    prop, refine_outcome = await self._maybe_refine_gui_proposal_detailed(
                         raw_ev,
                         prop,
                         active_cap,
@@ -4249,6 +4405,46 @@ class ImaController(QObject):
                         stop_loop_early = True
                         break
                     auto_read_pairs.append((raw_ev, prop))
+                    if refine_outcome is not None and refine_outcome.not_found:
+                        raw_args_nf = raw_ev.get("arguments")
+                        raw_label_nf = (
+                            str(raw_args_nf.get("label") or "").strip()
+                            if isinstance(raw_args_nf, dict)
+                            else ""
+                        )
+                        target_label = (refine_outcome.target or raw_label_nf or prop.label or "target").strip()
+                        crop_desc = (
+                            list(refine_outcome.crop_rect)
+                            if refine_outcome.crop_rect is not None
+                            else "unknown"
+                        )
+                        out_txt = (
+                            f"NOT EXECUTED: Target '{target_label}' was not found inside crop {crop_desc} "
+                            "or on the full screenshot. Re-scan carefully from the full image — do not retry near that empty region."
+                        )
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        nf_key = _gui_not_found_key(raw_ev, prop, target_label)
+                        not_found_counts[nf_key] = not_found_counts.get(nf_key, 0) + 1
+                        if not_found_counts[nf_key] >= _NOT_FOUND_ABORT_LIMIT:
+                            notice = f"Couldn't locate {target_label}"
+                            if hasattr(self.hud, "show_work_step"):
+                                self.hud.show_work_step(
+                                    notice,
+                                    done=True,
+                                    anchor_center=self.orb.center_point(),
+                                )
+                                if not self._live_mic_active:
+                                    self._schedule_work_pill_hide(2500)
+                            work_notice_shown = True
+                            full_text = notice
+                            stop_loop_early = True
+                            break
+                        if hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(
+                                f"Couldn't find {target_label} — re-scanning…",
+                                anchor_center=self.orb.center_point(),
+                            )
+                        continue
                     decision = self.policy.evaluate(prop)
                     if not decision.allowed or decision.tier == PermissionTier.HARD_BLOCKED:
                         self.audit.record(
@@ -4310,6 +4506,16 @@ class ImaController(QObject):
                     self._ensure_takeover_armed()
                     takeover_armed = True
                     step_label = _format_work_step_label(exec_prop)
+                    prev_win = active_cap.window if active_cap is not None else None
+                    prev_hwnd = int(prev_win.hwnd) if prev_win is not None else 0
+                    prev_title = str(prev_win.title or "") if prev_win is not None else ""
+                    exec_data = _parse_gui_action_json(exec_prop)
+                    is_spatial_click = (
+                        exec_prop.action_type in _SPATIAL_GUARD_ACTIONS
+                        and not str(exec_data.get("element_id") or "").strip()
+                    )
+                    click_x = _coerce_int(exec_data.get("x"))
+                    click_y = _coerce_int(exec_data.get("y"))
                     self.orb.set_state(ImaState.THINKING)
                     if hasattr(self.hud, "show_work_step"):
                         self.hud.show_work_step(step_label, anchor_center=self.orb.center_point())
@@ -4330,6 +4536,7 @@ class ImaController(QObject):
                             self.hud.show_work_step(step_label, anchor_center=self.orb.center_point())
 
                     if turn_cancel.is_set() or res.decision == "killed":
+                        turn_cancel.set()
                         stop_loop_early = True
                         break
 
@@ -4400,11 +4607,52 @@ class ImaController(QObject):
                         active_cap = new_cap
                         self._last_capture = new_cap
                         self._last_inspect_crop = None
+                        self._sync_refined_cache_window(new_cap)
                         followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
+
+                    post_win = new_cap.window if new_cap is not None else prev_win
+                    post_hwnd = int(post_win.hwnd) if post_win is not None else prev_hwnd
+                    post_title = str(post_win.title or "") if post_win is not None else prev_title
+                    opened_new_window = (post_hwnd != prev_hwnd) or (post_title != prev_title)
+                    spatial_miss_limit_hit = False
+                    spatial_miss_label = ""
+                    if is_spatial_click and click_x is not None and click_y is not None and not opened_new_window:
+                        target_key = _gui_target_key(raw_ev, exec_prop)
+                        recent_gui_clicks.append((target_key, click_x, click_y, post_hwnd))
+                        region_misses = sum(
+                            1
+                            for k, px, py, ph in recent_gui_clicks
+                            if k == target_key
+                            and ph == post_hwnd
+                            and math.hypot(click_x - px, click_y - py) <= _SPATIAL_MISS_RADIUS_PX
+                        )
+                        if region_misses >= _SPATIAL_MISS_LIMIT:
+                            spatial_miss_limit_hit = True
+                            raw_args_sp = raw_ev.get("arguments")
+                            raw_label_sp = (
+                                str(raw_args_sp.get("label") or "").strip()
+                                if isinstance(raw_args_sp, dict)
+                                else ""
+                            )
+                            spatial_miss_label = raw_label_sp or exec_prop.label or "target"
 
                     auto_read_results.append((raw_ev, prop, out_txt))
                     if no_change_streak >= 3:
                         notice = "Stopped — screen didn't change"
+                        if hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(
+                                notice,
+                                done=True,
+                                anchor_center=self.orb.center_point(),
+                            )
+                            if not self._live_mic_active:
+                                self._schedule_work_pill_hide(2500)
+                        work_notice_shown = True
+                        full_text = notice
+                        stop_loop_early = True
+                        break
+                    if spatial_miss_limit_hit:
+                        notice = f"Couldn't locate {spatial_miss_label}"
                         if hasattr(self.hud, "show_work_step"):
                             self.hud.show_work_step(
                                 notice,
@@ -4820,6 +5068,44 @@ class ImaController(QObject):
 
     # --------------------------------------------- history drawer & FTS5 search
 
+    def _maybe_auto_refresh_session(self) -> bool:
+        """Rotate to a fresh SQLite session when idle or turn-limit thresholds are reached."""
+        max_turns = int(getattr(self.settings, "session_max_turns", 20))
+        idle_minutes = float(getattr(self.settings, "session_idle_reset_minutes", 10.0))
+        if max_turns <= 0 and idle_minutes <= 0:
+            return False
+        rows = [
+            m
+            for m in self.store.get_messages(self.session_id)
+            if m.get("role") in ("user", "assistant")
+        ]
+        if not rows:
+            return False
+
+        completed_turns = 0
+        idx = 0
+        while idx < len(rows):
+            msg = rows[idx]
+            if msg["role"] == "user":
+                if idx + 1 < len(rows) and rows[idx + 1]["role"] == "assistant":
+                    if (msg.get("content") or "").strip() and (rows[idx + 1].get("content") or "").strip():
+                        completed_turns += 1
+                    idx += 2
+                    continue
+            idx += 1
+
+        last_ts = max(int(m.get("created_at") or 0) for m in rows)
+        idle_s = max(0.0, time.time() - last_ts) if last_ts > 0 else 0.0
+        turns_hit = max_turns > 0 and completed_turns >= max_turns
+        idle_hit = idle_minutes > 0 and last_ts > 0 and idle_s >= idle_minutes * 60.0
+        if not (turns_hit or idle_hit):
+            return False
+
+        reason = f"idle={idle_s / 60.0:.1f}m, turns={completed_turns}"
+        self.start_new_session()
+        log.info("Auto-refreshed session (%s)", reason)
+        return True
+
     def start_new_session(self) -> str:
         """Start a fresh SQLite conversation session so prior replies stop biasing the prompt."""
         self._stop_tts()
@@ -4828,6 +5114,7 @@ class ImaController(QObject):
         self._last_capture = None
         self._last_inspect_crop = None
         self._last_refined_targets.clear()
+        self._last_refined_window_state = None
         self._last_user_message_id = None
         self._last_reply = None
         self._last_visual_note_id = None
@@ -4983,14 +5270,11 @@ class ImaController(QObject):
             )
         if self.local_stt is not None and hasattr(self.local_stt, "configure"):
             self.local_stt.configure(model_name=self.settings.local_stt_model)
-        if hasattr(self.policy, "_auto_approve_copy"):
-            self.policy._auto_approve_copy = bool(self.settings.auto_approve_copy)
-        if hasattr(self.policy, "_auto_approve_allowlisted_apps"):
-            self.policy._auto_approve_allowlisted_apps = bool(
-                self.settings.auto_approve_allowlisted_apps
-            )
-        if hasattr(self.policy, "_agent_tier1_auto"):
-            self.policy._agent_tier1_auto = bool(self.settings.agent_tier1_auto)
+        normalized_tier = normalize_security_tier(getattr(self.settings, "security_tier", "balanced"))
+        self.settings.security_tier = normalized_tier
+        self._sync_policy_from_settings()
+        if hasattr(self.tray, "set_security_tier"):
+            self.tray.set_security_tier(normalized_tier)
         self.set_assistant_mode(
             self.settings.assistant_mode,
             persist=False,

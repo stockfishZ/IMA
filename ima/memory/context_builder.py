@@ -175,12 +175,31 @@ class ContextBuilder:
         assistant_mode: str = "buddy",
     ) -> list[dict]:
         """Build the OpenAI-style message list. Call BEFORE persisting the current turn."""
-        if not include_screen_history and current_capture is None:
+        is_work = str(assistant_mode or "buddy").strip().lower() == "work"
+        if is_work or (not include_screen_history and current_capture is None):
             hot_images: list[tuple[dict, str]] = []
             archived: list[VisualNote] = []
         else:
             hot_slots = max(0, self._settings.hot_image_limit - (1 if current_capture else 0))
-            image_messages = self._store.get_image_messages(session_id)
+            all_msgs = self._store.get_recent_messages(session_id, 200)
+            answered_user_ids: set[str] = set()
+            for i in range(len(all_msgs) - 1):
+                if (
+                    all_msgs[i].get("role") == "user"
+                    and all_msgs[i + 1].get("role") == "assistant"
+                    and (all_msgs[i + 1].get("content") or "").strip()
+                ):
+                    msg_id = all_msgs[i].get("id")
+                    if msg_id:
+                        answered_user_ids.add(str(msg_id))
+            image_messages = [
+                row
+                for row in self._store.get_image_messages(session_id)
+                if (
+                    (row.get("role") == "assistant" and (row.get("content") or "").strip())
+                    or (row.get("role") == "user" and str(row.get("id") or "") in answered_user_ids)
+                )
+            ]
             hot_candidates = image_messages[len(image_messages) - hot_slots :] if hot_slots else []
             expired = image_messages[: len(image_messages) - len(hot_candidates)]
 
@@ -203,13 +222,40 @@ class ContextBuilder:
                 pinned_note_ids.add(note.id)
                 pinned_blocks.append(_render_note(note, pinned=True, label=pin.label))
 
-        recent_notes = [n for n in archived if n.id not in pinned_note_ids][-_NOTE_RENDER_LIMIT:]
+        recent_notes = [] if is_work else [n for n in archived if n.id not in pinned_note_ids][-_NOTE_RENDER_LIMIT:]
 
-        history = [
-            {"role": m["role"], "content": m["content"]}
-            for m in self._store.get_recent_messages(session_id, self._settings.hot_text_turns)
+        work_turns = max(0, int(getattr(self._settings, "work_history_turns", 2)))
+        text_limit = (
+            max(self._settings.hot_text_turns, work_turns * 2)
+            if is_work
+            else self._settings.hot_text_turns
+        )
+        raw_recent = [
+            m
+            for m in self._store.get_recent_messages(session_id, text_limit)
             if m["role"] in ("user", "assistant")
         ]
+        history: list[dict] = []
+        idx = 0
+        while idx < len(raw_recent):
+            msg = raw_recent[idx]
+            text = (msg.get("content") or "").strip()
+            if msg["role"] == "user":
+                # Keep only completed user -> non-empty assistant turn pairs.
+                # Orphaned/aborted user commands must never replay merged with the new prompt.
+                if idx + 1 < len(raw_recent) and raw_recent[idx + 1]["role"] == "assistant":
+                    reply_text = (raw_recent[idx + 1].get("content") or "").strip()
+                    if text and reply_text:
+                        history.append({"role": "user", "content": msg["content"]})
+                        history.append({"role": "assistant", "content": raw_recent[idx + 1]["content"]})
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            # Drop orphan or empty assistant rows.
+            idx += 1
+        if is_work:
+            history = history[-(work_turns * 2) :] if work_turns > 0 else []
 
         image_blocks = [
             {

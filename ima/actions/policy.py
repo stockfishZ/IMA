@@ -425,6 +425,21 @@ _SAFE_NAV_HOTKEYS = frozenset(
     }
 )
 
+_TURBO_SAFE_EDIT_KEYS = frozenset(
+    {
+        "enter",
+        "return",
+        "space",
+        "backspace",
+        "ctrl+a",
+        "ctrl+c",
+        "ctrl+z",
+        "ctrl+y",
+        "ctrl+s",
+        "ctrl+x",
+    }
+)
+
 _GUI_ACTIONS = frozenset(
     {
         ActionType.CLICK,
@@ -516,12 +531,15 @@ class ActionPolicy:
         auto_approve_copy: bool = True,
         auto_approve_allowlisted_apps: bool = True,
         agent_tier1_auto: bool = True,
+        security_tier: str = "balanced",
     ) -> None:
         self._settings = settings
         self._privacy = privacy_guard if privacy_guard is not None else PrivacyGuard(settings)
         self._auto_approve_copy = bool(auto_approve_copy)
         self._auto_approve_allowlisted_apps = bool(auto_approve_allowlisted_apps)
         self._agent_tier1_auto = bool(agent_tier1_auto)
+        norm_tier = str(security_tier or "balanced").strip().lower()
+        self._security_tier = norm_tier if norm_tier in ("strict", "balanced", "turbo") else "balanced"
 
     def _check_shell_tier3(self, command: str, working_dir: str | None) -> str | None:
         """Return block reason if ``command`` or ``working_dir`` triggers Tier-3 hard block."""
@@ -675,7 +693,11 @@ class ActionPolicy:
                         requires_approval=False,
                         reason=f"Tier-3 hard block ({sens})",
                     )
-            if self._auto_approve_allowlisted_apps and _is_safe_auto_open_app(app):
+            if (
+                self._security_tier != "strict"
+                and self._auto_approve_allowlisted_apps
+                and _is_safe_auto_open_app(app)
+            ):
                 return PolicyDecision(
                     allowed=True,
                     tier=PermissionTier.LOW_IMPACT,
@@ -792,7 +814,7 @@ class ActionPolicy:
                     requires_approval=False,
                     reason="Empty clipboard payload",
                 )
-            if self._auto_approve_copy:
+            if self._security_tier != "strict" and self._auto_approve_copy:
                 return PolicyDecision(
                     allowed=True,
                     tier=PermissionTier.LOW_IMPACT,
@@ -973,6 +995,15 @@ class ActionPolicy:
             )
 
         if action in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE):
+            if self._security_tier == "turbo":
+                candidates = (element_name, field_label, proposal_label)
+                if not any(text and _RISKY_CONTROL_RE.search(text) for text in candidates):
+                    return PolicyDecision(
+                        allowed=True,
+                        tier=PermissionTier.LOW_IMPACT,
+                        requires_approval=False,
+                        reason="Turbo mode: auto-typing into non-terminal, non-password field",
+                    )
             return PolicyDecision(
                 allowed=True,
                 tier=PermissionTier.STATE_CHANGING,
@@ -983,6 +1014,28 @@ class ActionPolicy:
         if action == ActionType.PRESS_KEY:
             raw_keys = data.get("keys", data.get("key", "")) if data else (proposal.payload or "")
             combo = _normalize_hotkey(raw_keys)
+            if self._security_tier == "strict":
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=True,
+                    reason=f"Strict mode: hotkey {combo or raw_keys!r} awaiting user approval",
+                )
+            if self._security_tier == "turbo" and combo in _TURBO_SAFE_EDIT_KEYS:
+                candidates = (element_name, field_label, proposal_label)
+                if any(text and _RISKY_CONTROL_RE.search(text) for text in candidates):
+                    return PolicyDecision(
+                        allowed=True,
+                        tier=PermissionTier.STATE_CHANGING,
+                        requires_approval=True,
+                        reason=f"Hotkey {combo or raw_keys!r} on sensitive control awaiting user approval",
+                    )
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.LOW_IMPACT,
+                    requires_approval=False,
+                    reason=f"Turbo mode: auto-approved safe edit key {combo!r}",
+                )
             if combo not in _SAFE_NAV_HOTKEYS:
                 return PolicyDecision(
                     allowed=True,
@@ -1003,13 +1056,14 @@ class ActionPolicy:
                     reason="GUI click/press on sensitive or state-changing control awaiting user approval",
                 )
 
+        tier1_auto = self._security_tier != "strict" and self._agent_tier1_auto
         return PolicyDecision(
             allowed=True,
             tier=PermissionTier.LOW_IMPACT,
-            requires_approval=not self._agent_tier1_auto,
+            requires_approval=not tier1_auto,
             reason=(
                 "Auto-approved Tier-1 GUI action"
-                if self._agent_tier1_auto
+                if tier1_auto
                 else "Tier-1 GUI action awaiting user approval"
             ),
         )
