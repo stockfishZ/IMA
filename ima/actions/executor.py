@@ -13,13 +13,14 @@ import functools
 import json
 import ntpath
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Protocol
@@ -45,8 +46,40 @@ _APP_ALIASES: dict[str, str] = {
     "paint": "mspaint.exe",
     "code": "code",
     "vscode": "code",
+    "vs code": "code",
     "ltspice": "XVIIx64.exe",
+    "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
+    "edge": "msedge.exe",
+    "msedge": "msedge.exe",
+    "microsoft edge": "msedge.exe",
+    "firefox": "firefox.exe",
+    "brave": "brave.exe",
+    "discord": "Discord.exe",
+    "spotify": "Spotify.exe",
+    "terminal": "wt.exe",
+    "wt": "wt.exe",
+    "windows terminal": "wt.exe",
 }
+_APP_PATHS_SUBKEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+_SKIP_SHORTCUT_TOKENS = frozenset({"uninstall", "uninstaller", "setup", "updater", "help"})
+_COMMON_INSTALL_PATHS: dict[str, tuple[str, ...]] = {
+    "chrome": (r"Google\Chrome\Application\chrome.exe",),
+    "google chrome": (r"Google\Chrome\Application\chrome.exe",),
+    "edge": (r"Microsoft\Edge\Application\msedge.exe",),
+    "msedge": (r"Microsoft\Edge\Application\msedge.exe",),
+    "microsoft edge": (r"Microsoft\Edge\Application\msedge.exe",),
+    "firefox": (r"Mozilla Firefox\firefox.exe",),
+    "brave": (r"BraveSoftware\Brave-Browser\Application\brave.exe",),
+    "code": (r"Programs\Microsoft VS Code\Code.exe", r"Microsoft VS Code\Code.exe"),
+    "vscode": (r"Programs\Microsoft VS Code\Code.exe", r"Microsoft VS Code\Code.exe"),
+    "vs code": (r"Programs\Microsoft VS Code\Code.exe", r"Microsoft VS Code\Code.exe"),
+    "spotify": (r"Spotify\Spotify.exe", r"Microsoft\WindowsApps\Spotify.exe"),
+}
+_APP_INDEX_TTL_SECONDS = 300.0
+_APP_INDEX_LOCK = threading.Lock()
+_APP_INDEX_CACHE: dict[tuple[str, ...], tuple[float, list[tuple[str, str]]]] = {}
+_TOKEN_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 
 class ClipboardBusyError(RuntimeError):
@@ -522,36 +555,331 @@ def _read_bounded_stream(stream: Any, limit: int) -> bytes:
     return bytes(buf)
 
 
+def clear_app_index_cache() -> None:
+    """Clear the cached Windows Start Menu ``.lnk`` shortcut index."""
+    with _APP_INDEX_LOCK:
+        _APP_INDEX_CACHE.clear()
+
+
+def _normalize_app_stem(name: str) -> str:
+    low = " ".join((name or "").strip().lower().split())
+    return low[:-4] if low.endswith(".exe") else low
+
+
+def _default_start_menu_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    for env_key in ("APPDATA", "PROGRAMDATA"):
+        base = os.environ.get(env_key)
+        if base:
+            dirs.append(Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs")
+    return dirs
+
+
+def _default_install_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "APPDATA"):
+        base = os.environ.get(env_key)
+        if base:
+            dirs.append(Path(base))
+    return dirs
+
+
+def _shortcut_tokens(text: str) -> list[str]:
+    return [tok for tok in _TOKEN_SPLIT_RE.split((text or "").lower()) if tok]
+
+
+def _build_start_menu_index(dirs: Sequence[Path | str]) -> list[tuple[str, str]]:
+    entries: list[tuple[str, str]] = []
+    for raw_dir in dirs:
+        root = Path(raw_dir)
+        try:
+            if not root.is_dir():
+                continue
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for fname in filenames:
+                    if not fname.lower().endswith(".lnk"):
+                        continue
+                    stem_low = fname[:-4].strip().lower()
+                    if any(tok in _SKIP_SHORTCUT_TOKENS for tok in _shortcut_tokens(stem_low)):
+                        continue
+                    entries.append((stem_low, str(Path(dirpath) / fname)))
+        except OSError:
+            continue
+    return entries
+
+
+def _get_start_menu_index(dirs: Sequence[Path | str], *, use_cache: bool = True) -> list[tuple[str, str]]:
+    if not dirs:
+        return []
+    key = tuple(os.path.normcase(os.path.normpath(str(d))) for d in dirs)
+    now = time.monotonic()
+    if use_cache:
+        with _APP_INDEX_LOCK:
+            cached = _APP_INDEX_CACHE.get(key)
+            if cached is not None and (now - cached[0]) < _APP_INDEX_TTL_SECONDS:
+                return cached[1]
+    entries = _build_start_menu_index(dirs)
+    if use_cache:
+        with _APP_INDEX_LOCK:
+            _APP_INDEX_CACHE[key] = (now, entries)
+    return entries
+
+
+def _lookup_app_paths(candidates: Sequence[str]) -> str | None:
+    """Look up executable paths under HKCU/HKLM Windows ``App Paths`` registry keys."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    key_names: list[str] = []
+    stems: set[str] = set()
+    for cand in candidates:
+        c = (cand or "").strip()
+        if not c:
+            continue
+        low = c.lower()
+        stems.add(_normalize_app_stem(low))
+        for variant in (c, f"{c}.exe") if not low.endswith(".exe") else (c,):
+            if variant not in key_names and "\\" not in variant and "/" not in variant:
+                key_names.append(variant)
+
+    def _read_default_path(subkey: Any) -> str | None:
+        try:
+            raw_val, _ = winreg.QueryValueEx(subkey, "")
+        except OSError:
+            return None
+        if not isinstance(raw_val, str):
+            return None
+        expanded = os.path.expandvars(raw_val.strip().strip("\"'"))
+        if not expanded:
+            return None
+        try:
+            return expanded if Path(expanded).is_file() else None
+        except OSError:
+            return None
+
+    hives = (
+        getattr(winreg, "HKEY_CURRENT_USER", None),
+        getattr(winreg, "HKEY_LOCAL_MACHINE", None),
+    )
+    for hive in hives:
+        if hive is None:
+            continue
+        # Pass 1: direct subkey lookup.
+        for key_name in key_names:
+            try:
+                with winreg.OpenKey(hive, f"{_APP_PATHS_SUBKEY}\\{key_name}") as sub:
+                    found = _read_default_path(sub)
+                    if found:
+                        return found
+            except OSError:
+                continue
+        # Pass 2: case-insensitive subkey/stem match under App Paths.
+        try:
+            with winreg.OpenKey(hive, _APP_PATHS_SUBKEY) as root_key:
+                idx = 0
+                while True:
+                    try:
+                        sub_name = winreg.EnumKey(root_key, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    sub_low = sub_name.lower()
+                    if sub_low in {k.lower() for k in key_names} or _normalize_app_stem(sub_low) in stems:
+                        try:
+                            with winreg.OpenKey(root_key, sub_name) as sub:
+                                found = _read_default_path(sub)
+                                if found:
+                                    return found
+                        except OSError:
+                            continue
+        except OSError:
+            continue
+    return None
+
+
+def _lookup_start_menu_shortcut(
+    queries: Sequence[str],
+    *,
+    start_menu_dirs: Sequence[Path | str] | None = None,
+    use_cache: bool = True,
+) -> str | None:
+    dirs = _default_start_menu_dirs() if start_menu_dirs is None else list(start_menu_dirs)
+    entries = _get_start_menu_index(dirs, use_cache=use_cache)
+    if not entries:
+        return None
+
+    for raw_query in queries:
+        q_low = _normalize_app_stem(raw_query)
+        if not q_low:
+            continue
+        # 1. Exact stem match.
+        exact = [path for stem, path in entries if stem == q_low]
+        if exact:
+            exact.sort(key=lambda p: (len(p), p.lower()))
+            return exact[0]
+        # 2. All query tokens match full shortcut tokens (prefer shortest clean name).
+        q_tokens = _shortcut_tokens(q_low)
+        if q_tokens:
+            word_hits: list[tuple[int, int, str, str]] = []
+            q_tok_set = set(q_tokens)
+            for stem, path in entries:
+                stem_tok_set = set(_shortcut_tokens(stem))
+                if q_tok_set.issubset(stem_tok_set):
+                    word_hits.append((len(stem), len(path), path.lower(), path))
+            if word_hits:
+                word_hits.sort()
+                return word_hits[0][3]
+        # 3. Substring match for >=3-char queries (prefer shortest clean name).
+        if len(q_low) >= 3:
+            sub_hits = [
+                (len(stem), len(path), path.lower(), path)
+                for stem, path in entries
+                if q_low in stem
+            ]
+            if sub_hits:
+                sub_hits.sort()
+                return sub_hits[0][3]
+    return None
+
+
+def _lookup_common_install_dirs(
+    candidates: Sequence[str],
+    *,
+    install_dirs: Sequence[Path | str] | None = None,
+) -> str | None:
+    dirs = _default_install_dirs() if install_dirs is None else list(install_dirs)
+    if not dirs:
+        return None
+    seen_rel: set[str] = set()
+    rel_paths: list[str] = []
+    for cand in candidates:
+        stem = _normalize_app_stem(cand)
+        for rel in _COMMON_INSTALL_PATHS.get(stem, ()):
+            rel_key = rel.lower()
+            if rel_key not in seen_rel:
+                seen_rel.add(rel_key)
+                rel_paths.append(rel)
+    for base in dirs:
+        base_path = Path(base)
+        for rel in rel_paths:
+            full = base_path / Path(rel.replace("\\", os.sep))
+            try:
+                if full.is_file():
+                    return str(full)
+            except OSError:
+                continue
+    return None
+
+
+def resolve_windows_app(
+    name: str,
+    *,
+    app_paths_lookup: Callable[[Sequence[str]], str | None] | None = None,
+    start_menu_dirs: Sequence[Path | str] | None = None,
+    install_dirs: Sequence[Path | str] | None = None,
+    which_fn: Callable[[str], str | None] | None = None,
+    use_cache: bool = True,
+) -> str | None:
+    """Resolve an app name or path using aliases, filesystem, App Paths, Start Menu, install dirs, and PATH."""
+    clean = (name or "").strip().strip("\"'")
+    if not clean:
+        return None
+
+    # 1. Alias mapping (keeps display name too so Start Menu shortcuts match naturally).
+    stem = _normalize_app_stem(clean)
+    mapped = _APP_ALIASES.get(stem)
+    exec_candidates: list[str] = []
+    if mapped:
+        exec_candidates.append(mapped)
+    if clean.lower() not in {c.lower() for c in exec_candidates}:
+        exec_candidates.append(clean)
+
+    # 2. Existing direct file path (avoid treating a cwd folder with the same bare name as an app).
+    p = Path(clean)
+    has_sep = "\\" in clean or "/" in clean or (len(clean) >= 2 and clean[1] == ":")
+    try:
+        if p.is_file() or (has_sep and p.exists()):
+            return str(p)
+    except OSError:
+        pass
+
+    # 3. Windows App Paths registry (HKCU then HKLM).
+    lookup_reg = _lookup_app_paths if app_paths_lookup is None else app_paths_lookup
+    reg_hit = lookup_reg(exec_candidates)
+    if reg_hit:
+        return reg_hit
+
+    # 4. Cached Start Menu .lnk shortcut index (query display name before alias exe).
+    shortcut_queries: list[str] = [clean]
+    if mapped and _normalize_app_stem(mapped) != stem:
+        shortcut_queries.append(mapped)
+    lnk_hit = _lookup_start_menu_shortcut(
+        shortcut_queries,
+        start_menu_dirs=start_menu_dirs,
+        use_cache=use_cache,
+    )
+    if lnk_hit:
+        return lnk_hit
+
+    # 5. Common Windows install directories.
+    install_hit = _lookup_common_install_dirs(exec_candidates, install_dirs=install_dirs)
+    if install_hit:
+        return install_hit
+
+    # 6. PATH lookup fallback.
+    which = shutil.which if which_fn is None else which_fn
+    for cand in exec_candidates:
+        found = which(cand)
+        if found:
+            return found
+    return None
+
+
 def _default_open_app(target: str) -> bool:
     """Safely launch a known desktop app or file without shell interpolation."""
     clean = (target or "").strip().strip("\"'")
     if not clean:
         return False
-    low = clean.lower()
-    mapped = _APP_ALIASES.get(low[:-4] if low.endswith(".exe") else low)
-    if mapped:
-        exe = shutil.which(mapped) or mapped
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    resolved = resolve_windows_app(clean)
+    if not resolved:
+        return False
+    low_res = resolved.lower()
+    res_path = Path(resolved)
+    use_startfile = low_res.endswith(".lnk")
+    if not use_startfile and not low_res.endswith((".exe", ".com", ".bat", ".cmd")):
         try:
-            subprocess.Popen([exe], stdin=subprocess.DEVNULL, creationflags=creationflags)
-            return True
+            use_startfile = res_path.exists()
         except OSError:
-            pass
-    p = Path(clean)
-    if p.exists() and sys.platform == "win32" and hasattr(os, "startfile"):
-        try:
-            os.startfile(str(p))  # type: ignore[attr-defined]
-            return True
-        except OSError:
-            return False
-    found = shutil.which(clean)
-    if found:
-        try:
-            subprocess.Popen([found], stdin=subprocess.DEVNULL)
-            return True
-        except OSError:
-            return False
-    return False
+            use_startfile = False
+    if use_startfile:
+        if sys.platform == "win32" and hasattr(os, "startfile"):
+            try:
+                os.startfile(resolved)  # type: ignore[attr-defined]
+                return True
+            except OSError:
+                return False
+        return False
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        subprocess.Popen([resolved], stdin=subprocess.DEVNULL, creationflags=creationflags)
+        return True
+    except OSError as exc:
+        if (
+            (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 1920))
+            and sys.platform == "win32"
+            and hasattr(os, "startfile")
+        ):
+            try:
+                os.startfile(resolved)  # type: ignore[attr-defined]
+                return True
+            except OSError:
+                return False
+        return False
 
 
 class ActionExecutor:

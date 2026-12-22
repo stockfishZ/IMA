@@ -366,7 +366,12 @@ class ActionsMixin:
             )
         return target_exe
 
-    async def _wait_for_safety_decision(self, gated: ActionProposal) -> bool:
+    async def _wait_for_safety_decision(
+        self,
+        gated: ActionProposal,
+        *,
+        timeout_s: float | None = None,
+    ) -> bool:
         loop = asyncio.get_running_loop()
         waiter: asyncio.Future[bool] = loop.create_future()
         self._safety_waiter = waiter
@@ -375,7 +380,16 @@ class ActionsMixin:
         self.orb.set_state(ImaState.SAFETY_GATE)
         self.safety_sheet.prompt_proposal(gated, anchor_center=self.orb.center_point())
         try:
+            if timeout_s is not None and timeout_s > 0:
+                return bool(await asyncio.wait_for(waiter, timeout=timeout_s))
             return bool(await waiter)
+        except asyncio.TimeoutError:
+            if self._pending_proposal is not None and self._pending_proposal.id == gated.id:
+                self._pending_proposal = None
+            if hasattr(self.safety_sheet, "clear_proposal"):
+                self.safety_sheet.clear_proposal()
+            self._set_idle_or_offline()
+            raise
         finally:
             if self._safety_waiter is waiter:
                 self._safety_waiter = None

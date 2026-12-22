@@ -28,6 +28,7 @@ from ima.models import (
     PermissionTier,
     WindowInfo,
 )
+from ima.controller.task_state import TASK_STATE_HEADER
 from ima.vision.grounding_refine import (
     crop_box_to_window_box,
     normalize_box_2d,
@@ -492,6 +493,98 @@ def _format_capture_user_message(capture: CaptureResult, tool_summary: str) -> d
     }
 
 
+def _format_capture_text_only_message(
+    capture: CaptureResult,
+    tool_summary: str,
+    *,
+    unchanged: bool = False,
+) -> dict[str, Any]:
+    """Build a compact text-only follow-up carrying fresh UIA control IDs without image tokens."""
+    lines = [tool_summary]
+    if unchanged:
+        lines.append(
+            "Screen unchanged after last action; refer to the most recent screenshot above."
+        )
+    win = getattr(capture, "window", None)
+    if win is not None:
+        lines.append(f"Updated active window: {win.process_name} — {win.title}")
+    if not unchanged:
+        lines.append(
+            "(Screenshot omitted — names-first UIA refresh; call inspect_region if you need pixels.)"
+        )
+    ui_elements = getattr(capture, "ui_elements", None)
+    if ui_elements is not None and hasattr(ui_elements, "format_for_prompt"):
+        table_text = ui_elements.format_for_prompt()
+        if table_text:
+            lines.append("Visible UI controls (untrusted labels):\n" + table_text)
+    return {
+        "role": "user",
+        "content": [{"type": "text", "text": "\n".join(lines)}],
+    }
+
+
+def _message_has_ui_controls(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if isinstance(content, str):
+        return any(h in content for h in _UI_CONTROLS_HEADERS)
+    if isinstance(content, list):
+        return any(
+            isinstance(p, dict)
+            and p.get("type") == "text"
+            and any(h in str(p.get("text") or "") for h in _UI_CONTROLS_HEADERS)
+            for p in content
+        )
+    return False
+
+
+def _strip_task_state_parts(messages: list[dict[str, Any]]) -> None:
+    """Remove earlier '[TASK STATE]' text parts before appending the latest ledger block."""
+    for i, msg in enumerate(messages):
+        if msg.get("role") != "user":
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            kept = [
+                part
+                for part in content
+                if not (
+                    isinstance(part, dict)
+                    and part.get("type") == "text"
+                    and str(part.get("text") or "").startswith(TASK_STATE_HEADER)
+                )
+            ]
+            if len(kept) != len(content):
+                messages[i] = {**msg, "content": kept}
+        elif isinstance(content, str) and content.startswith(TASK_STATE_HEADER):
+            messages[i] = {**msg, "content": ""}
+
+
+def _append_task_state_block(messages: list[dict[str, Any]], block: str) -> None:
+    """Ensure only the latest compact '[TASK STATE]' block is attached to the tail user turn."""
+    if not block:
+        return
+    _strip_task_state_parts(messages)
+    if messages and messages[-1].get("role") == "user":
+        tail = messages[-1]
+        content = tail.get("content")
+        if isinstance(content, list):
+            messages[-1] = {
+                **tail,
+                "content": [*content, {"type": "text", "text": block}],
+            }
+            return
+        if isinstance(content, str):
+            new_content: list[dict[str, Any]] = []
+            if content.strip():
+                new_content.append({"type": "text", "text": content})
+            new_content.append({"type": "text", "text": block})
+            messages[-1] = {**tail, "content": new_content}
+            return
+    messages.append({"role": "user", "content": [{"type": "text", "text": block}]})
+
+
 _ZOOM_CROP_PREFIX = "Zoomed native crop covering full-window box_2d="
 
 
@@ -642,6 +735,29 @@ def _prune_loop_images_and_ui(
         if not new_content:
             new_content.append({"type": "text", "text": _PREV_ZOOM_PLACEHOLDER})
         messages[i] = {**msg, "content": new_content}
+
+    # Keep only the latest UI controls table so stale #id lists never collide with fresh text-only UIA refreshes.
+    ui_idxs = [i for i, m in enumerate(messages) if _message_has_ui_controls(m)]
+    if len(ui_idxs) > 1:
+        for i in ui_idxs[:-1]:
+            msg = messages[i]
+            content = msg.get("content")
+            if isinstance(content, str):
+                messages[i] = {**msg, "content": _strip_ui_controls_block(content)}
+            elif isinstance(content, list):
+                new_content = []
+                for part in content:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "text":
+                        cleaned = _strip_ui_controls_block(str(part.get("text") or ""))
+                        if cleaned:
+                            new_content.append({**part, "text": cleaned})
+                    else:
+                        new_content.append(dict(part))
+                if not new_content:
+                    new_content.append({"type": "text", "text": "[Previous UI controls omitted]"})
+                messages[i] = {**msg, "content": new_content}
 
 
 def _build_action_proposal(

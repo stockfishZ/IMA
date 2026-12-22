@@ -40,11 +40,13 @@ from ima.vision.capture import (
 from ima.vision.privacy_guard import PrivacyBlockedError
 from ima.controller.prompt_helpers import (
     _accepts_kwarg,
+    _append_task_state_block,
     _build_action_proposal,
     _client_model_name,
     _coerce_int,
     _explicit_screen_look_request,
     _extract_snippet,
+    _format_capture_text_only_message,
     _format_capture_user_message,
     _format_work_step_label,
     _gui_action_signature,
@@ -55,6 +57,13 @@ from ima.controller.prompt_helpers import (
     _prune_loop_images_and_ui,
     _should_attach_screen,
     _should_extract_ui,
+)
+from ima.controller.task_state import (
+    DEFAULT_LEDGER_TTL_S,
+    TaskStateLedger,
+    format_action_target,
+    is_continuation_prompt,
+    should_attach_screenshot,
 )
 from ima.controller.tools import (
     IMA_TOOLS,
@@ -67,6 +76,21 @@ from ima.controller.tools import (
 )
 
 log = logging.getLogger("ima.main")
+
+_DEFAULT_SAFETY_WAIT_TIMEOUT_S = 120.0
+
+
+def _capture_window_title(capture: CaptureResult | None) -> str:
+    win = getattr(capture, "window", None)
+    return str(getattr(win, "title", "") or "") if win is not None else ""
+
+
+def _short_tool_outcome(out_txt: str, *, default_ok: str = "ok") -> str:
+    clean = " ".join(str(out_txt or "").split())
+    low = clean.lower()
+    if low.startswith(("blocked", "error", "failed", "invalid", "not executed")):
+        return clean[:48]
+    return default_ok
 
 
 class TurnLoopMixin:
@@ -480,6 +504,44 @@ class TurnLoopMixin:
         recent_gui_clicks: list[tuple[str, int, int, int]] = []
         not_found_counts: dict[str, int] = {}
         work_notice_shown = False
+        completed_with_reply = False
+        empty_reply = False
+        hit_step_cap = False
+        stop_loop_early = False
+
+        raw_safety_timeout = getattr(
+            self,
+            "_safety_wait_timeout_s",
+            getattr(self.settings, "safety_wait_timeout_s", _DEFAULT_SAFETY_WAIT_TIMEOUT_S),
+        )
+        try:
+            safety_timeout_s: float | None = (
+                float(raw_safety_timeout) if raw_safety_timeout is not None else _DEFAULT_SAFETY_WAIT_TIMEOUT_S
+            )
+        except (TypeError, ValueError):
+            safety_timeout_s = _DEFAULT_SAFETY_WAIT_TIMEOUT_S
+
+        initial_win_title = _capture_window_title(capture) or _capture_window_title(effective_capture)
+        prev_ledger = getattr(self, "_last_task_ledger", None)
+        resuming_ledger = (
+            isinstance(prev_ledger, TaskStateLedger)
+            and bool(prev_ledger.paused_reason)
+            and prev_ledger.is_fresh(DEFAULT_LEDGER_TTL_S)
+            and is_continuation_prompt(text_prompt)
+        )
+        if resuming_ledger:
+            ledger = TaskStateLedger(
+                goal=prev_ledger.goal or text_prompt,
+                entries=list(prev_ledger.entries),
+                active_window=initial_win_title or prev_ledger.active_window,
+                paused_reason=None,
+                last_step=prev_ledger.last_step,
+                max_entries=prev_ledger.max_entries,
+                dropped_entries=prev_ledger.dropped_entries,
+            )
+            _append_task_state_block(messages, ledger.render_prompt_block())
+        else:
+            ledger = TaskStateLedger(goal=text_prompt, active_window=initial_win_title)
 
         def _mark_first_audio() -> None:
             if clock.tts_first_audio_t is None:
@@ -587,10 +649,17 @@ class TurnLoopMixin:
 
                 if not round_tool_events:
                     full_text = round_text
+                    if not full_text.strip() and (is_work_mode or bool(ledger.entries)):
+                        empty_reply = True
+                        if round_idx >= max_rounds - 1 and round_tools is None and bool(ledger.entries):
+                            hit_step_cap = True
+                    else:
+                        completed_with_reply = True
                     break
 
                 auto_read_pairs: list[tuple[dict[str, Any], ActionProposal]] = []
                 auto_read_results: list[tuple[dict[str, Any], ActionProposal, str]] = []
+                open_app_planned: list[tuple[dict[str, Any], ActionProposal]] = []
                 gui_planned: list[tuple[dict[str, Any], ActionProposal]] = []
                 zoom_images: list[tuple[str, list[int]]] = []
                 followup_user_msgs: list[dict[str, Any]] = []
@@ -707,6 +776,8 @@ class TurnLoopMixin:
                                     f"Blocked by local safety policy: {decision.reason}",
                                 )
                             )
+                    elif prop.action_type == ActionType.OPEN_APP:
+                        open_app_planned.append((raw_ev, prop))
                     elif prop.action_type in _GUI_ACTIONS:
                         use_agent_loop = True
                         max_rounds = max(max_rounds, max(1, int(self.settings.agent_max_steps)))
@@ -741,9 +812,20 @@ class TurnLoopMixin:
                 # Pass 3: apply results synchronously in original index order on Qt thread
                 for idx, kind, raw_ev, prop, meta in planned:
                     auto_read_pairs.append((raw_ev, prop))
+                    target_desc = format_action_target(
+                        prop.action_type.value,
+                        raw_ev.get("arguments"),
+                        prop,
+                    )
                     if kind == "annotate":
                         refined_prop = batch_map[idx]
                         out_txt = self._execute_annotate_screen(refined_prop, active_cap)
+                        ledger.record(
+                            prop.action_type.value,
+                            target_desc,
+                            _short_tool_outcome(out_txt),
+                            _capture_window_title(active_cap),
+                        )
                     elif kind == "inspect":
                         out_txt, zoom_info, crop_meta, audit_payload = batch_map[idx]
                         if crop_meta is not None:
@@ -763,19 +845,237 @@ class TurnLoopMixin:
                                     result_status="ok",
                                 )
                             )
+                        ledger.record(
+                            prop.action_type.value,
+                            target_desc,
+                            "ok" if zoom_info is not None else _short_tool_outcome(out_txt),
+                            _capture_window_title(active_cap),
+                        )
                     elif kind == "read":
                         res = batch_map[idx]
                         out_txt = res.output if res.ok else (res.error or "Failed to read target")
+                        ledger.record(
+                            prop.action_type.value,
+                            target_desc,
+                            "ok" if res.ok else f"error: {res.error or 'failed'}",
+                            _capture_window_title(active_cap),
+                        )
                     else:
                         out_txt = str(meta)
+                        ledger.record(
+                            prop.action_type.value,
+                            target_desc,
+                            "blocked",
+                            _capture_window_title(active_cap),
+                        )
                     auto_read_results.append((raw_ev, prop, out_txt))
 
-                # Pass 4: execute GUI actions sequentially with ActingLock, TakeoverMonitor, UIPI fallback, verify
+                # Pass 3.5: execute open_app inline with full policy/SafetySheet gating and foreground refresh
                 stop_loop_early = False
-                for raw_ev, prop in gui_planned:
+                open_app_switched_window = False
+                for raw_ev, prop in open_app_planned:
                     if turn_cancel.is_set():
                         stop_loop_early = True
                         break
+                    app_target = format_action_target(
+                        ActionType.OPEN_APP.value,
+                        raw_ev.get("arguments"),
+                        prop,
+                    )
+                    decision = self.policy.evaluate(prop)
+                    if not decision.allowed or decision.tier == PermissionTier.HARD_BLOCKED:
+                        auto_read_pairs.append((raw_ev, prop))
+                        self.audit.record(
+                            self.audit.make_record(
+                                session_id=self.session_id,
+                                tier=decision.tier,
+                                action_type=prop.action_type.value,
+                                decision="blocked_policy",
+                                payload=prop.payload,
+                                target_app=prop.target_window.process_name if prop.target_window else None,
+                                target_hwnd=prop.target_window.hwnd if prop.target_window else None,
+                                result_status=decision.reason,
+                            )
+                        )
+                        out_txt = f"Blocked by local safety policy: {decision.reason}"
+                        ledger.record(
+                            ActionType.OPEN_APP.value,
+                            app_target,
+                            f"blocked: {decision.reason}",
+                            _capture_window_title(active_cap),
+                        )
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        continue
+
+                    exec_prop = prop
+                    if decision.requires_approval:
+                        if takeover_armed:
+                            self._set_takeover_armed(False)
+                            takeover_armed = False
+                        gated = prop.model_copy(
+                            update={"tier": decision.tier, "requires_approval": True}
+                        )
+                        try:
+                            if _accepts_kwarg(self._wait_for_safety_decision, "timeout_s"):
+                                approved = await self._wait_for_safety_decision(
+                                    gated,
+                                    timeout_s=safety_timeout_s,
+                                )
+                            else:
+                                approved = await self._wait_for_safety_decision(gated)
+                        except asyncio.TimeoutError:
+                            await asyncio.to_thread(
+                                self._exec_proposal_sync,
+                                gated,
+                                False,
+                                turn_cancel,
+                            )
+                            auto_read_pairs.append((raw_ev, prop))
+                            notice = "Approval timed out — action not executed"
+                            ledger.record(
+                                ActionType.OPEN_APP.value,
+                                app_target,
+                                "approval timed out",
+                                _capture_window_title(active_cap),
+                            )
+                            ledger.paused_reason = "Approval timed out"
+                            auto_read_results.append((raw_ev, prop, notice))
+                            if is_work_mode and hasattr(self.hud, "show_work_step"):
+                                self.hud.show_work_step(
+                                    notice,
+                                    done=True,
+                                    anchor_center=self.orb.center_point(),
+                                )
+                                if not self._live_mic_active:
+                                    self._schedule_work_pill_hide(4500)
+                                work_notice_shown = True
+                            full_text = notice
+                            stop_loop_early = True
+                            break
+                        if not approved:
+                            await asyncio.to_thread(
+                                self._exec_proposal_sync,
+                                gated,
+                                False,
+                                turn_cancel,
+                            )
+                            auto_read_pairs.append((raw_ev, prop))
+                            ledger.record(
+                                ActionType.OPEN_APP.value,
+                                app_target,
+                                "declined",
+                                _capture_window_title(active_cap),
+                            )
+                            auto_read_results.append(
+                                (raw_ev, prop, "User declined this action on SafetySheet.")
+                            )
+                            continue
+                        exec_prop = gated
+
+                    auto_read_pairs.append((raw_ev, prop))
+                    step_label = f"Opening {prop.payload.strip() or 'app'}…"
+                    self.orb.set_state(ImaState.THINKING)
+                    if is_work_mode and hasattr(self.hud, "show_work_step"):
+                        self.hud.show_work_step(step_label, anchor_center=self.orb.center_point())
+                    else:
+                        self.hud.show_thinking(step_label, anchor_center=self.orb.center_point())
+
+                    prev_win = active_cap.window if active_cap is not None else None
+                    prev_hwnd = int(prev_win.hwnd) if prev_win is not None else 0
+                    res = await asyncio.to_thread(
+                        self._exec_proposal_sync,
+                        exec_prop,
+                        True,
+                        turn_cancel,
+                    )
+                    if turn_cancel.is_set() or res.decision == "killed":
+                        turn_cancel.set()
+                        stop_loop_early = True
+                        break
+                    if not res.ok:
+                        out_txt = res.error or f"Failed to open {prop.payload or 'app'} ({res.decision})."
+                        ledger.record(
+                            ActionType.OPEN_APP.value,
+                            app_target,
+                            f"error: {out_txt}",
+                            _capture_window_title(active_cap),
+                        )
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        continue
+
+                    use_agent_loop = True
+                    max_rounds = max(max_rounds, max(1, int(self.settings.agent_max_steps)))
+                    out_txt = res.output.strip() or f"Opened {prop.payload or 'app'}."
+                    settle_s = max(0.0, float(self.settings.agent_settle_ms) / 1000.0)
+                    if settle_s > 0.0:
+                        cancelled_during_settle = await asyncio.to_thread(turn_cancel.wait, settle_s)
+                        if cancelled_during_settle or turn_cancel.is_set():
+                            stop_loop_early = True
+                            break
+
+                    clock.screen_changed = None
+                    new_cap, blocked = await self._capture_screen_safe(
+                        turn_clock=clock,
+                        extract_ui=True,
+                        check_change_gate=True,
+                        max_edge=max(int(self.settings.capture_max_edge), _WORK_CAPTURE_MIN_MAX_EDGE),
+                    )
+                    if blocked or turn_cancel.is_set():
+                        stop_loop_early = True
+                        break
+                    if new_cap is not None:
+                        post_win = getattr(new_cap, "window", None)
+                        post_hwnd = int(getattr(post_win, "hwnd", 0) or 0) if post_win is not None else 0
+                        if post_hwnd != prev_hwnd:
+                            open_app_switched_window = True
+                        capture = new_cap
+                        effective_capture = new_cap
+                        active_cap = new_cap
+                        self._last_capture = new_cap
+                        self._last_inspect_crop = None
+                        self._sync_refined_cache_window(new_cap)
+                        followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
+                        ledger.record(
+                            ActionType.OPEN_APP.value,
+                            app_target,
+                            "ok",
+                            _capture_window_title(new_cap),
+                        )
+                    else:
+                        ledger.record(
+                            ActionType.OPEN_APP.value,
+                            app_target,
+                            "ok",
+                            _capture_window_title(active_cap),
+                        )
+                    auto_read_results.append((raw_ev, prop, out_txt))
+
+                # Pass 4: execute GUI actions sequentially with ActingLock, TakeoverMonitor, UIPI fallback, verify
+                for raw_ev, prop in gui_planned:
+                    if stop_loop_early:
+                        break
+                    if turn_cancel.is_set():
+                        stop_loop_early = True
+                        break
+                    gui_target = format_action_target(
+                        prop.action_type.value,
+                        raw_ev.get("arguments"),
+                        prop,
+                    )
+                    if open_app_switched_window:
+                        auto_read_pairs.append((raw_ev, prop))
+                        out_txt = (
+                            "Deferred: active window changed after open_app; "
+                            "inspect the refreshed screenshot before acting."
+                        )
+                        ledger.record(
+                            prop.action_type.value,
+                            gui_target,
+                            "deferred (window changed)",
+                            _capture_window_title(active_cap),
+                        )
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        continue
                     pre_decision = self.policy.evaluate(prop)
                     if not pre_decision.allowed or pre_decision.tier == PermissionTier.HARD_BLOCKED:
                         auto_read_pairs.append((raw_ev, prop))
@@ -792,6 +1092,12 @@ class TurnLoopMixin:
                             )
                         )
                         out_txt = f"Blocked by local safety policy: {pre_decision.reason}"
+                        ledger.record(
+                            prop.action_type.value,
+                            gui_target,
+                            f"blocked: {pre_decision.reason}",
+                            _capture_window_title(active_cap),
+                        )
                         auto_read_results.append((raw_ev, prop, out_txt))
                         continue
 
@@ -823,10 +1129,17 @@ class TurnLoopMixin:
                             "or on the full screenshot. Re-scan carefully from the full image — do not retry near that empty region."
                         )
                         auto_read_results.append((raw_ev, prop, out_txt))
+                        ledger.record(
+                            prop.action_type.value,
+                            gui_target,
+                            "not found",
+                            _capture_window_title(active_cap),
+                        )
                         nf_key = _gui_not_found_key(raw_ev, prop, target_label)
                         not_found_counts[nf_key] = not_found_counts.get(nf_key, 0) + 1
                         if not_found_counts[nf_key] >= _NOT_FOUND_ABORT_LIMIT:
                             notice = f"Couldn't locate {target_label}"
+                            ledger.paused_reason = notice
                             if hasattr(self.hud, "show_work_step"):
                                 self.hud.show_work_step(
                                     notice,
@@ -860,6 +1173,12 @@ class TurnLoopMixin:
                             )
                         )
                         out_txt = f"Blocked by local safety policy: {decision.reason}"
+                        ledger.record(
+                            prop.action_type.value,
+                            gui_target,
+                            f"blocked: {decision.reason}",
+                            _capture_window_title(active_cap),
+                        )
                         auto_read_results.append((raw_ev, prop, out_txt))
                         continue
 
@@ -871,13 +1190,54 @@ class TurnLoopMixin:
                         gated = prop.model_copy(
                             update={"tier": decision.tier, "requires_approval": True}
                         )
-                        approved = await self._wait_for_safety_decision(gated)
+                        try:
+                            if _accepts_kwarg(self._wait_for_safety_decision, "timeout_s"):
+                                approved = await self._wait_for_safety_decision(
+                                    gated,
+                                    timeout_s=safety_timeout_s,
+                                )
+                            else:
+                                approved = await self._wait_for_safety_decision(gated)
+                        except asyncio.TimeoutError:
+                            await asyncio.to_thread(
+                                self._exec_proposal_sync,
+                                gated,
+                                False,
+                                turn_cancel,
+                            )
+                            notice = "Approval timed out — action not executed"
+                            ledger.record(
+                                prop.action_type.value,
+                                gui_target,
+                                "approval timed out",
+                                _capture_window_title(active_cap),
+                            )
+                            ledger.paused_reason = "Approval timed out"
+                            auto_read_results.append((raw_ev, prop, notice))
+                            if is_work_mode and hasattr(self.hud, "show_work_step"):
+                                self.hud.show_work_step(
+                                    notice,
+                                    done=True,
+                                    anchor_center=self.orb.center_point(),
+                                )
+                                if not self._live_mic_active:
+                                    self._schedule_work_pill_hide(4500)
+                                work_notice_shown = True
+                            full_text = notice
+                            stop_loop_early = True
+                            break
                         if not approved:
                             await asyncio.to_thread(
                                 self._exec_proposal_sync,
                                 gated,
                                 False,
                                 turn_cancel,
+                            )
+                            ledger.record(
+                                prop.action_type.value,
+                                gui_target,
+                                "declined",
+                                _capture_window_title(active_cap),
                             )
                             auto_read_results.append(
                                 (raw_ev, prop, "User declined this action on SafetySheet.")
@@ -887,6 +1247,13 @@ class TurnLoopMixin:
 
                     if not holding_acting_lock:
                         if not self._acting_lock.acquire():
+                            ledger.record(
+                                prop.action_type.value,
+                                gui_target,
+                                "acting lock busy",
+                                _capture_window_title(active_cap),
+                            )
+                            ledger.paused_reason = "Another agent is using the mouse"
                             if hasattr(self.hud, "show_work_step"):
                                 self.hud.show_work_step(
                                     "Another agent is using the mouse",
@@ -945,6 +1312,13 @@ class TurnLoopMixin:
                         msg = (
                             f"{target_exe} is elevated — pointing instead"
                         )
+                        ledger.record(
+                            exec_prop.action_type.value,
+                            gui_target,
+                            "blocked (UIPI)",
+                            _capture_window_title(active_cap),
+                        )
+                        ledger.paused_reason = msg
                         if hasattr(self.hud, "show_work_step"):
                             self.hud.show_work_step(
                                 msg,
@@ -967,6 +1341,12 @@ class TurnLoopMixin:
 
                     if not res.ok:
                         out_txt = res.error or f"Action failed ({res.decision})."
+                        ledger.record(
+                            exec_prop.action_type.value,
+                            gui_target,
+                            f"error: {out_txt}",
+                            _capture_window_title(active_cap),
+                        )
                         auto_read_results.append((raw_ev, prop, out_txt))
                         continue
 
@@ -1021,18 +1401,36 @@ class TurnLoopMixin:
                         self._last_capture = new_cap
                         self._last_inspect_crop = None
                         self._sync_refined_cache_window(new_cap)
+                        ui_elements = getattr(new_cap, "ui_elements", None)
+                        ui_control_count = len(ui_elements) if ui_elements is not None else 0
                         if screen_changed is False and has_prior_screen and not window_changed:
                             followup_user_msgs.append(
-                                {
-                                    "role": "user",
-                                    "content": (
-                                        f"{out_txt}\nScreen unchanged after last action; "
-                                        "refer to the most recent screenshot above."
-                                    ),
-                                }
+                                _format_capture_text_only_message(new_cap, out_txt, unchanged=True)
                             )
-                        else:
+                        elif should_attach_screenshot(
+                            is_first_round=not has_prior_screen,
+                            window_changed=window_changed,
+                            ui_control_count=ui_control_count,
+                            force_visual=(exec_prop.action_type == ActionType.SCROLL),
+                        ):
                             followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
+                        else:
+                            followup_user_msgs.append(
+                                _format_capture_text_only_message(new_cap, out_txt, unchanged=False)
+                            )
+
+                    if screen_changed is False:
+                        gui_outcome = "ok (no visual change)"
+                    elif screen_changed is True:
+                        gui_outcome = "ok (changed)"
+                    else:
+                        gui_outcome = "ok"
+                    ledger.record(
+                        exec_prop.action_type.value,
+                        gui_target,
+                        gui_outcome,
+                        _capture_window_title(new_cap or active_cap),
+                    )
 
                     post_win = new_cap.window if new_cap is not None else prev_win
                     post_hwnd = int(post_win.hwnd) if post_win is not None else prev_hwnd
@@ -1063,6 +1461,7 @@ class TurnLoopMixin:
                     auto_read_results.append((raw_ev, prop, out_txt))
                     if no_change_streak >= 3:
                         notice = "Stopped — screen didn't change"
+                        ledger.paused_reason = notice
                         if hasattr(self.hud, "show_work_step"):
                             self.hud.show_work_step(
                                 notice,
@@ -1077,6 +1476,7 @@ class TurnLoopMixin:
                         break
                     if spatial_miss_limit_hit:
                         notice = f"Couldn't locate {spatial_miss_label}"
+                        ledger.paused_reason = notice
                         if hasattr(self.hud, "show_work_step"):
                             self.hud.show_work_step(
                                 notice,
@@ -1157,11 +1557,25 @@ class TurnLoopMixin:
                     for user_msg in followup_user_msgs:
                         messages.append(user_msg)
                     _prune_loop_images_and_ui(messages, keep_zoom_from_idx=round_zoom_start_idx)
+                    if ledger.entries:
+                        _append_task_state_block(messages, ledger.render_prompt_block())
                     round_idx += 1
                     continue
 
                 full_text = round_text
+                if not full_text.strip() and (is_work_mode or bool(ledger.entries)):
+                    empty_reply = True
+                else:
+                    completed_with_reply = True
                 break
+
+            if (
+                not completed_with_reply
+                and not stop_loop_early
+                and not turn_cancel.is_set()
+                and round_idx >= max_rounds
+            ):
+                hit_step_cap = True
         except asyncio.CancelledError:
             _abort_speech_stream()
             raise
@@ -1187,6 +1601,24 @@ class TurnLoopMixin:
             if holding_acting_lock:
                 self._acting_lock.release()
             self._cancel_safety_waiter()
+
+        pause_msg = ""
+        if hit_step_cap:
+            shown_steps = ledger.last_step or max_rounds
+            ledger.paused_reason = f"Reached step limit ({max_rounds}/{max_rounds})"
+            pause_msg = f"Paused at step {shown_steps}/{max_rounds} — say 'continue'"
+            if not full_text.strip():
+                full_text = pause_msg
+        elif empty_reply:
+            ledger.paused_reason = "Model returned no further action"
+            pause_msg = "Paused — no further action — say 'continue'"
+            if not full_text.strip():
+                full_text = pause_msg
+
+        if ledger.paused_reason:
+            self._last_task_ledger = ledger
+        elif completed_with_reply:
+            self._last_task_ledger = None
 
         spoken_text = "" if is_work_mode else filter_for_speech(full_text)
         snippet = _extract_snippet(full_text, proposal)
@@ -1229,7 +1661,18 @@ class TurnLoopMixin:
         )
 
         if is_work_mode:
-            if not work_notice_shown and not turn_cancel.is_set() and proposal is None:
+            if pause_msg and not work_notice_shown and not turn_cancel.is_set() and proposal is None:
+                if hasattr(self.hud, "show_work_step"):
+                    self.hud.show_work_step(
+                        pause_msg,
+                        done=True,
+                        anchor_center=self.orb.center_point(),
+                    )
+                    if not self._live_mic_active:
+                        self._schedule_work_pill_hide(4500)
+                work_notice_shown = True
+                self._set_idle_or_offline()
+            elif not work_notice_shown and not turn_cancel.is_set() and proposal is None:
                 if self._live_mic_active:
                     if hasattr(self.guide_overlay, "hide_cursor"):
                         self.guide_overlay.hide_cursor()

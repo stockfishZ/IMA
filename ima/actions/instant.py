@@ -237,6 +237,13 @@ _COPY_TO_CLIP_RE = re.compile(
     re.IGNORECASE,
 )
 _COPY_RE = re.compile(r"^copy\s+(.+)$", re.IGNORECASE)
+_OPEN_CMD_RE = re.compile(
+    r"^(?:(?P<verb>open|launch|start)(?:\s+up)?|(?P<phrasal>pull\s+up|bring\s+up))\s+(?P<rest>.+)$",
+    re.IGNORECASE,
+)
+_START_NON_APP_TARGETS = frozenset(
+    {"over", "again", "now", "back", "listening", "recording", "talking", "speaking"}
+)
 
 _LOCAL_CONTROL_PHRASES: dict[str, tuple[str, ...]] = {
     "stop": (
@@ -604,9 +611,14 @@ class InstantCommandMatcher:
                 return self._remember(last_cmd)
             return None
 
-        # 2. open <url> or open <app> (keep trailing dot before check for URLs like "open github.com.").
-        if m_open := re.fullmatch(r"(?:open|launch)\s+(.+)", request, re.IGNORECASE):
-            matched = self._match_open(m_open.group(1).strip(), is_launch=request.lower().startswith("launch"))
+        # 2. open/launch/start [up] | pull up | bring up <url|app> (keep trailing dot before check for URLs).
+        if m_open := _OPEN_CMD_RE.fullmatch(request):
+            verb = (m_open.group("verb") or "").lower()
+            matched = self._match_open(
+                m_open.group("rest").strip(),
+                is_launch=verb == "launch",
+                is_start=verb == "start",
+            )
             if matched is not None:
                 return self._remember(matched)
             return None
@@ -636,7 +648,7 @@ class InstantCommandMatcher:
 
         return None
 
-    def _match_open(self, rest: str, *, is_launch: bool = False) -> InstantMatch | None:
+    def _match_open(self, rest: str, *, is_launch: bool = False, is_start: bool = False) -> InstantMatch | None:
         if not rest:
             return None
         quoted = _unquote(rest)
@@ -661,6 +673,8 @@ class InstantCommandMatcher:
         if not clean or len(clean) > MAX_OPEN_APP_CHARS:
             return None
         if clean.lower() in _VAGUE_NOUNS:
+            return None
+        if is_start and clean.lower() in _START_NON_APP_TARGETS:
             return None
         if _ARTICLE_RE.match(clean):
             return None

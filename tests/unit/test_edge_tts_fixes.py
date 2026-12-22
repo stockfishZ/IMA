@@ -70,6 +70,8 @@ def test_settings_dialog_switching_local_to_edge_shows_picker_and_enables_cloud_
     qtbot.addWidget(tray.settings_dialog)
     try:
         dlg = tray.open_settings_dialog()
+        if hasattr(dlg, "_switch_tab"):
+            dlg._switch_tab(1)
         assert isinstance(dlg.edge_voice_combo, _NoWheelComboBox)
         assert not dlg.edge_voice_combo.isVisible()
         assert dlg.pocket_voice_combo.isVisible()
@@ -111,6 +113,8 @@ def test_settings_dialog_custom_edge_voice_is_loaded(qtbot) -> None:
     qtbot.addWidget(tray.settings_dialog)
     try:
         dlg = tray.open_settings_dialog()
+        if hasattr(dlg, "_switch_tab"):
+            dlg._switch_tab(1)
         assert dlg.edge_voice_combo.isVisible()
         assert dlg.edge_voice_combo.currentData() == "id-ID-GadisNeural"
     finally:
