@@ -2,7 +2,7 @@
 
 Layer 1  hot window     - last ``hot_text_turns`` text turns + raw bytes for at most ``hot_image_limit`` screens
 Layer 2  visual notes   - ~60-token notes for screenshots that aged out of the hot window (archived on demand)
-Layer 3  pinned screens - active pins injected at the top of the system prompt, across sessions and restarts
+Layer 3  pinned screens - active pins injected in the current user context block, across sessions and restarts
 """
 
 from __future__ import annotations
@@ -268,40 +268,60 @@ class ContextBuilder:
             for row, uri in hot_images
         ]
 
-        current_parts: list[dict] = [{"type": "text", "text": current_prompt}]
-        if current_capture is not None:
-            b64 = base64.b64encode(current_capture.image_bytes).decode("ascii")
-            current_parts.append(
-                {"type": "image_url", "image_url": {"url": f"data:{current_capture.mime_type};base64,{b64}"}}
-            )
-        current = {"role": "user", "content": current_parts if current_capture is not None else current_prompt}
-
-        def system_message() -> dict:
+        def build_static_system() -> dict:
             sections = [self._system_prompt]
-            if str(assistant_mode or "buddy").strip().lower() == "work":
+            if is_work:
                 sections.append(WORK_MODE_ADDENDUM)
-            env_hints = [f"User home: {Path.home()}"]
+            static_env = [f"User home: {Path.home()}"]
             if self._settings.allowed_project_roots:
-                env_hints.append("Allowed write roots: " + ", ".join(self._settings.allowed_project_roots))
+                static_env.append("Allowed write roots: " + ", ".join(self._settings.allowed_project_roots))
+            sections.append("Desktop environment:\n" + "\n".join(static_env))
+            return {"role": "system", "content": "\n\n".join(sections)}
+
+        static_system = build_static_system()
+
+        def build_dynamic_context() -> str:
+            ctx_sections: list[str] = []
             if current_capture is not None:
                 win = current_capture.window
-                env_hints.append(f"Active window: {win.process_name} ({win.title})")
+                win_lines = [f"Active window: {win.process_name} ({win.title})"]
                 ui_table = getattr(current_capture, "ui_elements", None)
                 if ui_table:
                     formatted_controls = ui_table.format_for_prompt()
                     if formatted_controls:
-                        env_hints.append("Visible UI controls on active window:\n" + formatted_controls)
-            sections.append("Desktop environment:\n" + "\n".join(env_hints))
+                        win_lines.append("Visible UI controls on active window:\n" + formatted_controls)
+                ctx_sections.append("\n".join(win_lines))
             if pinned_blocks:
-                sections.append("\n".join(pinned_blocks))
+                ctx_sections.append("\n".join(pinned_blocks))
             if include_screen_history and recent_notes:
-                sections.append(
+                ctx_sections.append(
                     "Earlier screens (archived notes):\n" + "\n".join(_render_note(n, pinned=False) for n in recent_notes)
                 )
-            return {"role": "system", "content": "\n\n".join(sections)}
+            return "\n\n".join(ctx_sections)
+
+        current_image_part: dict | None = None
+        if current_capture is not None:
+            b64 = base64.b64encode(current_capture.image_bytes).decode("ascii")
+            current_image_part = {
+                "type": "image_url",
+                "image_url": {"url": f"data:{current_capture.mime_type};base64,{b64}"},
+            }
+
+        def build_current_user() -> dict:
+            dynamic_ctx = build_dynamic_context()
+            if current_image_part is not None:
+                parts: list[dict] = []
+                if dynamic_ctx:
+                    parts.append({"type": "text", "text": f"[Current context]\n{dynamic_ctx}"})
+                parts.append({"type": "text", "text": current_prompt})
+                parts.append(current_image_part)
+                return {"role": "user", "content": parts}
+            if dynamic_ctx:
+                return {"role": "user", "content": f"[Current context]\n{dynamic_ctx}\n\n{current_prompt}"}
+            return {"role": "user", "content": current_prompt}
 
         def assemble() -> list[dict]:
-            return [system_message(), *image_blocks, *history, current]
+            return [static_system, *image_blocks, *history, build_current_user()]
 
         messages = assemble()
         # Enforce the VRAM-driven ceiling: drop oldest text, then hot historical images, then old notes.

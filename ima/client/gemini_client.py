@@ -629,6 +629,7 @@ class GeminiClient:
 
         try:
             for attempt in range(len(_RETRY_DELAYS) + 1):
+                usage = None
                 if cancel_ev.is_set() or self._abort_epoch != start_epoch:
                     yield {
                         "type": "error",
@@ -798,7 +799,7 @@ class GeminiClient:
                                         }
                                         return
 
-                                    if isinstance(chunk.get("usageMetadata"), dict):
+                                    if isinstance(chunk.get("usageMetadata"), dict) and chunk["usageMetadata"]:
                                         usage = chunk["usageMetadata"]
 
                                     candidates = chunk.get("candidates")

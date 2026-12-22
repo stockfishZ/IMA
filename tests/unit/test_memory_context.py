@@ -213,7 +213,14 @@ def test_expired_screenshots_archived_as_visual_notes(store: MemoryStore, settin
         assert VisualNoteCompressor().estimate_tokens(n["summary"]) <= 60
     system_text = msgs[0]["content"] if isinstance(msgs[0]["content"], str) else msgs[0]["content"][0]["text"]
     assert msgs[0]["role"] == "system"
-    assert "Buck_0.asc" in system_text and "R0=10k" in system_text
+    assert "Buck_0.asc" not in system_text and "R0=10k" not in system_text
+    assert msgs[-1]["role"] == "user"
+    user_text = (
+        msgs[-1]["content"]
+        if isinstance(msgs[-1]["content"], str)
+        else "\n".join(p.get("text", "") for p in msgs[-1]["content"] if p.get("type") == "text")
+    )
+    assert "Buck_0.asc" in user_text and "R0=10k" in user_text
     # idempotent: second build does not duplicate notes
     builder.build_messages(sid, "q2", _capture(tmp_path))
     assert store.conn.execute("SELECT COUNT(*) FROM visual_notes").fetchone()[0] == len(ids) - 1
@@ -234,8 +241,14 @@ def test_pins_inject_across_sessions_and_survive_restart(settings: ImaSettings, 
     new_sid = store2.create_session("digikey")
     msgs = ContextBuilder(store2, settings).build_messages(new_sid, "Is this cap rated right?", _capture(tmp_path))
     system_text = msgs[0]["content"] if isinstance(msgs[0]["content"], str) else msgs[0]["content"][0]["text"]
-    assert "[PINNED:" in system_text
-    assert "LTspice" in system_text and "Buck_1.asc" in system_text and "L1=33uH" in system_text
+    assert "[PINNED:" not in system_text
+    user_text = (
+        msgs[-1]["content"]
+        if isinstance(msgs[-1]["content"], str)
+        else "\n".join(p.get("text", "") for p in msgs[-1]["content"] if p.get("type") == "text")
+    )
+    assert "[PINNED:" in user_text
+    assert "LTspice" in user_text and "Buck_1.asc" in user_text and "L1=33uH" in user_text
     # pinned context is text, not an extra raw image
     assert len(_image_parts(msgs)) == 1
 
@@ -244,7 +257,14 @@ def test_pins_inject_across_sessions_and_survive_restart(settings: ImaSettings, 
     assert store2.toggle_pin(sid, pin.visual_note_id) is False
     assert store2.list_active_pins() == []
     msgs = ContextBuilder(store2, settings).build_messages(new_sid, "again", None)
-    assert "[PINNED:" not in (msgs[0]["content"] if isinstance(msgs[0]["content"], str) else msgs[0]["content"][0]["text"])
+    unpin_sys = msgs[0]["content"] if isinstance(msgs[0]["content"], str) else msgs[0]["content"][0]["text"]
+    unpin_user = (
+        msgs[-1]["content"]
+        if isinstance(msgs[-1]["content"], str)
+        else "\n".join(p.get("text", "") for p in msgs[-1]["content"] if p.get("type") == "text")
+    )
+    assert "[PINNED:" not in unpin_sys
+    assert "[PINNED:" not in unpin_user
     store2.close()
 
 
@@ -439,10 +459,17 @@ def test_work_mode_drops_old_images_and_notes_and_caps_history_pairs(
     assert live_b64 in work_imgs[0]["image_url"]["url"]
 
     work_sys = work_msgs[0]["content"]
-    assert "[PINNED: Pinned Schematic" in work_sys  # explicit user pin preserved
+    work_user_text = (
+        work_msgs[-1]["content"]
+        if isinstance(work_msgs[-1]["content"], str)
+        else "\n".join(p.get("text", "") for p in work_msgs[-1]["content"] if p.get("type") == "text")
+    )
+    assert "[PINNED: Pinned Schematic" not in work_sys
+    assert "[PINNED: Pinned Schematic" in work_user_text  # explicit user pin preserved
     assert "Earlier screens (archived notes):" not in work_sys
-    assert "Buck_1.asc" not in work_sys
-    assert "Buck_2.asc" not in work_sys
+    assert "Earlier screens (archived notes):" not in work_user_text
+    assert "Buck_1.asc" not in work_sys and "Buck_1.asc" not in work_user_text
+    assert "Buck_2.asc" not in work_sys and "Buck_2.asc" not in work_user_text
 
     work_non_sys_texts = [
         m["content"] for m in work_msgs[1:] if isinstance(m["content"], str)
@@ -454,6 +481,8 @@ def test_work_mode_drops_old_images_and_notes_and_caps_history_pairs(
     # Verify work mode without current capture attaches 0 images
     work_no_cap = builder.build_messages(sid, "status?", None, assistant_mode="work")
     assert _image_parts(work_no_cap) == []
+    # Verify system message is byte-identical across window/UI changes
+    assert work_no_cap[0]["content"] == work_sys
 
     # Verify buddy mode retains hot_images, archived notes, and full hot_text_turns
     buddy_msgs = builder.build_messages(
@@ -464,7 +493,13 @@ def test_work_mode_drops_old_images_and_notes_and_caps_history_pairs(
     )
     assert len(_image_parts(buddy_msgs)) == 2  # current + 1 historical hot image
     buddy_sys = buddy_msgs[0]["content"]
-    assert "Earlier screens (archived notes):" in buddy_sys
+    buddy_user_text = (
+        buddy_msgs[-1]["content"]
+        if isinstance(buddy_msgs[-1]["content"], str)
+        else "\n".join(p.get("text", "") for p in buddy_msgs[-1]["content"] if p.get("type") == "text")
+    )
+    assert "Earlier screens (archived notes):" not in buddy_sys
+    assert "Earlier screens (archived notes):" in buddy_user_text
     buddy_non_sys_texts = [
         m["content"] for m in buddy_msgs[1:] if isinstance(m["content"], str)
     ]

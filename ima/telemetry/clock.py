@@ -104,6 +104,14 @@ class TurnClock:
         self._overrides: dict[str, float] = {}
         self.extra: dict[str, Any] = {}
 
+        self.prompt_tokens: int = 0
+        self.cached_tokens: int = 0
+        self.completion_tokens: int = 0
+        self.thinking_tokens: int = 0
+        self.total_tokens: int = 0
+        self.llm_calls: int = 0
+        self.model: str = ""
+
     def start(self) -> float:
         self.turn_start_t = self._clock()
         return self.turn_start_t
@@ -158,6 +166,77 @@ class TurnClock:
     def finish(self) -> float:
         self.turn_end_t = self._clock()
         return self.turn_end_t
+
+    @staticmethod
+    def _nonneg_int(value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return 0
+        if not math.isfinite(value):
+            return 0
+        return max(0, int(value))
+
+    def add_usage(self, usage: dict[str, Any] | None, *, model: str | None = None) -> None:
+        """Accumulate token usage from OpenAI-compatible or Gemini usageMetadata dicts."""
+        if not isinstance(usage, dict) or not usage:
+            return
+        p_details_raw = usage.get("prompt_tokens_details")
+        c_details_raw = usage.get("completion_tokens_details")
+        p_details = p_details_raw if isinstance(p_details_raw, dict) else {}
+        c_details = c_details_raw if isinstance(c_details_raw, dict) else {}
+
+        has_openai = any(k in usage for k in ("prompt_tokens", "completion_tokens", "total_tokens")) or (
+            "cached_tokens" in p_details or "reasoning_tokens" in c_details
+        )
+        has_gemini = any(
+            k in usage
+            for k in (
+                "promptTokenCount",
+                "cachedContentTokenCount",
+                "candidatesTokenCount",
+                "thoughtsTokenCount",
+                "totalTokenCount",
+            )
+        )
+        if not (has_openai or has_gemini):
+            return
+
+        prompt = (
+            self._nonneg_int(usage["prompt_tokens"])
+            if "prompt_tokens" in usage
+            else self._nonneg_int(usage.get("promptTokenCount"))
+        )
+        cached = (
+            self._nonneg_int(p_details["cached_tokens"])
+            if "cached_tokens" in p_details
+            else self._nonneg_int(usage.get("cachedContentTokenCount"))
+        )
+        completion = (
+            self._nonneg_int(usage["completion_tokens"])
+            if "completion_tokens" in usage
+            else self._nonneg_int(usage.get("candidatesTokenCount"))
+        )
+        thinking = (
+            self._nonneg_int(c_details["reasoning_tokens"])
+            if "reasoning_tokens" in c_details
+            else self._nonneg_int(usage.get("thoughtsTokenCount"))
+        )
+
+        if "total_tokens" in usage:
+            raw_total = self._nonneg_int(usage.get("total_tokens"))
+        elif "totalTokenCount" in usage:
+            raw_total = self._nonneg_int(usage.get("totalTokenCount"))
+        else:
+            raw_total = 0
+        total = raw_total if raw_total > 0 else (prompt + completion + thinking)
+
+        self.prompt_tokens += prompt
+        self.cached_tokens += cached
+        self.completion_tokens += completion
+        self.thinking_tokens += thinking
+        self.total_tokens += total
+        self.llm_calls += 1
+        if isinstance(model, str) and model.strip():
+            self.model = model.strip()
 
     def record_stage(self, stage: str, duration_ms: float) -> None:
         """Directly record a measured duration in milliseconds for a stage."""
@@ -234,7 +313,15 @@ class TurnClock:
             **self.clocks(),
             "fast_path": self.fast_path,
             "screen_changed": self.screen_changed,
+            "prompt_tokens": self.prompt_tokens,
+            "cached_tokens": self.cached_tokens,
+            "completion_tokens": self.completion_tokens,
+            "thinking_tokens": self.thinking_tokens,
+            "total_tokens": self.total_tokens,
+            "llm_calls": self.llm_calls,
         }
+        if self.model:
+            data["model"] = self.model
         if self.extra:
             data["extra"] = dict(self.extra)
         return data

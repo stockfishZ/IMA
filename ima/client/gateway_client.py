@@ -176,6 +176,7 @@ class GatewayClient:
         self._abort_waiters: set[asyncio.Event] = set()
         self._active_responses: set[httpx.Response] = set()
         self._closing_tasks: set[asyncio.Task[Any]] = set()
+        self._supports_stream_options: bool = True
 
     @property
     def _active_response(self) -> httpx.Response | None:
@@ -449,6 +450,8 @@ class GatewayClient:
             "messages": messages,
             "stream": True,
         }
+        if self._supports_stream_options:
+            body["stream_options"] = {"include_usage": True}
         if tools is not None:
             body["tools"] = tools
         if max_tokens is not None:
@@ -467,8 +470,11 @@ class GatewayClient:
         finish_reason: str | None = None
         usage: dict[str, Any] | None = None
 
+        retried_without_stream_options = False
+        attempt = 0
+
         try:
-            for attempt in range(len(_RETRY_BACKOFFS) + 1):
+            while attempt <= len(_RETRY_BACKOFFS):
                 if cancel_ev.is_set() or self._abort_epoch != start_epoch:
                     yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
                     return
@@ -478,6 +484,7 @@ class GatewayClient:
                 usage = None
                 first_event_seen = False
                 retry_delay: float | None = None
+                retry_without_stream_options = False
 
                 try:
                     async with self._client.stream("POST", url, json=body) as resp:
@@ -533,15 +540,30 @@ class GatewayClient:
                             elif code >= 400:
                                 raw_err = await resp.aread()
                                 detail = _extract_error_detail(raw_err, self._token)
-                                kind = "server" if code >= 500 else "client"
-                                yield {
-                                    "type": "error",
-                                    "kind": kind,
-                                    "status": code,
-                                    "retryable": False,
-                                    "message": f"Gateway returned HTTP {code}: {detail}" if detail else f"Gateway returned HTTP {code}",
-                                }
-                                return
+                                raw_lower = raw_err.decode("utf-8", errors="replace").lower()
+                                mentions_stream_options = "stream_options" in detail.lower() or (
+                                    not raw_err.lstrip().startswith(b"<") and "stream_options" in raw_lower
+                                )
+                                if (
+                                    code == 400
+                                    and not retried_without_stream_options
+                                    and "stream_options" in body
+                                    and mentions_stream_options
+                                ):
+                                    self._supports_stream_options = False
+                                    body.pop("stream_options", None)
+                                    retried_without_stream_options = True
+                                    retry_without_stream_options = True
+                                else:
+                                    kind = "server" if code >= 500 else "client"
+                                    yield {
+                                        "type": "error",
+                                        "kind": kind,
+                                        "status": code,
+                                        "retryable": False,
+                                        "message": f"Gateway returned HTTP {code}: {detail}" if detail else f"Gateway returned HTTP {code}",
+                                    }
+                                    return
                             else:
                                 lines_iter = resp.aiter_lines().__aiter__()
                                 abort_task = asyncio.create_task(cancel_ev.wait())
@@ -609,7 +631,7 @@ class GatewayClient:
                                             }
                                             return
 
-                                        if isinstance(chunk, dict) and chunk.get("usage"):
+                                        if isinstance(chunk, dict) and isinstance(chunk.get("usage"), dict) and chunk["usage"]:
                                             usage = chunk["usage"]
 
                                         choices = chunk.get("choices") if isinstance(chunk, dict) else None
@@ -695,10 +717,16 @@ class GatewayClient:
                     yield {"type": "error", "kind": "unreachable", "retryable": True, "message": self._scrub(f"Transport error: {exc}")}
                     return
 
+                if retry_without_stream_options:
+                    if cancel_ev.is_set() or self._abort_epoch != start_epoch:
+                        yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
+                        return
+                    continue
                 if retry_delay is not None:
                     if await self._sleep_backoff(retry_delay, cancel_ev) and not (
                         cancel_ev.is_set() or self._abort_epoch != start_epoch
                     ):
+                        attempt += 1
                         continue
                     yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
                     return

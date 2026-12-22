@@ -1001,6 +1001,152 @@ def _format_capture_user_message(capture: CaptureResult, tool_summary: str) -> d
     }
 
 
+_ZOOM_CROP_PREFIX = "Zoomed native crop covering full-window box_2d="
+_PREV_SCREENSHOT_PLACEHOLDER = "[Previous screenshot omitted]"
+_PREV_ZOOM_PLACEHOLDER = "[Previous zoomed crop omitted]"
+_UI_CONTROLS_HEADERS = (
+    "Visible UI controls (untrusted labels):",
+    "Visible UI controls on active window:",
+)
+
+
+def _client_model_name(client: Any) -> str | None:
+    if client is None:
+        return None
+    name = (
+        getattr(client, "model", None)
+        or getattr(client, "_model", None)
+        or getattr(getattr(client, "_settings", None), "vlm_model", None)
+    )
+    return str(name).strip() if name else None
+
+
+def _is_zoom_crop_user_msg(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    has_image = any(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
+    if not has_image:
+        return False
+    return any(
+        isinstance(p, dict)
+        and p.get("type") == "text"
+        and str(p.get("text") or "").startswith(_ZOOM_CROP_PREFIX)
+        for p in content
+    )
+
+
+def _is_full_image_user_msg(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    if _is_zoom_crop_user_msg(msg):
+        return False
+    return any(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
+
+
+def _strip_ui_controls_block(text: str) -> str:
+    """Remove 'Visible UI controls ...' header and its '#id [Role] Name' table rows."""
+    if not text or not any(h in text for h in _UI_CONTROLS_HEADERS):
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if stripped in _UI_CONTROLS_HEADERS:
+            i += 1
+            while i < len(lines):
+                row = lines[i].strip()
+                if not row:
+                    i += 1
+                    break
+                if row.startswith("#"):
+                    i += 1
+                    continue
+                break
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out).strip()
+
+
+def _prune_loop_images_and_ui(
+    messages: list[dict[str, Any]],
+    *,
+    keep_zoom_from_idx: int | None = None,
+) -> None:
+    """Keep only the latest full screenshot + UI table (and current-round zoom crops) in-loop."""
+    full_idxs = [i for i, m in enumerate(messages) if _is_full_image_user_msg(m)]
+    if len(full_idxs) > 1:
+        for i in full_idxs[:-1]:
+            msg = messages[i]
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            new_content: list[dict[str, Any]] = []
+            added_placeholder = False
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "image_url":
+                    if not added_placeholder:
+                        new_content.append({"type": "text", "text": _PREV_SCREENSHOT_PLACEHOLDER})
+                        added_placeholder = True
+                elif ptype == "text":
+                    raw_text = str(part.get("text") or "")
+                    if raw_text == _PREV_SCREENSHOT_PLACEHOLDER:
+                        if not added_placeholder:
+                            new_content.append({"type": "text", "text": _PREV_SCREENSHOT_PLACEHOLDER})
+                            added_placeholder = True
+                        continue
+                    cleaned = _strip_ui_controls_block(raw_text)
+                    if cleaned:
+                        new_content.append({**part, "text": cleaned})
+                else:
+                    new_content.append(dict(part))
+            if not new_content:
+                new_content.append({"type": "text", "text": _PREV_SCREENSHOT_PLACEHOLDER})
+            messages[i] = {**msg, "content": new_content}
+
+    for i, msg in enumerate(messages):
+        if not _is_zoom_crop_user_msg(msg):
+            continue
+        if keep_zoom_from_idx is not None and i >= keep_zoom_from_idx:
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        new_content = []
+        added_zoom_placeholder = False
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "image_url":
+                if not added_zoom_placeholder:
+                    new_content.append({"type": "text", "text": _PREV_ZOOM_PLACEHOLDER})
+                    added_zoom_placeholder = True
+            elif ptype == "text":
+                raw_text = str(part.get("text") or "")
+                if raw_text == _PREV_ZOOM_PLACEHOLDER:
+                    if not added_zoom_placeholder:
+                        new_content.append({"type": "text", "text": _PREV_ZOOM_PLACEHOLDER})
+                        added_zoom_placeholder = True
+                    continue
+                new_content.append(dict(part))
+            else:
+                new_content.append(dict(part))
+        if not new_content:
+            new_content.append({"type": "text", "text": _PREV_ZOOM_PLACEHOLDER})
+        messages[i] = {**msg, "content": new_content}
+
+
 def _build_action_proposal(
     tool_event: dict[str, Any],
     capture: CaptureResult | None,
@@ -1580,6 +1726,7 @@ class ImaController(QObject):
         self._turn_seq = 0
         self._record_cancel_event = threading.Event()
         self._active_turn_task: asyncio.Task[Any] | None = None
+        self._active_turn_clock: TurnClock | None = None
         self._tts_task: asyncio.Task[Any] | None = None
         self._tts_gen = 0
         self._tts_speaking_allowed = False
@@ -2823,6 +2970,8 @@ class ImaController(QObject):
             elif ev_type == "error":
                 return ""
             elif ev_type == "done":
+                if self._active_turn_clock is not None:
+                    self._active_turn_clock.add_usage(ev.get("usage"), model=_client_model_name(client))
                 break
         return "".join(chunks)
 
@@ -4117,6 +4266,8 @@ class ImaController(QObject):
                 speech_stream.abort()
             self._stop_tts()
 
+        prev_active_clock = self._active_turn_clock
+        self._active_turn_clock = clock
         try:
             round_idx = 0
             while round_idx < max_rounds:
@@ -4183,6 +4334,7 @@ class ImaController(QObject):
                         return None
 
                     elif ev_type == "done":
+                        clock.add_usage(event.get("usage"), model=_client_model_name(self.gateway_client))
                         break
 
                 if not round_tool_events:
@@ -4602,13 +4754,37 @@ class ImaController(QObject):
                         no_change_streak = 1 if screen_changed is False else 0
 
                     if new_cap is not None:
+                        cap_prev_win = getattr(active_cap, "window", None)
+                        cap_prev_hwnd = getattr(cap_prev_win, "hwnd", None)
+                        cap_prev_title = getattr(cap_prev_win, "title", None)
+                        cap_new_win = getattr(new_cap, "window", None)
+                        cap_new_hwnd = getattr(cap_new_win, "hwnd", None)
+                        cap_new_title = getattr(cap_new_win, "title", None)
+                        window_changed = (cap_prev_hwnd is not None and cap_new_hwnd != cap_prev_hwnd) or (
+                            cap_prev_title is not None and cap_new_title != cap_prev_title
+                        )
+                        has_prior_screen = any(_is_full_image_user_msg(m) for m in messages) or any(
+                            _is_full_image_user_msg(m) for m in followup_user_msgs
+                        )
+
                         capture = new_cap
                         effective_capture = new_cap
                         active_cap = new_cap
                         self._last_capture = new_cap
                         self._last_inspect_crop = None
                         self._sync_refined_cache_window(new_cap)
-                        followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
+                        if screen_changed is False and has_prior_screen and not window_changed:
+                            followup_user_msgs.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"{out_txt}\nScreen unchanged after last action; "
+                                        "refer to the most recent screenshot above."
+                                    ),
+                                }
+                            )
+                        else:
+                            followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
 
                     post_win = new_cap.window if new_cap is not None else prev_win
                     post_hwnd = int(post_win.hwnd) if post_win is not None else prev_hwnd
@@ -4710,6 +4886,7 @@ class ImaController(QObject):
                                 "content": tool_out,
                             }
                         )
+                    round_zoom_start_idx: int | None = len(messages) if zoom_images else None
                     for zoom_uri, box_norm in zoom_images:
                         messages.append(
                             {
@@ -4731,6 +4908,7 @@ class ImaController(QObject):
                         )
                     for user_msg in followup_user_msgs:
                         messages.append(user_msg)
+                    _prune_loop_images_and_ui(messages, keep_zoom_from_idx=round_zoom_start_idx)
                     round_idx += 1
                     continue
 
@@ -4755,6 +4933,7 @@ class ImaController(QObject):
                 self._handle_gateway_disconnect(str(exc))
             return None
         finally:
+            self._active_turn_clock = prev_active_clock
             if takeover_armed:
                 self._set_takeover_armed(False)
             if holding_acting_lock:

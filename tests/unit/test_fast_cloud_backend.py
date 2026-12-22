@@ -807,9 +807,13 @@ async def test_controller_element_id_and_inspect_region_flow(
         assert reply.text == "Highlighted Component (F2)."
         assert len(seen_bodies) == 3
 
-        # System prompt contains the Visible UI controls table
+        # Final user message context contains the Visible UI controls table (not systemInstruction)
         sys_text = seen_bodies[0]["systemInstruction"]["parts"][0]["text"]
-        assert "#24 [Button] Component" in sys_text
+        assert "#24 [Button] Component" not in sys_text
+        r1_user_text = "\n".join(
+            p.get("text", "") for p in seen_bodies[0]["contents"][-1]["parts"] if "text" in p
+        )
+        assert "#24 [Button] Component" in r1_user_text
 
         # Round 2 received both functionResponse and zoomed native crop inlineData
         r2_user_parts = seen_bodies[1]["contents"][-1]["parts"]
