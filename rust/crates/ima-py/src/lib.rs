@@ -1,9 +1,14 @@
-//! PyO3 bridge exposing `ima-core` as `_ima_rust` for IMA v3.
+//! PyO3 bridge exposing `ima-core`, `ima-win32`, and `ima-audio` as `_ima_rust` for IMA v3.
 
+use ima_audio::{recorder as audio_recorder, speech_filter as audio_speech, stt as audio_stt};
 use ima_core::{memory_store, policy_core, privacy_guard, spring_physics, visual_notes};
-use pyo3::exceptions::PyRuntimeError;
+use ima_win32::{
+    acting_lock as win_lock, change_gate as win_gate, input_win32 as win_input,
+    takeover as win_takeover,
+};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 
 // ------------------------------------------------------------ spring_physics ---
 
@@ -346,8 +351,227 @@ impl PyMemoryStore {
     }
 }
 
+// ------------------------------------------------------------ ima-win32 ---
+
+#[pyclass(name = "ActingLock")]
+struct PyActingLock {
+    inner: win_lock::ActingLock,
+}
+
+#[pymethods]
+impl PyActingLock {
+    #[new]
+    fn new(path: String) -> Self {
+        Self {
+            inner: win_lock::ActingLock::new(path),
+        }
+    }
+
+    #[getter]
+    fn is_held(&self) -> bool {
+        self.inner.is_held()
+    }
+
+    fn acquire(&self) -> bool {
+        self.inner.acquire()
+    }
+
+    fn release(&self) {
+        self.inner.release();
+    }
+}
+
+#[pyclass(name = "TakeoverDetector")]
+struct PyTakeoverDetector {
+    inner: win_takeover::TakeoverDetector,
+}
+
+#[pymethods]
+impl PyTakeoverDetector {
+    #[new]
+    #[pyo3(signature = (*, esc_window_s=1.0, motion_events=3, motion_window_s=0.25, motion_jitter_px=3, ignore_modifier_keys=false, armed=true))]
+    fn new(
+        esc_window_s: f64,
+        motion_events: usize,
+        motion_window_s: f64,
+        motion_jitter_px: i64,
+        ignore_modifier_keys: bool,
+        armed: bool,
+    ) -> Self {
+        Self {
+            inner: win_takeover::TakeoverDetector::new(
+                esc_window_s,
+                motion_events,
+                motion_window_s,
+                motion_jitter_px,
+                ignore_modifier_keys,
+                armed,
+            ),
+        }
+    }
+
+    #[getter]
+    fn armed(&self) -> bool {
+        self.inner.armed()
+    }
+
+    fn reset(&self) {
+        self.inner.reset();
+    }
+
+    fn set_armed(&self, armed: bool) {
+        self.inner.set_armed(armed);
+    }
+
+    #[pyo3(signature = (vk, *, is_down, extra_info=0, now=None))]
+    fn on_key_event(
+        &self,
+        vk: u32,
+        is_down: bool,
+        extra_info: u64,
+        now: Option<f64>,
+    ) -> Option<&'static str> {
+        self.inner.on_key_event(vk, is_down, extra_info, now)
+    }
+
+    #[pyo3(signature = (x, y, *, extra_info=0, now=None))]
+    fn on_mouse_move(
+        &self,
+        x: i64,
+        y: i64,
+        extra_info: u64,
+        now: Option<f64>,
+    ) -> Option<&'static str> {
+        self.inner.on_mouse_move(x, y, extra_info, now)
+    }
+
+    #[pyo3(signature = (*, extra_info=0))]
+    fn on_mouse_button(&self, extra_info: u64) -> Option<&'static str> {
+        self.inner.on_mouse_button(extra_info)
+    }
+}
+
+#[pyfunction]
+fn normalize_virtual_desktop(x: i64, y: i64, vx: i64, vy: i64, vw: i64, vh: i64) -> (i64, i64) {
+    win_input::normalize_virtual_desktop(x, y, vx, vy, vw, vh)
+}
+
+#[pyfunction]
+fn parse_hotkey_spec_str(spec: &str) -> PyResult<Vec<(u32, bool)>> {
+    win_input::parse_hotkey_spec_str(spec).map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+fn parse_hotkey_tokens(parts: Vec<String>) -> PyResult<Vec<(u32, bool)>> {
+    win_input::parse_hotkey_tokens(&parts).map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+fn utf16_key_units(text: &str) -> Vec<(String, Option<u32>)> {
+    win_input::utf16_key_units(text)
+}
+
+#[pyfunction]
+fn format_vk_label(vk: u32) -> String {
+    win_input::format_vk_label(vk)
+}
+
+#[pyfunction]
+#[pyo3(signature = (prev, curr))]
+fn diff_score_gray(prev: Option<&[u8]>, curr: &[u8]) -> f64 {
+    win_gate::diff_score_gray(prev, curr)
+}
+
+#[pyclass(name = "GrayChangeGate")]
+struct PyGrayChangeGate {
+    inner: std::sync::Mutex<win_gate::ChangeGate>,
+}
+
+#[pymethods]
+impl PyGrayChangeGate {
+    #[new]
+    #[pyo3(signature = (threshold=1.5, heartbeat_s=Some(2.0)))]
+    fn new(threshold: f64, heartbeat_s: Option<f64>) -> Self {
+        Self {
+            inner: std::sync::Mutex::new(win_gate::ChangeGate::new(threshold, heartbeat_s)),
+        }
+    }
+
+    fn reset(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    }
+
+    fn check_gray(&self, thumb: &[u8], now_s: f64) -> (bool, f64) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .check_gray(thumb, now_s)
+    }
+}
+
+// ------------------------------------------------------------ ima-audio ---
+
+#[pyfunction]
+#[pyo3(signature = (pcm, sample_rate=16000, channels=1))]
+fn pcm16_to_wav<'py>(
+    py: Python<'py>,
+    pcm: &[u8],
+    sample_rate: u32,
+    channels: u16,
+) -> Bound<'py, PyBytes> {
+    PyBytes::new(py, &audio_recorder::pcm16_to_wav(pcm, sample_rate, channels))
+}
+
+#[pyfunction]
+fn rms_level_i16(samples: Vec<i16>) -> f64 {
+    audio_recorder::rms_level(&samples)
+}
+
+#[pyfunction]
+fn rms_dbfs_i16(samples: Vec<i16>) -> f64 {
+    audio_recorder::rms_dbfs(&samples)
+}
+
+#[pyfunction]
+#[pyo3(signature = (samples, target_peak=0.85, max_gain=12.0, min_peak=0.0015))]
+fn normalize_pcm16_i16(
+    samples: Vec<i16>,
+    target_peak: f32,
+    max_gain: f32,
+    min_peak: f32,
+) -> Vec<i16> {
+    audio_recorder::normalize_pcm16(&samples, target_peak, max_gain, min_peak)
+}
+
+#[pyfunction]
+fn clean_whisper_text(text: &str) -> String {
+    audio_stt::clean_whisper_text(text)
+}
+
+#[pyfunction]
+#[pyo3(signature = (wav_bytes, target_sr=16000))]
+fn decode_wav_to_float32(wav_bytes: &[u8], target_sr: u32) -> PyResult<(Vec<f32>, u32)> {
+    audio_stt::decode_wav_to_float32(wav_bytes, target_sr).map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+fn filter_for_speech_core(text: &str) -> String {
+    audio_speech::filter_for_speech_core(text)
+}
+
+#[pyfunction]
+fn strip_fenced_blocks(text: &str) -> String {
+    audio_speech::strip_fenced_blocks(text)
+}
+
+#[pyfunction]
+fn is_safe_split_prefix(prefix: &str) -> bool {
+    audio_speech::is_safe_split_prefix(prefix)
+}
+
 #[pymodule]
 fn _ima_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    // ima-core
     m.add_class::<PySpring1D>()?;
     m.add_function(wrap_pyfunction!(project_momentum, m)?)?;
     m.add_function(wrap_pyfunction!(rubberband, m)?)?;
@@ -372,5 +596,28 @@ fn _ima_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<PyMemoryStore>()?;
     m.add_function(wrap_pyfunction!(build_fts_query, m)?)?;
+
+    // ima-win32
+    m.add("IMA_EVENT_TAG", win_input::IMA_EVENT_TAG)?;
+    m.add_class::<PyActingLock>()?;
+    m.add_class::<PyTakeoverDetector>()?;
+    m.add_class::<PyGrayChangeGate>()?;
+    m.add_function(wrap_pyfunction!(normalize_virtual_desktop, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_hotkey_spec_str, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_hotkey_tokens, m)?)?;
+    m.add_function(wrap_pyfunction!(utf16_key_units, m)?)?;
+    m.add_function(wrap_pyfunction!(format_vk_label, m)?)?;
+    m.add_function(wrap_pyfunction!(diff_score_gray, m)?)?;
+
+    // ima-audio
+    m.add_function(wrap_pyfunction!(pcm16_to_wav, m)?)?;
+    m.add_function(wrap_pyfunction!(rms_level_i16, m)?)?;
+    m.add_function(wrap_pyfunction!(rms_dbfs_i16, m)?)?;
+    m.add_function(wrap_pyfunction!(normalize_pcm16_i16, m)?)?;
+    m.add_function(wrap_pyfunction!(clean_whisper_text, m)?)?;
+    m.add_function(wrap_pyfunction!(decode_wav_to_float32, m)?)?;
+    m.add_function(wrap_pyfunction!(filter_for_speech_core, m)?)?;
+    m.add_function(wrap_pyfunction!(strip_fenced_blocks, m)?)?;
+    m.add_function(wrap_pyfunction!(is_safe_split_prefix, m)?)?;
     Ok(())
 }

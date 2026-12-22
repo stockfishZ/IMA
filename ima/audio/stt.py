@@ -18,6 +18,8 @@ from typing import Callable
 
 import numpy as np
 
+from ima.rust_bridge import rust_module
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_STT_MODELS_DIR = Path("data/models/stt")
@@ -104,6 +106,10 @@ def decode_wav_to_float32(wav_bytes: bytes, target_sr: int = 16000) -> tuple[np.
     """Decode WAV bytes (mono or stereo, 16-bit PCM) into contiguous float32 in [-1, 1]."""
     if not wav_bytes:
         return np.zeros(0, dtype=np.float32), target_sr
+    rs = rust_module()
+    if rs is not None:
+        arr, sr = rs.decode_wav_to_float32(bytes(wav_bytes), int(target_sr))
+        return np.asarray(arr, dtype=np.float32), sr
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
         channels = wf.getnchannels()
         sampwidth = wf.getsampwidth()
@@ -138,6 +144,9 @@ def decode_wav_to_float32(wav_bytes: bytes, target_sr: int = 16000) -> tuple[np.
 
 def clean_whisper_text(text: str) -> str:
     """Strip whitespace and reject empty/blank-audio hallucination tokens."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.clean_whisper_text(text or "")
     cleaned = (text or "").strip()
     if not cleaned:
         return ""

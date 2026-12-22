@@ -9,5 +9,7 @@ name = "_ima_rust"
 crate-type = ["cdylib"]
 
 [dependencies]
+ima-audio = { path = "../ima-audio" }
 ima-core = { path = "../ima-core" }
+ima-win32 = { path = "../ima-win32" }
 pyo3 = { version = "0.23", features = ["extension-module"] }

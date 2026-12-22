@@ -1,26 +1,26 @@
 # IMA
 
 Windows 11 screen-aware voice AI companion (`PySide6` + `qasync`, optional FastAPI Colab gateway).
-**Dedicated ground-truth branch:** `v3` (tracking `origin/v3`). Test commands: `pytest`, `cargo test` (in `rust/`).
+**Dedicated ground-truth branch:** `main` (tracking `origin/main`, promoted from `v3`). Test commands: `pytest`, `cargo test -p ima-core -p ima-win32 -p ima-audio` (in `rust/`).
 
 ## 1. Pre-flight check (mandatory before reading or editing)
 
 1. Run `git branch --show-current; git rev-parse --short HEAD` (and `git fetch origin` when network is available).
-2. Confirm you are on `v3` (or a branch explicitly forked from the latest `origin/v3`).
-3. If on any other branch (e.g. `main` / `v1.1.0` / `v2.1` / `v2.1.1`) or behind `origin/v3`, **STOP and tell the user** before reading code or editing. Do not work against older branches unless explicitly asked.
+2. Confirm you are on `main` (or a branch explicitly forked from the latest `origin/main`).
+3. If on any other branch (e.g. legacy `v2` / `v2.1` / `v2.1.1`) or behind `origin/main`, **STOP and tell the user** before reading code or editing. Do not work against older branches unless explicitly asked.
 
 ## 2. Where things live
 
 | Path | Universe | Role |
 |---|---|---|
 | `ima/` | live | Desktop app (`actions`, `audio`, `client`, `controller`, `memory`, `security`, `telemetry`, `ui`, `vision`, `formatting.py`, `rust_bridge.py`) |
-| `rust/` | live | Native Rust background engine workspace (`crates/ima-core`, `crates/ima-py` → `_ima_rust`) |
+| `rust/` | live | Native Rust background engine (`ima-core`, `ima-win32`, `ima-audio`, `ima-py` → `_ima_rust`) |
 | `colab/` | live | Standalone FastAPI GPU gateway (`gateway_server.py`, notebook, `test_gateway.py`) |
 | `tests/` | live | `unit/` + `ui/` test suites (`conftest.py`) |
 | `map/` | live | Citation-only system map & binding architecture guide |
 | `design/assets/` | live | Icons, wallpaper, mascot & cursor SVGs |
 | `README.md` | live | User quickstart (see [map/CONTEXT.md](map/CONTEXT.md)) |
-| `CHANGELOG.md` | live | Release notes through `2.1.1` |
+| `CHANGELOG.md` | live | Release notes through `3.0.0` |
 | `PSD.md` | leftover | Historical v1.0 spec with inline v2.0/v2.1 notes; code wins |
 | `docs/plans/` | ghost | Historical v1 plan & Rust blueprint; do not implement against |
 

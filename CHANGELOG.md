@@ -2,6 +2,23 @@
 
 All notable changes to **IMA** are documented in this file.
 
+## [3.0.0] - 2026-12-22
+
+Branch: `main` (promoted from `v3`) · Tag: `v3.0.0` · Rust tests: `22 passed` (`ima-core` 12, `ima-win32` 5, `ima-audio` 5) · Python tests: `734 passed, 1 skipped` (`USING_RUST = True`)
+
+### Added
+- **Rust Background Engine Workspace (`rust/` → `_ima_rust` via PyO3 + `maturin`):**
+  - **Wave 1 (`ima-core`):** `spring_physics.rs`, `privacy_guard.rs` (NFKC + `Cf`/`Cc`/`Cs` strip + full Unicode casefold), `visual_notes.rs`, `policy_core.rs` (`fancy-regex` Tier-3 denylist + de-obfuscation), and `memory_store.rs` (bundled SQLite + WAL + FTS5).
+  - **Wave 2 (`ima-win32`):** `acting_lock.rs` (Win32 `LockFileEx`/`UnlockFileEx`), `takeover.rs` (`TakeoverDetector` state machine), `input_win32.rs` (`normalize_virtual_desktop`, `parse_hotkey_spec`, `utf16_key_units`, compile-time 40-byte `INPUT` check), and `change_gate.rs` (grayscale MAD + heartbeat).
+  - **Wave 3 (`ima-audio`):** `recorder.rs` (`pcm16_to_wav`, `rms_level`, `rms_dbfs`, `normalize_pcm16`), `stt.rs` (`clean_whisper_text`, `decode_wav_to_float32` mono/stereo/resampling), and `speech_filter.rs` (`filter_for_speech_core` with exact HTML tag allowlist + `is_safe_split_prefix`).
+- **Safe Python Bridge & Parity Tests:** Added `ima/rust_bridge.py` (`IMA_DISABLE_RUST=1` kill switch + instant pure-Python fallback) and `tests/unit/test_rust_wave1_parity.py` + `tests/unit/test_rust_wave2_3_parity.py`.
+
+### Changed
+- **Live Strangler-Fig Wiring:** Wired `_ima_rust` into `ima/vision/privacy_guard.py`, `ima/ui/spring_physics.py`, `ima/memory/visual_notes.py`, `ima/actions/policy.py`, `ima/actions/acting_lock.py`, `ima/actions/takeover.py`, `ima/actions/input_win32.py`, `ima/audio/recorder.py`, `ima/audio/stt.py`, and `ima/audio/speech_filter.py`.
+- **Promoted `v3` to `main`:** Fast-forwarded `main` from historical `v1.1.0` (`706cd17`) to `v3.0.0` (preserving `v1.1.0` via its existing tag). Updated `AGENTS.md` and `map/` to track `main`.
+
+---
+
 ## [2.1.1] - 2026-12-22
 
 Branch: `v2.1.1` · Tests: `721 passed, 1 skipped` (723 total; 1 pre-existing Windows timer jitter: `test_controller_offline_control_dispatch_fast_path` `7.78 ms` / `5.30 ms` vs `5.0 ms` budget)

@@ -307,8 +307,13 @@ class SendInputError(RuntimeError):
         super().__init__(message)
 
 
+from ima.rust_bridge import rust_module
+
 def normalize_virtual_desktop(x: int, y: int, vx: int, vy: int, vw: int, vh: int) -> tuple[int, int]:
     """Map physical virtual-screen coordinates (including negative origins) to 0..65535."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.normalize_virtual_desktop(int(x), int(y), int(vx), int(vy), int(vw), int(vh))
     nx = round((x - vx) * 65535 / max(1, vw - 1))
     ny = round((y - vy) * 65535 / max(1, vh - 1))
     return (max(0, min(65535, int(nx))), max(0, min(65535, int(ny))))
@@ -357,6 +362,13 @@ def parse_hotkey_spec(spec: str | Sequence[str]) -> list[tuple[int, bool]]:
 
     Raises ``ValueError`` if empty or if any key token is unknown.
     """
+    rs = rust_module()
+    if rs is not None:
+        if isinstance(spec, str):
+            return rs.parse_hotkey_spec_str(spec)
+        if isinstance(spec, Sequence):
+            return rs.parse_hotkey_tokens([str(item) for item in spec])
+        raise ValueError(f"Unsupported hotkey spec type: {type(spec).__name__}")
     if isinstance(spec, str):
         tokens = _split_hotkey_string(spec)
     elif isinstance(spec, Sequence):
@@ -388,6 +400,9 @@ def utf16_key_units(text: str) -> list[tuple[str, int | None]]:
     - Non-BMP characters (e.g. emoji) remain intact as ``(char, None)`` so the
       caller emits their UTF-16LE surrogate pair together in one ``SendInput`` call.
     """
+    rs = rust_module()
+    if rs is not None:
+        return rs.utf16_key_units(text)
     units: list[tuple[str, int | None]] = []
     i = 0
     n = len(text)

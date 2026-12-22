@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from ima.formatting import convert_math_for_speech
+from ima.rust_bridge import rust_module
 
 _FENCE_OPEN = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
 _SPICE_DIRECTIVE = re.compile(
@@ -88,6 +89,9 @@ def filter_for_speech(markdown_text: str) -> str:
     # Convert LaTeX math spans (including multi-line display math) before line stripping;
     # inline code spans stay untouched inside convert_math_for_speech.
     math_converted = convert_math_for_speech("\n".join(lines))
+    rs = rust_module()
+    if rs is not None:
+        return rs.filter_for_speech_core(math_converted)
     # Preserve escaped \$ as literal '$' without letting stray-opener cleanup drop it.
     math_converted = _ESCAPED_DOLLAR.sub(_ESCAPED_DOLLAR_SENTINEL, math_converted)
     lines = math_converted.split("\n")
@@ -218,6 +222,9 @@ _ABBREV_BEFORE_DOT = re.compile(r"([A-Za-z.]+)\.$")
 
 def _is_safe_split_prefix(prefix: str) -> bool:
     """Return True if ``prefix`` does not leave unclosed inline Markdown, math, or URLs."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.is_safe_split_prefix(prefix)
     in_code = False
     code_tick_len = 0
     in_math: str | None = None

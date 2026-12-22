@@ -14,6 +14,8 @@ from typing import Callable, Iterator
 
 import numpy as np
 
+from ima.rust_bridge import rust_module
+
 log = logging.getLogger(__name__)
 
 DEFAULT_SAMPLE_RATE = 16000
@@ -23,6 +25,9 @@ FrameSource = Callable[[int, "threading.Event | None"], Iterator[np.ndarray]]
 
 def pcm16_to_wav(pcm: bytes, sample_rate: int = DEFAULT_SAMPLE_RATE, channels: int = 1) -> bytes:
     """Wrap raw little-endian int16 PCM in a canonical RIFF/WAVE container."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.pcm16_to_wav(pcm, int(sample_rate), int(channels))
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
         wf.setnchannels(channels)
@@ -36,12 +41,20 @@ def rms_level(frame: np.ndarray) -> float:
     """Root-mean-square energy of an int16 frame, normalised to 0.0-1.0."""
     if frame.size == 0:
         return 0.0
+    rs = rust_module()
+    if rs is not None:
+        return rs.rms_level_i16(np.ascontiguousarray(frame, dtype=np.int16).ravel().tolist())
     samples = frame.astype(np.float64) / 32768.0
     return float(np.sqrt(np.mean(samples * samples)))
 
 
 def rms_dbfs(frame: np.ndarray) -> float:
     """Root-mean-square energy of an int16 frame in dBFS (-120.0 floor)."""
+    rs = rust_module()
+    if rs is not None:
+        if frame.size == 0:
+            return -120.0
+        return rs.rms_dbfs_i16(np.ascontiguousarray(frame, dtype=np.int16).ravel().tolist())
     level = rms_level(frame)
     if level <= 0.0:
         return -120.0
@@ -95,6 +108,15 @@ def normalize_pcm16(
     """Apply bounded peak normalization so quiet laptop microphones transcribe cleanly."""
     if samples.size == 0:
         return samples
+    rs = rust_module()
+    if rs is not None:
+        out = rs.normalize_pcm16_i16(
+            np.ascontiguousarray(samples, dtype=np.int16).ravel().tolist(),
+            float(target_peak),
+            float(max_gain),
+            float(min_peak),
+        )
+        return np.asarray(out, dtype=np.int16).reshape(samples.shape)
     arr = samples.astype(np.float32) / 32768.0
     peak = float(np.max(np.abs(arr)))
     if peak < min_peak or peak >= target_peak:

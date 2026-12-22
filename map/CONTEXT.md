@@ -1,6 +1,6 @@
 # How to Walk & Maintain This Map
 
-**Ground-truth branch:** `v3` (`origin/v3`).
+**Ground-truth branch:** `main` (`origin/main`, promoted from `v3.0.0`).
 
 ## Universe tags
 

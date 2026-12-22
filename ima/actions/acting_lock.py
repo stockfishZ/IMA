@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from types import TracebackType
 
+from ima.rust_bridge import rust_module
+
 if sys.platform == "win32":
     import msvcrt
 else:
@@ -28,6 +30,8 @@ class ActingLock:
 
     def __init__(self, path: Path | str) -> None:
         self._path = Path(path)
+        rs = rust_module()
+        self._rs = rs.ActingLock(str(self._path)) if rs is not None else None
         self._fd: int | None = None
         self._guard = threading.Lock()
 
@@ -37,11 +41,15 @@ class ActingLock:
 
     @property
     def is_held(self) -> bool:
+        if self._rs is not None:
+            return self._rs.is_held
         with self._guard:
             return self._fd is not None
 
     def acquire(self) -> bool:
         """Attempt to acquire the lock without blocking. Returns ``True`` if held."""
+        if self._rs is not None:
+            return self._rs.acquire()
         with self._guard:
             if self._fd is not None:
                 return True
@@ -84,6 +92,9 @@ class ActingLock:
 
     def release(self) -> None:
         """Release the lock if held (idempotent)."""
+        if self._rs is not None:
+            self._rs.release()
+            return
         with self._guard:
             fd = self._fd
             self._fd = None

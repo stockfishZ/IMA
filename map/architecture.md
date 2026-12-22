@@ -1,6 +1,6 @@
 # IMA Architecture Guide (`v3`)
 
-Rules for where new code goes and how modules stay small, readable, and cycle-free. Every agent adding or refactoring code on `v3` MUST follow this structure.
+Rules for where new code goes and how modules stay small, readable, and cycle-free. Every agent adding or refactoring code on `main` (`v3.x`) MUST follow this structure.
 
 ## 1. Layering & Dependency Direction
 
@@ -13,7 +13,7 @@ Subsystems:       ima/audio/, ima/client/, ima/vision/, ima/actions/
 UI layer:         ima/ui/  (may import vision/actions/models/config; NOTHING imports from ima/ui/ except ima/main.py & ima/controller/)
 Orchestration:    ima/controller/  (mixins & pure helpers composed by ImaController)
 Entry facade:     ima/main.py  (wires ImaController, Qt lifecycle, entrypoint, re-exports for tests)
-Rust engine:      rust/crates/ima-core/ (pure Rust), rust/crates/ima-py/ (PyO3 `_ima_rust`), loaded via ima/rust_bridge.py
+Rust engine:      rust/crates/{ima-core,ima-win32,ima-audio}/ (pure/OS Rust), rust/crates/ima-py/ (PyO3 `_ima_rust`), loaded via ima/rust_bridge.py
 Remote server:    colab/  (standalone FastAPI gateway; HTTP/SSE boundary only)
 ```
 

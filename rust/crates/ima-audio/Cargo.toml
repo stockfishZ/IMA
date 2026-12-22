@@ -1,0 +1,9 @@
+[package]
+name = "ima-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fancy-regex = "0.14"
+regex = "1"

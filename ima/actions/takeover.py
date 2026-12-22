@@ -20,6 +20,8 @@ from collections.abc import Callable
 from ctypes import wintypes
 from typing import Any
 
+from ima.rust_bridge import rust_module
+
 from ima.actions.input_win32 import (
     IMA_EVENT_TAG,
     VK_CONTROL,
@@ -97,6 +99,19 @@ class TakeoverDetector:
         self._motion_jitter_px = max(0, int(motion_jitter_px))
         self._ignore_modifier_keys = bool(ignore_modifier_keys)
         self._armed = bool(armed)
+        rs = rust_module()
+        self._rs = (
+            rs.TakeoverDetector(
+                esc_window_s=self._esc_window_s,
+                motion_events=self._motion_events,
+                motion_window_s=self._motion_window_s,
+                motion_jitter_px=self._motion_jitter_px,
+                ignore_modifier_keys=self._ignore_modifier_keys,
+                armed=self._armed,
+            )
+            if rs is not None
+            else None
+        )
         self._lock = threading.Lock()
         self._esc_down = False
         self._esc_times: deque[float] = deque()
@@ -106,11 +121,16 @@ class TakeoverDetector:
 
     @property
     def armed(self) -> bool:
+        if self._rs is not None:
+            return self._rs.armed
         with self._lock:
             return self._armed
 
     def reset(self) -> None:
         """Clear all transient key, Esc, and mouse-motion tracking state."""
+        if self._rs is not None:
+            self._rs.reset()
+            return
         with self._lock:
             self._esc_down = False
             self._esc_times.clear()
@@ -120,6 +140,9 @@ class TakeoverDetector:
 
     def set_armed(self, armed: bool) -> None:
         """Enable or disable detection, clearing transient state on change or disarm."""
+        if self._rs is not None:
+            self._rs.set_armed(bool(armed))
+            return
         new_armed = bool(armed)
         with self._lock:
             changed = new_armed != self._armed
@@ -145,6 +168,8 @@ class TakeoverDetector:
         """
         if int(extra_info) == IMA_EVENT_TAG:
             return None
+        if self._rs is not None:
+            return self._rs.on_key_event(int(vk), is_down=bool(is_down), extra_info=int(extra_info), now=now)
         ts = time.monotonic() if now is None else float(now)
         vk_int = int(vk)
         with self._lock:
@@ -193,6 +218,8 @@ class TakeoverDetector:
         """
         if int(extra_info) == IMA_EVENT_TAG:
             return None
+        if self._rs is not None:
+            return self._rs.on_mouse_move(int(x), int(y), extra_info=int(extra_info), now=now)
         ts = time.monotonic() if now is None else float(now)
         px = int(x)
         py = int(y)
@@ -224,6 +251,8 @@ class TakeoverDetector:
         del now
         if int(extra_info) == IMA_EVENT_TAG:
             return None
+        if self._rs is not None:
+            return self._rs.on_mouse_button(extra_info=int(extra_info))
         with self._lock:
             if not self._armed:
                 return None
