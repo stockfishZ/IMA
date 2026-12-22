@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 
+from ima.rust_bridge import rust_module
+
 
 @dataclass(slots=True)
 class Spring1D:
@@ -118,6 +120,9 @@ class Spring2D:
 
 def project_momentum(velocity: float, deceleration_rate: float = 0.998) -> float:
     """Apple WWDC 2018 exponential deceleration projection in pixels."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.project_momentum(velocity, deceleration_rate)
     if deceleration_rate >= 1.0:
         return 0.0
     return (velocity / 1000.0) * deceleration_rate / (1.0 - deceleration_rate)
@@ -125,6 +130,9 @@ def project_momentum(velocity: float, deceleration_rate: float = 0.998) -> float
 
 def rubberband(overshoot: float, dim: float, constant: float = 0.55) -> float:
     """Progressive non-linear boundary resistance when dragging past screen edges."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.rubberband(overshoot, dim, constant)
     if dim <= 0.0 or overshoot == 0.0:
         return 0.0
     return (overshoot * dim * constant) / (dim + constant * abs(overshoot))
@@ -138,6 +146,9 @@ def clamp_to_work_area(
     margin: float = 16.0,
 ) -> tuple[float, float]:
     """Clamp orb origin strictly inside work_area (left, top, right, bottom) above taskbar."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.clamp_to_work_area(x, y, orb_size, work_area, margin)
     left, top, right, bottom = work_area
     min_x = left + margin
     max_x = max(min_x, right - orb_size - margin)
@@ -161,6 +172,11 @@ def snap_with_momentum(
     flick_threshold: float = 160.0,
 ) -> tuple[float, float, float]:
     """Project release momentum, snap to nearest safe horizontal edge, and pick damping."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.snap_with_momentum(
+            x, y, vx, vy, orb_size, work_area, margin, deceleration_rate, flick_threshold
+        )
     left, top, right, bottom = work_area
     min_x = left + margin
     max_x = max(min_x, right - orb_size - margin)

@@ -27,6 +27,7 @@ from ima.models import (
 )
 from ima.vision.guide_grammar import asks_for_secret, parse_annotations
 from ima.vision.privacy_guard import PrivacyGuard
+from ima.rust_bridge import rust_module
 
 MAX_PAYLOAD_CHARS = 65_536
 
@@ -48,6 +49,9 @@ _AUTO_OPEN_DISALLOWED_CHARS = frozenset("/\\:\"'%*?")
 
 def _is_safe_auto_open_app(raw_app: str) -> bool:
     """Return True iff ``raw_app`` is a bare allowlisted app name (optional ``.exe``)."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.policy_is_safe_auto_open_app(raw_app or "")
     s = (raw_app or "").strip()
     if not s:
         return False
@@ -178,6 +182,9 @@ _SHELL_WRAPPER = re.compile(
 
 def _deobfuscate(cmd: str) -> str:
     """Strip common shell obfuscation (backticks, cmd carets, mid-word quotes) for matching."""
+    rs = rust_module()
+    if rs is not None:
+        return rs.policy_deobfuscate(cmd or "")
     text = (cmd or "").strip()
     text = text.replace('""', "").replace("''", "")
     # Collapse inline quote-splitting like r"e"g or r'e'g inside tokens
@@ -482,6 +489,9 @@ def _parse_gui_payload(payload: str) -> dict[str, Any]:
 def _is_admin_console_exe(process_name: str | None) -> bool:
     if not process_name:
         return False
+    rs = rust_module()
+    if rs is not None:
+        return rs.policy_is_admin_console_exe(process_name)
     base = ntpath.basename(process_name.replace("/", "\\")).strip().lower()
     if not base:
         return False

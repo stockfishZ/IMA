@@ -13,3 +13,5 @@ dist/
 build/
 *.egg-info/
 .ruff_cache/
+rust/target/
+*.pyd

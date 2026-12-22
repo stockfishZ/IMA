@@ -8,6 +8,7 @@ import time
 import uuid
 
 from ima.models import VisualNote
+from ima.rust_bridge import rust_module
 
 SUMMARY_TOKEN_BUDGET = 60
 MAX_ENTITIES = 12
@@ -24,10 +25,16 @@ class VisualNoteCompressor:
     @staticmethod
     def estimate_tokens(text: str) -> int:
         """Cheap token estimate (~4 chars/token) used for budgeting without a tokenizer dependency."""
+        rs = rust_module()
+        if rs is not None:
+            return rs.estimate_tokens(text or "")
         return math.ceil(len(text) / 4) if text else 0
 
     def extract_entities(self, text: str) -> dict[str, str]:
         """Pull component values (``R2=10k``) and part numbers (``LM2596``) out of free text."""
+        rs = rust_module()
+        if rs is not None:
+            return rs.extract_entities(text or "")
         entities: dict[str, str] = {}
         for key, value in _REFDES.findall(text or ""):
             value = value.strip()
@@ -44,6 +51,9 @@ class VisualNoteCompressor:
 
     def summarize(self, text: str, app_name: str = "", window_title: str = "") -> str:
         """Condense ``text`` to <= 60 estimated tokens, collapsing code fences and whitespace."""
+        rs = rust_module()
+        if rs is not None:
+            return rs.summarize_note(text or "")
         body = _FENCE.sub(" ", text or "")
         body = re.sub(r"[#*_>`|]+", " ", body)
         body = re.sub(r"\s+", " ", body).strip()

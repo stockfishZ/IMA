@@ -1,0 +1,13 @@
+[package]
+name = "ima-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "_ima_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+ima-core = { path = "../ima-core" }
+pyo3 = { version = "0.23", features = ["extension-module"] }
