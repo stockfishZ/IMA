@@ -754,13 +754,18 @@ class HudWindow(QWidget):
         self._stack.addWidget(self._qa_page)
 
         # Page 1: Skydive Dynamic-Island Listening / Thinking Pill
+        # Two-row layout: compact status header + full-width wrapped live transcript below
         self._listen_page = QWidget(self)
-        listen_layout = QHBoxLayout(self._listen_page)
-        listen_layout.setContentsMargins(2, 0, 2, 0)
-        listen_layout.setSpacing(9)
+        listen_outer = QVBoxLayout(self._listen_page)
+        listen_outer.setContentsMargins(4, 2, 4, 2)
+        listen_outer.setSpacing(6)
+
+        listen_header = QHBoxLayout()
+        listen_header.setContentsMargins(0, 0, 0, 0)
+        listen_header.setSpacing(9)
 
         self._rec_dot = _PulseDot(self._listen_page, reduced_motion=self._reduced_motion)
-        listen_layout.addWidget(self._rec_dot, 0, Qt.AlignmentFlag.AlignVCenter)
+        listen_header.addWidget(self._rec_dot, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.status_badge = QLabel("Listening", self._listen_page)
         self.status_badge.setTextFormat(Qt.TextFormat.PlainText)
@@ -768,16 +773,12 @@ class HudWindow(QWidget):
         self.status_badge.setFixedHeight(22)
         self.status_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.status_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        listen_layout.addWidget(self.status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
+        listen_header.addWidget(self.status_badge, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._live_waveform = _LiveWaveform(self._listen_page, reduced_motion=self._reduced_motion)
-        listen_layout.addWidget(self._live_waveform, 0, Qt.AlignmentFlag.AlignVCenter)
+        listen_header.addWidget(self._live_waveform, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self.transcript_label = QLabel("Speak now…", self._listen_page)
-        self.transcript_label.setTextFormat(Qt.TextFormat.PlainText)
-        self.transcript_label.setWordWrap(True)
-        self.transcript_label.setFont(answer_font)
-        listen_layout.addWidget(self.transcript_label, 1, Qt.AlignmentFlag.AlignVCenter)
+        listen_header.addStretch(1)
 
         self.pill_mic_btn = QPushButton(self._listen_page)
         self.pill_mic_btn.setFixedSize(28, 28)
@@ -786,7 +787,7 @@ class HudWindow(QWidget):
         self.pill_mic_btn.setAccessibleName("Toggle continuous microphone")
         self.pill_mic_btn.setVisible(False)
         self.pill_mic_btn.clicked.connect(self.live_mic_toggled.emit)
-        listen_layout.addWidget(self.pill_mic_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        listen_header.addWidget(self.pill_mic_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.switch_to_chat_btn = QPushButton(self._listen_page)
         self.switch_to_chat_btn.setFixedSize(28, 28)
@@ -794,7 +795,19 @@ class HudWindow(QWidget):
         self.switch_to_chat_btn.setToolTip("Type a message instead")
         self.switch_to_chat_btn.setAccessibleName("Type a message instead")
         self.switch_to_chat_btn.clicked.connect(self.chat_requested.emit)
-        listen_layout.addWidget(self.switch_to_chat_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        listen_header.addWidget(self.switch_to_chat_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+        listen_outer.addLayout(listen_header)
+
+        self.transcript_label = QLabel("Speak now…", self._listen_page)
+        self.transcript_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.transcript_label.setWordWrap(True)
+        self.transcript_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.transcript_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+        self.transcript_label.setFont(answer_font)
+        listen_outer.addWidget(self.transcript_label)
         self._stack.addWidget(self._listen_page)
 
         self._copy_reset_timer = QTimer(self)
@@ -876,16 +889,47 @@ class HudWindow(QWidget):
                 self._fit_and_anchor_pill()
             self.update()
 
+    @staticmethod
+    def _tail_clip_words(text: str, max_chars: int = 220) -> str:
+        clean = " ".join((text or "").split())
+        if len(clean) <= max_chars:
+            return clean
+        tail = clean[-max_chars:]
+        if " " in tail:
+            tail = tail.split(" ", 1)[1]
+        return f"… {tail.lstrip()}"
+
+    def _compute_pill_size(self) -> tuple[int, int]:
+        text = self.transcript_label.text()
+        has_text = (not self.transcript_label.isHidden()) and bool(text)
+        if not has_text:
+            self.transcript_label.setMinimumHeight(0)
+            self.transcript_label.setMaximumHeight(16777215)
+            return (260, 48)
+        fm = self.transcript_label.fontMetrics()
+        ideal_text_w = fm.horizontalAdvance(text) + 10
+        margins = self._root_layout.contentsMargins()
+        outer_pad = margins.left() + margins.right() + 16
+        target_w = max(296, min(480, ideal_text_w + outer_pad))
+        inner_text_w = max(220, target_w - outer_pad)
+        self.transcript_label.setMinimumWidth(0)
+        self.transcript_label.setMaximumWidth(inner_text_w)
+        rect = fm.boundingRect(0, 0, inner_text_w, 1000, Qt.TextFlag.TextWordWrap, text)
+        wrapped_h = max(fm.lineSpacing(), rect.height() + 6)
+        wrapped_h = min(140, wrapped_h)
+        self.transcript_label.setMinimumHeight(wrapped_h)
+        self.transcript_label.setMaximumHeight(140)
+        target_h = margins.top() + margins.bottom() + 4 + 28 + 6 + wrapped_h + 6
+        return (target_w, max(48, min(230, target_h)))
+
     def _fit_and_anchor_pill(self) -> None:
         self._apply_mode_geometry(qa=False)
         self._listen_page.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
         self._qa_page.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self._answer_scroll.setMinimumHeight(0)
         self._stack.setCurrentWidget(self._listen_page)
+        target_w, target_h = self._compute_pill_size()
         self._root_layout.activate()
-        hint = self.sizeHint()
-        target_w = max(260, min(468, hint.width()))
-        target_h = max(44, hint.height())
         self.resize(target_w, target_h)
         pos = self._target_position(self.width(), self.height())
         if pos is not None:
@@ -1129,7 +1173,7 @@ class HudWindow(QWidget):
 
         clean = (transcript or "").strip()
         is_placeholder = not clean or clean.rstrip(".…").lower() == "listening"
-        display_text = "Speak now…" if is_placeholder else clean
+        display_text = "Speak now…" if is_placeholder else self._tail_clip_words(clean, max_chars=220)
         text_color = pal.ink_3 if is_placeholder else pal.ink
 
         if not already_listening:
@@ -1143,23 +1187,21 @@ class HudWindow(QWidget):
         if not already_listening or text_changed:
             self.transcript_label.setText(display_text)
             self.transcript_label.setToolTip("" if is_placeholder else clean)
-            self.transcript_label.setWordWrap(len(display_text) > 38)
+            self.transcript_label.setWordWrap(True)
         if not already_listening:
             self.transcript_label.setVisible(True)
 
         if already_listening:
             if text_changed or placeholder_changed:
-                self._root_layout.activate()
-                hint = self.sizeHint()
-                target_w = max(260, min(468, hint.width()))
-                target_h = max(44, hint.height())
+                target_w, target_h = self._compute_pill_size()
                 need_w = max(self.width(), target_w)
-                need_h = max(self.height(), target_h) if self.transcript_label.wordWrap() else target_h
+                need_h = max(self.height(), target_h) if not is_placeholder else target_h
                 if need_w != self.width() or need_h != self.height():
                     self.resize(need_w, need_h)
                     pos = self._target_position(self.width(), self.height())
                     if pos is not None:
                         self.move(pos)
+                self._root_layout.activate()
                 self.update()
             return
 

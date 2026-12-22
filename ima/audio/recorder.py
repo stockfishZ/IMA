@@ -588,11 +588,20 @@ class AudioRecorder:
                     with state_lock:
                         cur_dynamic_silence_s = dynamic_silence_s
                         cur_stop_on_partial = stop_on_partial
+                        cur_partial_in_flight = partial_in_flight
 
                     quiet_s = trailing_silence * frame_s
-                    silence_stop = quiet_s >= cur_dynamic_silence_s - 1e-9
+                    # Never cut off early while local Whisper is actively checking
+                    # whether the sentence ended on an unfinished word like "and"/"um".
+                    effective_silence_stop_s = (
+                        cur_dynamic_silence_s + 0.45
+                        if (smart_enabled and cur_partial_in_flight)
+                        else cur_dynamic_silence_s
+                    )
+                    silence_stop = quiet_s >= effective_silence_stop_s - 1e-9
                     adaptive_stop = (
                         adaptive_frames_needed is not None
+                        and not (smart_enabled and cur_partial_in_flight)
                         and active_speech_frames >= adaptive_min_speech_frames
                         and clean_silence_frames >= adaptive_frames_needed
                         and cur_dynamic_silence_s <= effective_base_s + 1e-9
