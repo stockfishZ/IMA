@@ -235,6 +235,36 @@ class ContextBuilder:
             for m in self._store.get_recent_messages(session_id, text_limit)
             if m["role"] in ("user", "assistant")
         ]
+        current_title = (
+            (current_capture.window.title or "").strip().lower()
+            if current_capture is not None and getattr(current_capture, "window", None) is not None
+            else ""
+        )
+        prompt_lower = (current_prompt or "").strip().lower()
+        is_explicit_followup = any(
+            tok in prompt_lower
+            for tok in (
+                "continue",
+                "resume",
+                "keep going",
+                "go back",
+                "try again",
+                "instead",
+                "previous",
+                "earlier",
+                "same page",
+                "same tab",
+                "that page",
+                "that tab",
+            )
+        )
+
+        def _is_poisoned_tool_markup(s: str) -> bool:
+            low = s.lower()
+            return (
+                "dsml" in low and ("invoke" in low or "calls" in low)
+            ) or "<tool_call>" in low or "<function_call>" in low
+
         history: list[dict] = []
         idx = 0
         while idx < len(raw_recent):
@@ -244,10 +274,25 @@ class ContextBuilder:
                 # Keep only completed user -> non-empty assistant turn pairs.
                 # Orphaned/aborted user commands must never replay merged with the new prompt.
                 if idx + 1 < len(raw_recent) and raw_recent[idx + 1]["role"] == "assistant":
-                    reply_text = (raw_recent[idx + 1].get("content") or "").strip()
-                    if text and reply_text:
+                    reply_row = raw_recent[idx + 1]
+                    reply_text = (reply_row.get("content") or "").strip()
+                    if text and reply_text and not _is_poisoned_tool_markup(reply_text):
+                        pair_title = (
+                            (reply_row.get("window_title") or msg.get("window_title") or "")
+                            .strip()
+                            .lower()
+                        )
+                        if (
+                            is_work
+                            and current_title
+                            and pair_title
+                            and pair_title != current_title
+                            and not is_explicit_followup
+                        ):
+                            idx += 2
+                            continue
                         history.append({"role": "user", "content": msg["content"]})
-                        history.append({"role": "assistant", "content": raw_recent[idx + 1]["content"]})
+                        history.append({"role": "assistant", "content": reply_row["content"]})
                     idx += 2
                     continue
                 idx += 1
@@ -309,16 +354,23 @@ class ContextBuilder:
 
         def build_current_user() -> dict:
             dynamic_ctx = build_dynamic_context()
+            user_prompt = current_prompt
+            if is_work and history and not is_explicit_followup:
+                user_prompt = (
+                    "[NEW TASK — execute ONLY the instruction below; ignore prior completed "
+                    "topics or unrelated open tabs unless the user explicitly refers back to them.]\n"
+                    + current_prompt
+                )
             if current_image_part is not None:
                 parts: list[dict] = []
                 if dynamic_ctx:
                     parts.append({"type": "text", "text": f"[Current context]\n{dynamic_ctx}"})
-                parts.append({"type": "text", "text": current_prompt})
+                parts.append({"type": "text", "text": user_prompt})
                 parts.append(current_image_part)
                 return {"role": "user", "content": parts}
             if dynamic_ctx:
-                return {"role": "user", "content": f"[Current context]\n{dynamic_ctx}\n\n{current_prompt}"}
-            return {"role": "user", "content": current_prompt}
+                return {"role": "user", "content": f"[Current context]\n{dynamic_ctx}\n\n{user_prompt}"}
+            return {"role": "user", "content": user_prompt}
 
         def assemble() -> list[dict]:
             return [static_system, *image_blocks, *history, build_current_user()]

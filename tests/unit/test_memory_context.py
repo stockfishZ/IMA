@@ -513,3 +513,56 @@ def test_work_mode_drops_old_images_and_notes_and_caps_history_pairs(
         "work-u-3",
         "work-a-3",
     ]
+
+
+def test_work_mode_isolates_unrelated_window_history_and_drops_dsml_markup(tmp_path: Path) -> None:
+    store = MemoryStore(tmp_path / "ima.db")
+    settings = ImaSettings(data_dir=tmp_path)
+    sid = store.create_session("Mixed Chrome Session")
+    store.add_message(
+        sid,
+        "user",
+        "Click Wikipedia links from Elon Musk to Jeff Bezos",
+        window_title="Elon Musk - Wikipedia - Google Chrome",
+    )
+    store.add_message(
+        sid,
+        "assistant",
+        "<｜｜DSML｜｜ calls><｜｜DSML｜｜ invoke name=\"scroll\"></｜｜DSML｜｜ invoke></｜｜DSML｜｜ calls>",
+        window_title="Elon Musk - Wikipedia - Google Chrome",
+    )
+    store.add_message(
+        sid,
+        "user",
+        "Search Elon Musk on Wikipedia",
+        window_title="Elon Musk - Wikipedia - Google Chrome",
+    )
+    store.add_message(
+        sid,
+        "assistant",
+        "Done — Elon Musk Wikipedia page is open.",
+        window_title="Elon Musk - Wikipedia - Google Chrome",
+    )
+
+    builder = ContextBuilder(store, settings)
+    wokwi_cap = _capture(
+        tmp_path,
+        name="wokwi.png",
+        title="New MicroPython on ESP32 Project - Wokwi Simulator - Google Chrome",
+    )
+    msgs = builder.build_messages(
+        sid,
+        "Make me a simple Simon Says game in Wokwi",
+        wokwi_cap,
+        assistant_mode="work",
+    )
+    joined = "\n".join(
+        m["content"]
+        if isinstance(m["content"], str)
+        else "\n".join(p.get("text", "") for p in m["content"] if p.get("type") == "text")
+        for m in msgs[1:]
+    )
+    assert "DSML" not in joined
+    assert "Jeff Bezos" not in joined
+    assert "Elon Musk Wikipedia page is open" not in joined
+    assert "Simon Says game in Wokwi" in joined
