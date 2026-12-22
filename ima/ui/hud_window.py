@@ -71,6 +71,22 @@ except ImportError:
     apply_dwm_backdrop = None  # type: ignore[assignment]
 
 _COBALT_HEX = getattr(mascot_assets, "AGY_ACCENT", MASCOT_PURPLE)
+_COBALT_HOVER_HEX = getattr(mascot_assets, "AGY_ACCENT_HOVER", "#3B82F6")
+_COBALT_FOCUS_HEX = getattr(mascot_assets, "AGY_FOCUS_BLUE", "#60A5FA")
+
+# Skydive obsidian / frosted porcelain surface overrides (keeps mascot_assets.get_palette untouched)
+_SKYDIVE_PILL_DARK = "#0F131B"
+_SKYDIVE_PILL_LIGHT = "#F8FAFC"
+_SKYDIVE_QA_DARK = "#10141C"
+_SKYDIVE_QA_LIGHT = "#F8FAFC"
+_SKYDIVE_WELL_DARK = "#0B0E14"
+_SKYDIVE_WELL_DARK_HOVER = "#171C28"
+_SKYDIVE_WELL_DARK_RIM = "#242C3D"
+_SKYDIVE_WELL_LIGHT = "#EEF2F7"
+_SKYDIVE_WELL_LIGHT_HOVER = "#E2E8F0"
+_SKYDIVE_WELL_LIGHT_RIM = "#CBD5E1"
+_SKYDIVE_HAIRLINE_DARK = "#1E2533"
+_SKYDIVE_HAIRLINE_LIGHT = "#E2E8F0"
 
 _ICON_PIN = (
     '<path d="M9.8 2.4 13.6 6.2 11.4 8.4l.4 2.8-2.4-2.4-3.6 3.6-1-1 3.6-3.6-2.4-2.4 2.8.4 1-3.4Z"/>'
@@ -542,8 +558,8 @@ class HudWindow(QWidget):
     closed = Signal()
 
     SHADOW_INSET = 10
-    PANEL_RADIUS = 16.0
-    PILL_MAX_RADIUS = 24.0
+    PANEL_RADIUS = 18.0
+    PILL_MAX_RADIUS = 32.0
     MAX_ANSWER_SCROLL_HEIGHT = 256
     STREAM_COALESCE_MS = 36
     TOP_CENTER_MARGIN = 18
@@ -900,16 +916,19 @@ class HudWindow(QWidget):
 
     def _render_answer(self, *, streaming: bool, refit: bool = False) -> None:
         pal = get_palette(self._theme, self._reduce_transparency)
+        dark = self._theme == GlassTheme.DARK
+        code_bg = _SKYDIVE_WELL_DARK if dark else _SKYDIVE_WELL_LIGHT
+        code_border = _SKYDIVE_WELL_DARK_RIM if dark else _SKYDIVE_WELL_LIGHT_RIM
         self.answer_label.setText(
             _format_prose_html(
                 self._stream_buffer,
                 pal.ink,
-                pal.cyan_ink,
-                code_bg=pal.code_bg,
-                code_border=pal.code_border,
+                _COBALT_FOCUS_HEX if dark else pal.cyan_ink,
+                code_bg=code_bg,
+                code_border=code_border,
                 muted_color=pal.ink_3,
                 ink_2=pal.ink_2,
-                accent_border=pal.accent_border,
+                accent_border=_COBALT_HOVER_HEX,
                 streaming=streaming,
             )
         )
@@ -1070,16 +1089,17 @@ class HudWindow(QWidget):
         self._stack.setCurrentWidget(self._qa_page)
         if not self._stream_buffer and self._current_reply is None:
             pal = get_palette(self._theme, self._reduce_transparency)
+            dark = self._theme == GlassTheme.DARK
             self.answer_label.setText(
                 _format_prose_html(
                     greeting,
                     pal.ink,
-                    pal.cyan_ink,
-                    code_bg=pal.code_bg,
-                    code_border=pal.code_border,
+                    _COBALT_FOCUS_HEX if dark else pal.cyan_ink,
+                    code_bg=_SKYDIVE_WELL_DARK if dark else _SKYDIVE_WELL_LIGHT,
+                    code_border=_SKYDIVE_WELL_DARK_RIM if dark else _SKYDIVE_WELL_LIGHT_RIM,
                     muted_color=pal.ink_3,
                     ink_2=pal.ink_2,
-                    accent_border=pal.accent_border,
+                    accent_border=_COBALT_HOVER_HEX,
                     streaming=False,
                 )
             )
@@ -1276,98 +1296,103 @@ class HudWindow(QWidget):
         pal = get_palette(self._theme, self._reduce_transparency)
         self._refresh_capsule_style(pal=pal)
 
+        dark = self._theme == GlassTheme.DARK
+        well_bg = _SKYDIVE_WELL_DARK if dark else _SKYDIVE_WELL_LIGHT
+        well_hover = _SKYDIVE_WELL_DARK_HOVER if dark else _SKYDIVE_WELL_LIGHT_HOVER
+        well_rim = _SKYDIVE_WELL_DARK_RIM if dark else _SKYDIVE_WELL_LIGHT_RIM
+        hairline = _SKYDIVE_HAIRLINE_DARK if dark else _SKYDIVE_HAIRLINE_LIGHT
+
         self.mute_btn.set_palette_colors(
-            pal.cyan_ink,
+            _COBALT_FOCUS_HEX if dark else _COBALT_HEX,
             QColor(pal.ink_3),
-            QColor(pal.well_bg),
-            QColor(pal.well_rim),
-            QColor(pal.well_hover),
+            QColor(well_bg),
+            QColor(well_rim),
+            QColor(well_hover),
             QColor(pal.coral_ink),
         )
 
-        dark = self._theme == GlassTheme.DARK
         is_work = self._assistant_mode == "work"
-        mode_bg = ("rgba(37, 99, 235, 0.24)" if dark else "rgba(37, 99, 235, 0.14)") if is_work else pal.well_bg
+        mode_bg = ("rgba(37, 99, 235, 0.24)" if dark else "rgba(37, 99, 235, 0.14)") if is_work else well_bg
         mode_fg = "#93C5FD" if (is_work and dark) else (_COBALT_HEX if is_work else pal.ink_2)
-        mode_border = f"1px solid rgba(37, 99, 235, {0.58 if dark else 0.42})" if is_work else "none"
-        mode_hover = ("rgba(37, 99, 235, 0.34)" if dark else "rgba(37, 99, 235, 0.20)") if is_work else pal.well_hover
+        mode_border = f"1px solid rgba(59, 130, 246, {0.62 if dark else 0.45})" if is_work else f"1px solid {well_rim}"
+        mode_hover = ("rgba(37, 99, 235, 0.34)" if dark else "rgba(37, 99, 235, 0.20)") if is_work else well_hover
         self.mode_btn.setStyleSheet(
             f"QPushButton {{ background: {mode_bg}; color: {mode_fg}; border: {mode_border}; "
-            f"border-radius: 14px; padding: 0px 10px; }}"
+            f"border-radius: 14px; padding: 0px 11px; }}"
             f"QPushButton:hover {{ background: {mode_hover}; }}"
         )
 
-        self._header_divider.setStyleSheet(f"background: {pal.hairline}; border: none;")
+        self._header_divider.setStyleSheet(f"background: {hairline}; border: none;")
         self._answer_scroll.setStyleSheet(scrollbar_qss(pal))
         self.answer_label.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
         self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
         self.snippet_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
 
         self._code_chip.setStyleSheet(
-            f"#codeChip {{ background: {pal.well_bg}; border: 1px solid {pal.well_rim}; border-radius: 8px; }}"
+            f"#codeChip {{ background: {well_bg}; border: 1px solid {well_rim}; border-radius: 14px; }}"
         )
 
         self.followup_container.setStyleSheet(
-            f"#followupBar {{ background: {pal.well_bg}; border: 1px solid {pal.well_rim}; border-radius: 12px; }}"
+            f"#followupBar {{ background: {well_bg}; border: 1px solid {well_rim}; border-radius: 18px; }}"
         )
         self.followup_input.setStyleSheet(
-            f"QLineEdit {{ background: transparent; border: none; color: {pal.ink}; padding: 5px 8px; font-size: 12px; }}"
+            f"QLineEdit {{ background: transparent; border: none; color: {pal.ink}; padding: 5px 10px; font-size: 12px; }}"
         )
         if self._live_mic_active:
             self.mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, "#FFFFFF", size=14)))
             self.mic_btn.setStyleSheet(
-                f"QPushButton {{ background: {_COBALT_HEX}; border: 1px solid #60A5FA; border-radius: 8px; }}"
+                f"QPushButton {{ background: {_COBALT_HEX}; border: 1px solid {_COBALT_FOCUS_HEX}; border-radius: 15px; }}"
                 "QPushButton:hover { background: #1D4ED8; }"
             )
             self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, "#FFFFFF", size=14)))
             self.pill_mic_btn.setStyleSheet(
-                f"QPushButton {{ background: {_COBALT_HEX}; border: 1px solid #60A5FA; border-radius: 14px; }}"
+                f"QPushButton {{ background: {_COBALT_HEX}; border: 1px solid {_COBALT_FOCUS_HEX}; border-radius: 14px; }}"
                 "QPushButton:hover { background: #1D4ED8; }"
             )
         else:
             self.mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, pal.ink_2, size=14)))
             self.mic_btn.setStyleSheet(
-                "QPushButton { background: transparent; border: none; border-radius: 8px; }"
-                f"QPushButton:hover {{ background: {pal.well_hover}; }}"
+                "QPushButton { background: transparent; border: none; border-radius: 15px; }"
+                f"QPushButton:hover {{ background: {well_hover}; }}"
             )
             self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, pal.ink_2, size=14)))
             self.pill_mic_btn.setStyleSheet(
                 "QPushButton { background: transparent; border: none; border-radius: 14px; }"
-                f"QPushButton:hover {{ background: {pal.well_hover}; }}"
+                f"QPushButton:hover {{ background: {well_hover}; }}"
             )
         self.switch_to_chat_btn.setIcon(QIcon(render_svg_icon(_ICON_KEYBOARD, pal.ink_2, size=14)))
         self.switch_to_chat_btn.setStyleSheet(
             "QPushButton { background: transparent; border: none; border-radius: 14px; }"
-            f"QPushButton:hover {{ background: {pal.well_hover}; }}"
+            f"QPushButton:hover {{ background: {well_hover}; }}"
         )
         self.followup_send_btn.setIcon(QIcon(render_svg_icon(_ICON_RETURN, "#FFFFFF", size=14)))
-        self.followup_send_btn.setStyleSheet(primary_btn_qss(pal, radius=9, padding="0px"))
+        self.followup_send_btn.setStyleSheet(primary_btn_qss(pal, radius=15, padding="0px"))
 
         pin_icon_color = pal.gold_ink if self._pinned else pal.ink_3
         pin_bg = ("#272115" if dark else "#FEF3C7") if self._pinned else "transparent"
         pin_border = f"1px solid {SUNSHINE_GOLD}" if self._pinned else "none"
-        pin_hover = ("#352C1B" if dark else "#FDE68A") if self._pinned else pal.well_hover
+        pin_hover = ("#352C1B" if dark else "#FDE68A") if self._pinned else well_hover
         self.pin_btn.setIcon(QIcon(render_svg_icon(_ICON_PIN, pin_icon_color, size=14)))
         self.pin_btn.setStyleSheet(
-            f"QPushButton {{ background: {pin_bg}; border: {pin_border}; border-radius: 8px; }}"
+            f"QPushButton {{ background: {pin_bg}; border: {pin_border}; border-radius: 14px; }}"
             f"QPushButton:hover {{ background: {pin_hover}; }}"
         )
 
         self.close_btn.setIcon(QIcon(render_svg_icon(_ICON_CLOSE, pal.ink_3, size=14)))
         self.close_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none; border-radius: 8px; }"
-            f"QPushButton:hover {{ background: {pal.well_hover}; }}"
+            "QPushButton { background: transparent; border: none; border-radius: 14px; }"
+            f"QPushButton:hover {{ background: {well_hover}; }}"
         )
 
         self.copy_btn.setIcon(QIcon(render_svg_icon(_ICON_COPY, pal.ink_3, size=13)))
         self.copy_btn.setStyleSheet(
-            "QPushButton { background: transparent; border: none; border-radius: 8px; }"
-            f"QPushButton:hover {{ background: {pal.accent_soft}; }}"
+            "QPushButton { background: transparent; border: none; border-radius: 12px; }"
+            f"QPushButton:hover {{ background: {well_hover}; }}"
         )
 
         self.action_btn.setIcon(QIcon(render_svg_icon(_ICON_ARROW, "#FFFFFF", size=13)))
         self.action_btn.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
-        self.action_btn.setStyleSheet(primary_btn_qss(pal, radius=8, padding="6px 16px"))
+        self.action_btn.setStyleSheet(primary_btn_qss(pal, radius=17, padding="6px 16px"))
 
     def _refresh_capsule_style(self, *, pal=None) -> None:
         if pal is None:
@@ -1385,37 +1410,32 @@ class HudWindow(QWidget):
             self._live_waveform.set_mode(thinking=True)
             pill_bg = "rgba(16, 185, 129, 0.16)" if dark else "rgba(5, 150, 105, 0.10)"
             pill_fg = green_hex
-            pill_border = "rgba(52, 211, 153, 0.50)" if dark else "rgba(5, 150, 105, 0.40)"
+            pill_border = "rgba(52, 211, 153, 0.52)" if dark else "rgba(5, 150, 105, 0.42)"
             self.status_badge.setText("Done")
         elif working:
-            self._rec_dot.set_color(_COBALT_HEX)
-            self._live_waveform.set_palette_colors(_COBALT_HEX, pal.cyan_ink)
+            self._rec_dot.set_color(_COBALT_FOCUS_HEX if dark else _COBALT_HEX)
+            self._live_waveform.set_palette_colors(_COBALT_HEX, _COBALT_FOCUS_HEX)
             self._live_waveform.set_mode(thinking=True)
-            pill_bg = "rgba(37, 99, 235, 0.22)" if dark else "rgba(37, 99, 235, 0.12)"
+            pill_bg = "rgba(37, 99, 235, 0.24)" if dark else "rgba(37, 99, 235, 0.12)"
             pill_fg = "#93C5FD" if dark else _COBALT_HEX
-            pill_border = "rgba(96, 165, 250, 0.58)" if dark else "rgba(37, 99, 235, 0.45)"
+            pill_border = "rgba(96, 165, 250, 0.60)" if dark else "rgba(37, 99, 235, 0.45)"
             self.status_badge.setText("Working")
         elif thinking:
             self._rec_dot.set_color(ELECTRIC_CYAN)
-            self._live_waveform.set_palette_colors(_COBALT_HEX, pal.cyan_ink)
+            self._live_waveform.set_palette_colors(_COBALT_HEX, _COBALT_FOCUS_HEX)
             self._live_waveform.set_mode(thinking=True)
-            pill_bg = "rgba(56, 189, 248, 0.14)" if dark else "rgba(37, 99, 235, 0.10)"
-            pill_fg = pal.cyan_ink
-            pill_border = "rgba(56, 189, 248, 0.55)" if dark else "rgba(2, 132, 199, 0.45)"
+            pill_bg = "rgba(56, 189, 248, 0.15)" if dark else "rgba(2, 132, 199, 0.10)"
+            pill_fg = "#7DD3FC" if dark else "#0284C7"
+            pill_border = "rgba(56, 189, 248, 0.52)" if dark else "rgba(2, 132, 199, 0.42)"
             self.status_badge.setText("Thinking")
         else:
             is_work = self._assistant_mode == "work"
-            self._rec_dot.set_color(_COBALT_HEX if is_work else CORAL_PUNCH)
-            self._live_waveform.set_palette_colors(_COBALT_HEX, pal.cyan_ink)
+            self._rec_dot.set_color(_COBALT_FOCUS_HEX if is_work else CORAL_PUNCH)
+            self._live_waveform.set_palette_colors(_COBALT_HEX, _COBALT_FOCUS_HEX)
             self._live_waveform.set_mode(thinking=False)
-            if is_work:
-                pill_bg = "rgba(37, 99, 235, 0.20)" if dark else "rgba(37, 99, 235, 0.10)"
-                pill_fg = "#93C5FD" if dark else _COBALT_HEX
-                pill_border = "rgba(96, 165, 250, 0.52)" if dark else "rgba(37, 99, 235, 0.42)"
-            else:
-                pill_bg = "rgba(239, 68, 68, 0.14)" if dark else "rgba(220, 38, 38, 0.08)"
-                pill_fg = pal.coral_ink
-                pill_border = "rgba(239, 68, 68, 0.52)" if dark else "rgba(220, 38, 38, 0.40)"
+            pill_bg = "rgba(37, 99, 235, 0.22)" if dark else "rgba(37, 99, 235, 0.11)"
+            pill_fg = "#93C5FD" if dark else "#1D4ED8"
+            pill_border = "rgba(59, 130, 246, 0.56)" if dark else "rgba(37, 99, 235, 0.42)"
             self.status_badge.setText("Listening")
 
         self.status_badge.setStyleSheet(
@@ -1425,39 +1445,185 @@ class HudWindow(QWidget):
         self.pill_mic_btn.setVisible(self._live_mic_active and mode == "listening")
         self.switch_to_chat_btn.setVisible(mode == "listening")
 
-    def _resolve_glass_fill(self, pal) -> QColor:  # noqa: ANN001
-        if self._reduce_transparency:
-            return QColor(pal.card_bg)
-        raw = getattr(pal, "glass_bg", pal.card_bg)
-        col = QColor(raw)
+    def _resolve_skydive_fill(self, *, pill: bool) -> QColor:
         dark = self._theme == GlassTheme.DARK
-        if self._native_dwm:
-            col.setAlpha(min(col.alpha(), 176 if dark else 196))
-        elif col.alpha() >= 255:
-            col.setAlpha(228 if dark else 238)
+        base_hex = (
+            (_SKYDIVE_PILL_DARK if pill else _SKYDIVE_QA_DARK)
+            if dark
+            else (_SKYDIVE_PILL_LIGHT if pill else _SKYDIVE_QA_LIGHT)
+        )
+        col = QColor(base_hex)
+        if self._reduce_transparency:
+            col.setAlpha(255)
+        elif self._native_dwm:
+            col.setAlpha(192 if dark else 208)
+        else:
+            col.setAlpha(236 if (dark and pill) else (242 if dark else 244))
         return col
 
+    def _resolve_glass_fill(self, pal) -> QColor:  # noqa: ANN001
+        del pal
+        return self._resolve_skydive_fill(pill=(self._stack.currentWidget() is self._listen_page))
+
     def _resolve_glass_border(self, pal) -> QColor:  # noqa: ANN001
-        raw = getattr(pal, "glass_border", pal.card_border)
-        return QColor(raw)
+        del pal
+        dark = self._theme == GlassTheme.DARK
+        col = QColor(_COBALT_HOVER_HEX if dark else _COBALT_HEX)
+        col.setAlpha(165 if dark else 110)
+        return col
 
     def _resolve_glass_specular(self, pal) -> QColor:  # noqa: ANN001
         dark = self._theme == GlassTheme.DARK
-        fallback = QColor(255, 255, 255, 42 if dark else 178)
+        fallback = QColor(147, 197, 253, 56 if dark else 190)
         raw = getattr(pal, "glass_specular", fallback)
-        return QColor(raw)
+        col = QColor(raw)
+        if not self._reduce_transparency:
+            col.setAlpha(max(col.alpha(), 48 if dark else 180))
+        return col
+
+    def _paint_cobalt_glow(
+        self,
+        painter: QPainter,
+        panel_rect: QRectF,
+        radius: float,
+        glow_color: QColor,
+        inset: float,
+    ) -> None:
+        if inset <= 0.0:
+            return
+        max_expand = min(inset - 0.5, 6.0)
+        for step, alpha_val in ((max_expand, 18), (max_expand * 0.62, 34), (max_expand * 0.30, 58)):
+            if step <= 0.2:
+                continue
+            gc = QColor(glow_color)
+            gc.setAlpha(alpha_val)
+            gp = QPainterPath()
+            gp.addRoundedRect(
+                panel_rect.adjusted(-step, -step * 0.75, step, step),
+                radius + step,
+                radius + step,
+            )
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(gc, 1.4))
+            painter.drawPath(gp)
 
     def _paint_dynamic_island_pill(self, painter: QPainter, rect: QRectF, pal, inset: float) -> None:  # noqa: ANN001
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
         panel_rect = rect.adjusted(inset, inset, -inset, -inset)
-        radius = min(self.PILL_MAX_RADIUS, max(12.0, panel_rect.height() * 0.5))
+        radius = min(self.PILL_MAX_RADIUS, max(14.0, panel_rect.height() * 0.5))
+        dark = self._theme == GlassTheme.DARK
+
+        mode = self._capsule_mode
+        if mode == "work_done":
+            rim_hex = "#10B981"
+            tint_hex = "#34D399" if dark else "#10B981"
+        elif mode == "thinking":
+            rim_hex = _COBALT_HOVER_HEX if dark else _COBALT_HEX
+            tint_hex = ELECTRIC_CYAN
+        else:
+            rim_hex = _COBALT_HOVER_HEX if dark else _COBALT_HEX
+            tint_hex = _COBALT_FOCUS_HEX if dark else _COBALT_HEX
 
         if inset > 0.0:
             for step, y_off, alpha_scale in (
-                (7.0, 5.5, 0.08),
-                (4.5, 3.5, 0.14),
+                (7.0, 5.0, 0.10),
+                (4.0, 3.0, 0.16),
+                (2.0, 1.5, 0.24),
+            ):
+                sc = QColor(pal.shadow_color)
+                sc.setAlpha(int(sc.alpha() * alpha_scale))
+                sp = QPainterPath()
+                sp.addRoundedRect(
+                    panel_rect.adjusted(-step * 0.4, y_off, step * 0.4, y_off + step * 0.75),
+                    radius + step * 0.4,
+                    radius + step * 0.4,
+                )
+                painter.fillPath(sp, sc)
+            if not self._reduce_transparency:
+                self._paint_cobalt_glow(painter, panel_rect, radius, QColor(rim_hex), inset)
+
+        pill_path = QPainterPath()
+        pill_path.addRoundedRect(panel_rect, radius, radius)
+        painter.fillPath(pill_path, self._resolve_skydive_fill(pill=True))
+
+        painter.save()
+        painter.setClipPath(pill_path)
+        tint = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.bottom())
+        c_left = QColor(tint_hex)
+        c_left.setAlpha(30 if dark else 14)
+        c_mid = QColor(_COBALT_HEX)
+        c_mid.setAlpha(14 if dark else 6)
+        c_right = QColor(_COBALT_HEX)
+        c_right.setAlpha(0)
+        tint.setColorAt(0.0, c_left)
+        tint.setColorAt(0.45, c_mid)
+        tint.setColorAt(1.0, c_right)
+        painter.fillRect(panel_rect, tint)
+
+        spec_col = QColor(tint_hex if dark else "#FFFFFF")
+        spec_col.setAlpha(56 if dark else 190)
+        spec_grad = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.top())
+        s_edge = QColor(spec_col)
+        s_edge.setAlpha(0)
+        spec_grad.setColorAt(0.0, s_edge)
+        spec_grad.setColorAt(0.24, spec_col)
+        spec_grad.setColorAt(0.76, spec_col)
+        spec_grad.setColorAt(1.0, s_edge)
+        painter.fillRect(
+            QRectF(
+                panel_rect.left() + radius * 0.35,
+                panel_rect.top() + 0.8,
+                max(0.0, panel_rect.width() - radius * 0.7),
+                1.0,
+            ),
+            spec_grad,
+        )
+        painter.restore()
+
+        rim_col = QColor(rim_hex)
+        rim_col.setAlpha(215 if dark else 175)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(rim_col, 1.5))
+        painter.drawPath(pill_path)
+
+        painter.restore()
+
+    def _paint_skydive_qa_card(self, painter: QPainter, rect: QRectF, pal, inset: float) -> None:  # noqa: ANN001
+        dark = self._theme == GlassTheme.DARK
+        if self._native_dwm:
+            painter.save()
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+            painter.fillRect(rect, Qt.GlobalColor.transparent)
+            painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+            painter.fillRect(rect, self._resolve_skydive_fill(pill=False))
+            top_accent = QLinearGradient(rect.left(), rect.top(), rect.right(), rect.top())
+            c_edge = QColor(_COBALT_HEX)
+            c_edge.setAlpha(45)
+            c_mid = QColor(_COBALT_HOVER_HEX if dark else _COBALT_HEX)
+            c_mid.setAlpha(220)
+            top_accent.setColorAt(0.0, c_edge)
+            top_accent.setColorAt(0.20, c_mid)
+            top_accent.setColorAt(0.80, c_mid)
+            top_accent.setColorAt(1.0, c_edge)
+            painter.fillRect(QRectF(rect.left(), rect.top(), rect.width(), 1.5), top_accent)
+            rim = QColor(_COBALT_HOVER_HEX if dark else _COBALT_HEX)
+            rim.setAlpha(128 if dark else 88)
+            painter.setPen(QPen(rim, 1.0))
+            painter.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+            painter.restore()
+            return
+
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        panel_rect = rect.adjusted(inset, inset, -inset, -inset)
+        radius = self.PANEL_RADIUS
+
+        if inset > 0.0:
+            for step, y_off, alpha_scale in (
+                (8.0, 6.0, 0.09),
+                (5.0, 3.8, 0.14),
                 (2.5, 2.0, 0.22),
                 (1.0, 1.0, 0.30),
             ):
@@ -1465,78 +1631,47 @@ class HudWindow(QWidget):
                 sc.setAlpha(int(sc.alpha() * alpha_scale))
                 sp = QPainterPath()
                 sp.addRoundedRect(
-                    panel_rect.adjusted(-step * 0.5, y_off, step * 0.5, y_off + step),
-                    radius + step * 0.5,
-                    radius + step * 0.5,
+                    panel_rect.adjusted(-step * 0.45, y_off, step * 0.45, y_off + step * 0.8),
+                    radius + step * 0.45,
+                    radius + step * 0.45,
                 )
                 painter.fillPath(sp, sc)
+            if not self._reduce_transparency:
+                self._paint_cobalt_glow(painter, panel_rect, radius, QColor(_COBALT_HEX), inset)
 
-        pill_path = QPainterPath()
-        pill_path.addRoundedRect(panel_rect, radius, radius)
-        painter.fillPath(pill_path, self._resolve_glass_fill(pal))
-
-        mode = self._capsule_mode
-        thinking = mode == "thinking"
-        working = mode == "working"
-        work_done = mode == "work_done"
-        is_work_listen = mode == "listening" and self._assistant_mode == "work"
-        if work_done:
-            accent = QColor("#10B981")
-            edge_tint = QColor("#10B981")
-        elif working or is_work_listen:
-            accent = QColor(_COBALT_HEX)
-            edge_tint = QColor(_COBALT_HEX)
-        elif thinking:
-            accent = QColor(ELECTRIC_CYAN)
-            edge_tint = QColor(ELECTRIC_CYAN)
-        else:
-            accent = QColor(_COBALT_HEX)
-            edge_tint = QColor(CORAL_PUNCH)
-        dark = self._theme == GlassTheme.DARK
+        card_path = QPainterPath()
+        card_path.addRoundedRect(panel_rect, radius, radius)
+        painter.fillPath(card_path, self._resolve_skydive_fill(pill=False))
 
         painter.save()
-        painter.setClipPath(pill_path)
-        tint = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.bottom())
-        c_left = QColor(edge_tint)
-        c_left.setAlpha(28 if dark else 16)
-        c_mid = QColor(accent)
-        c_mid.setAlpha(14 if dark else 8)
-        c_right = QColor(accent)
-        c_right.setAlpha(0)
-        tint.setColorAt(0.0, c_left)
-        tint.setColorAt(0.45, c_mid)
-        tint.setColorAt(1.0, c_right)
-        painter.fillRect(panel_rect, tint)
-
-        spec_col = self._resolve_glass_specular(pal)
-        spec_grad = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.top())
-        s_edge = QColor(spec_col)
-        s_edge.setAlpha(0)
-        s_mid = QColor(spec_col)
-        spec_grad.setColorAt(0.0, s_edge)
-        spec_grad.setColorAt(0.22, s_mid)
-        spec_grad.setColorAt(0.78, s_mid)
-        spec_grad.setColorAt(1.0, s_edge)
-        painter.fillRect(
-            QRectF(panel_rect.left() + radius * 0.35, panel_rect.top() + 0.5, max(0.0, panel_rect.width() - radius * 0.7), 1.0),
-            spec_grad,
-        )
+        painter.setClipPath(card_path)
+        top_grad = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.top())
+        c_edge = QColor(_COBALT_HEX)
+        c_edge.setAlpha(0)
+        c_mid = QColor(_COBALT_FOCUS_HEX if dark else _COBALT_HOVER_HEX)
+        c_mid.setAlpha(150 if dark else 110)
+        top_grad.setColorAt(0.0, c_edge)
+        top_grad.setColorAt(0.18, c_mid)
+        top_grad.setColorAt(0.82, c_mid)
+        top_grad.setColorAt(1.0, c_edge)
+        painter.fillRect(QRectF(panel_rect.left(), panel_rect.top(), panel_rect.width(), 1.5), top_grad)
         painter.restore()
 
-        rim = self._resolve_glass_border(pal)
-        if not self._reduce_transparency:
-            rim_accent = QColor(edge_tint)
-            rim_accent.setAlpha(95 if dark else 75)
-            painter.setPen(QPen(rim, 1.0))
-            painter.drawPath(pill_path)
+        rim = QColor(_COBALT_HOVER_HEX if dark else _COBALT_HEX)
+        rim.setAlpha(156 if dark else 96)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(rim, 1.25))
+        painter.drawPath(card_path)
+
+        if dark:
             inner_path = QPainterPath()
-            inner_rect = panel_rect.adjusted(1.0, 1.0, -1.0, -1.0)
-            inner_path.addRoundedRect(inner_rect, max(1.0, radius - 1.0), max(1.0, radius - 1.0))
-            painter.setPen(QPen(rim_accent, 0.75))
+            inner_path.addRoundedRect(
+                panel_rect.adjusted(1.0, 1.0, -1.0, -1.0),
+                max(1.0, radius - 1.0),
+                max(1.0, radius - 1.0),
+            )
+            painter.setPen(QPen(QColor(255, 255, 255, 14), 1.0))
             painter.drawPath(inner_path)
-        else:
-            painter.setPen(QPen(rim, 1.0))
-            painter.drawPath(pill_path)
 
         painter.restore()
 
@@ -1549,28 +1684,5 @@ class HudWindow(QWidget):
         if self._stack.currentWidget() is self._listen_page:
             self._paint_dynamic_island_pill(painter, rect, pal, inset)
         else:
-            _paint_card(
-                painter,
-                rect,
-                pal,
-                radius=self.PANEL_RADIUS,
-                shadow_inset=inset,
-                accent_color=None,
-                accent_height=0.0,
-                native_dwm=self._native_dwm,
-            )
-            if not self._reduce_transparency:
-                panel_rect = rect.adjusted(inset, inset, -inset, -inset)
-                spec_col = self._resolve_glass_specular(pal)
-                spec_grad = QLinearGradient(panel_rect.left(), panel_rect.top(), panel_rect.right(), panel_rect.top())
-                s_edge = QColor(spec_col)
-                s_edge.setAlpha(0)
-                spec_grad.setColorAt(0.0, s_edge)
-                spec_grad.setColorAt(0.20, spec_col)
-                spec_grad.setColorAt(0.80, spec_col)
-                spec_grad.setColorAt(1.0, s_edge)
-                painter.fillRect(
-                    QRectF(panel_rect.left() + 14.0, panel_rect.top() + 0.8, max(0.0, panel_rect.width() - 28.0), 1.0),
-                    spec_grad,
-                )
+            self._paint_skydive_qa_card(painter, rect, pal, inset)
         painter.end()

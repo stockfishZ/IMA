@@ -12,6 +12,7 @@ from PySide6.QtCore import QByteArray, QPoint, QPointF, QRect, QRectF, QSize, Qt
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QFontDatabase,
     QGuiApplication,
     QImage,
     QLinearGradient,
@@ -345,22 +346,50 @@ def get_palette(theme: GlassTheme, reduce_transparency: bool = False) -> StudioP
     )
 
 
+_FONTS_DIR = Path(__file__).resolve().parents[2] / "design" / "fonts"
+_BUNDLED_FONTS_LOADED = False
+
+
+def _ensure_bundled_fonts() -> None:
+    """Register bundled Geist and Geist Mono TTF fonts once per Qt application."""
+    global _BUNDLED_FONTS_LOADED
+    if _BUNDLED_FONTS_LOADED:
+        return
+    if QGuiApplication.instance() is None or not _FONTS_DIR.is_dir():
+        return
+    loaded_any = False
+    for ttf in sorted(_FONTS_DIR.glob("*.ttf")):
+        if QFontDatabase.addApplicationFont(str(ttf)) >= 0:
+            loaded_any = True
+    _BUNDLED_FONTS_LOADED = loaded_any or True
+
+
 def ui_font(point_size: int = 11, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
-    """Return crisp Windows sans-serif UI font with Segoe UI fallback."""
+    """Return modern Geist UI font with optical fallback and crisp Qt hinting."""
+    _ensure_bundled_fonts()
     font = QFont()
-    font.setFamilies(["Segoe UI Variable", "Segoe UI", "Arial"])
+    font.setFamilies(["Geist", "Segoe UI Variable Text", "Segoe UI", "Arial"])
     font.setPointSize(point_size)
     font.setWeight(weight)
+    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
+    if point_size >= 13:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.3)
+    elif point_size >= 10:
+        font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, -0.1)
     font.setStyleHint(QFont.StyleHint.SansSerif)
     return font
 
 
 def mono_font(point_size: int = 10, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
-    """Return crisp Windows monospace font with Cascadia Code / Consolas fallback."""
+    """Return modern Geist Mono font with Cascadia Code / Consolas fallback."""
+    _ensure_bundled_fonts()
     font = QFont()
-    font.setFamilies(["Cascadia Code", "Consolas", "Courier New"])
+    font.setFamilies(["Geist Mono", "Cascadia Code", "Consolas", "Courier New"])
     font.setPointSize(point_size)
     font.setWeight(weight)
+    font.setHintingPreference(QFont.HintingPreference.PreferVerticalHinting)
+    font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias)
     font.setStyleHint(QFont.StyleHint.Monospace)
     return font
 

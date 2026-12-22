@@ -237,6 +237,9 @@ class SettingsMixin:
         self.tray.set_theme(theme)
         if hasattr(self.guide_overlay, "set_theme"):
             self.guide_overlay.set_theme(theme)
+        aura = getattr(self, "aura_overlay", None)
+        if aura is not None and hasattr(aura, "set_theme"):
+            aura.set_theme(theme)
         save_settings(self.settings, self._settings_path)
 
     def set_privacy_shield(self, enabled: bool) -> None:

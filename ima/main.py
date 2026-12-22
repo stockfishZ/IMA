@@ -81,6 +81,7 @@ from ima.ui.history_drawer import HistoryDrawer
 from ima.ui.hud_window import HudWindow
 from ima.ui.orb_window import OrbWindow
 from ima.ui.safety_sheet import SafetySheet
+from ima.ui.skydive_aura import SkydiveAuraOverlay
 from ima.ui.tray_controller import TrayController
 from ima.vision.capture import (
     CaptureError,
@@ -158,6 +159,7 @@ class ImaController(
         history_drawer: HistoryDrawer | None = None,
         tray: TrayController | None = None,
         guide_overlay: GuideOverlay | None = None,
+        aura_overlay: SkydiveAuraOverlay | None = None,
         instant_matcher: InstantCommandMatcher | None = None,
         telemetry: TelemetryLogger | None = None,
         change_gate: ChangeGate | None = None,
@@ -322,6 +324,7 @@ class ImaController(
         self.history_drawer = history_drawer or HistoryDrawer(theme=theme)
         self.tray = tray or TrayController(settings=self.settings)
         self.guide_overlay = guide_overlay or GuideOverlay(exclude_from_capture=False, theme=theme)
+        self.aura_overlay = aura_overlay or SkydiveAuraOverlay(theme=theme)
         if hasattr(self.guide_overlay, "set_theme"):
             self.guide_overlay.set_theme(theme)
 
@@ -404,6 +407,13 @@ class ImaController(
         self.orb.clicked.connect(self._on_orb_clicked)
         self.orb.double_clicked.connect(self._on_orb_double_clicked)
         self.orb.history_requested.connect(self.open_history_drawer)
+        if hasattr(self.orb, "state_changed"):
+            self.orb.state_changed.connect(self._sync_aura_for_state)
+        settings_dlg = getattr(self.tray, "settings_dialog", None)
+        aura_cb = getattr(settings_dlg, "aura_cb", None)
+        if aura_cb is not None and hasattr(aura_cb, "toggled"):
+            aura_cb.toggled.connect(self.aura_overlay.set_enabled)
+            self.aura_overlay.set_enabled(bool(aura_cb.isChecked()))
 
         self.hud.mute_toggled.connect(self.set_muted)
         self.hud.pin_toggled.connect(self._on_hud_pin_toggled)
@@ -602,6 +612,9 @@ class ImaController(
         self.kill_switch.stop()
         self.safety_sheet.clear_proposal()
         self.guide_overlay.clear()
+        if hasattr(self, "aura_overlay") and self.aura_overlay is not None:
+            self.aura_overlay.set_mode("off")
+            self.aura_overlay.hide()
         self.hud.hide_animated()
         self.history_drawer.hide()
         self.tray.cleanup()
@@ -752,9 +765,23 @@ class ImaController(
         self.executor.kill_active()
         self._takeover_signal.emit(str(reason or "human_takeover"))
 
+    def _sync_aura_for_state(self, state: object) -> None:
+        if not hasattr(self, "aura_overlay") or self.aura_overlay is None:
+            return
+        if state == ImaState.LISTENING:
+            self.aura_overlay.set_mode("listening")
+        elif state in (ImaState.THINKING, ImaState.ANSWERING):
+            self.aura_overlay.set_mode("acting")
+        elif state == ImaState.SAFETY_GATE:
+            self.aura_overlay.set_mode("safety")
+        else:
+            self.aura_overlay.set_mode("off")
+
     def _on_takeover_qt(self, reason: str) -> None:
         """Cancel active agent turn safely when the human takes control of mouse/keyboard."""
         log.info("Human takeover detected (%s); pausing agent turn", reason)
+        if hasattr(self, "aura_overlay") and self.aura_overlay is not None:
+            self.aura_overlay.set_mode("paused")
         self._work_pill_hide_timer.stop()
         self._record_cancel_event.set()
         self._turn_cancel_event.set()
@@ -838,6 +865,9 @@ class ImaController(
         self._pending_proposal = None
         self.safety_sheet.clear_proposal()
         self.guide_overlay.clear()
+        if hasattr(self, "aura_overlay") and self.aura_overlay is not None:
+            self.aura_overlay.set_mode("off")
+            self.aura_overlay.hide()
         self.hud.hide_animated()
         self._set_idle_or_offline()
 
@@ -1160,6 +1190,7 @@ class ImaController(
             self.safety_sheet,
             self.history_drawer,
             self.tray.settings_dialog,
+            getattr(self, "aura_overlay", None),
         ):
             if win is not None and win.isVisible():
                 hwnd = int(win.winId())

@@ -491,7 +491,7 @@ def test_settings_dialog_openai_provider_presets_simplify_api_key_flow(qtbot) ->
         assert dlg.provider_hint_label.isVisible()
         assert "text-only" in dlg.provider_hint_label.text().lower()
         assert dlg.url_input.text() == "https://api.deepseek.com/v1"
-        assert dlg.vlm_model_combo.currentText() == "deepseek-chat"
+        assert dlg.vlm_model_combo.currentText() == "deepseek-flash"
         assert dlg.height() <= 620
         assert "glass" not in dlg.provider_hint_label.text().lower()
 
@@ -501,7 +501,7 @@ def test_settings_dialog_openai_provider_presets_simplify_api_key_flow(qtbot) ->
             qtbot.mouseClick(dlg.save_btn, Qt.MouseButton.LeftButton)
         assert settings.backend_mode == "openai_compatible"
         assert settings.gateway_url == "https://api.deepseek.com/v1"
-        assert settings.vlm_model == "deepseek-chat"
+        assert settings.vlm_model == "deepseek-flash"
         assert gw_sig.args == ["https://api.deepseek.com/v1", "sk-test-deepseek"]
 
         # Re-open and verify DeepSeek preset auto-detected from saved URL

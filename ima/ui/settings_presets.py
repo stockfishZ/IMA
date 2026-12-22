@@ -34,12 +34,12 @@ OPENAI_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
         "id": "deepseek",
         "label": "DeepSeek",
         "url": "https://api.deepseek.com/v1",
-        "models": ("deepseek-chat", "deepseek-reasoner"),
+        "models": ("deepseek-flash", "deepseek-v4-pro"),
         "key_label": "DeepSeek API Key",
         "key_placeholder": "sk-...",
         "hint": (
-            "Note: DeepSeek's API is text-only — screen vision/clicking needs a "
-            "vision model (e.g., Gemini, OpenAI, or OpenCode Zen)."
+            "deepseek-flash supports vision + text for screen awareness; "
+            "deepseek-v4-pro is text-only."
         ),
     },
     {

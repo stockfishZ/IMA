@@ -11,6 +11,7 @@ from ima.ui.mascot_assets import (
 )
 from ima.ui.orb_window import OrbWindow
 from ima.ui.safety_sheet import SafetySheet
+from ima.ui.skydive_aura import SkydiveAuraOverlay
 from ima.ui.spring_physics import (
     Spring1D,
     Spring2D,
@@ -28,6 +29,7 @@ __all__ = [
     "OrbWindow",
     "SafetySheet",
     "SettingsDialog",
+    "SkydiveAuraOverlay",
     "Spring1D",
     "Spring2D",
     "TrayController",
