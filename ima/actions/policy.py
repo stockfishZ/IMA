@@ -447,6 +447,48 @@ _TURBO_SAFE_EDIT_KEYS = frozenset(
     }
 )
 
+_TURBO_SAFE_DESKTOP_KEYS = frozenset(
+    {
+        "ctrl+v",
+        "ctrl+l",
+        "ctrl+t",
+        "ctrl+w",
+        "ctrl+r",
+        "ctrl+n",
+        "ctrl+shift+t",
+        "ctrl+p",
+        "ctrl+k",
+        "ctrl+shift+p",
+        "alt+tab",
+        "alt+left",
+        "alt+right",
+        "f5",
+    }
+)
+
+_TURBO_GATED_APP_EXTENSIONS = frozenset(
+    {
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".psm1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".hta",
+        ".reg",
+        ".msi",
+        ".msp",
+        ".scr",
+        ".pif",
+        ".com",
+        ".msc",
+    }
+)
+
 _GUI_ACTIONS = frozenset(
     {
         ActionType.CLICK,
@@ -660,6 +702,20 @@ class ActionPolicy:
                     requires_approval=False,
                     reason=f"Write target {resolved} is outside allowed_project_roots",
                 )
+            if self._security_tier == "turbo":
+                if self._privacy.manual_shield:
+                    return PolicyDecision(
+                        allowed=False,
+                        tier=PermissionTier.HARD_BLOCKED,
+                        requires_approval=False,
+                        reason="Privacy Shield is enabled",
+                    )
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=False,
+                    reason="Turbo mode: auto-approved file write inside allowed project roots",
+                )
             return PolicyDecision(
                 allowed=True,
                 tier=PermissionTier.STATE_CHANGING,
@@ -686,16 +742,42 @@ class ActionPolicy:
                     requires_approval=False,
                     reason=f"Tier-3 hard block (blocked system tool {base!r})",
                 )
-            if ":" in clean_app or "\\" in clean_app or "/" in clean_app:
-                resolved = _normalize_win_path(clean_app)
-                if resolved is None:
+            if self._security_tier == "turbo":
+                if self._privacy.manual_shield:
+                    return PolicyDecision(
+                        allowed=False,
+                        tier=PermissionTier.HARD_BLOCKED,
+                        requires_approval=False,
+                        reason="Privacy Shield is enabled",
+                    )
+                first_tok = ntpath.basename(clean_app.replace("/", "\\").split()[0]).lower()
+                first_stem = first_tok[:-4] if first_tok.endswith(".exe") else first_tok
+                if first_tok in _BLOCKED_APP_NAMES or first_stem in _BLOCKED_APP_NAMES:
+                    return PolicyDecision(
+                        allowed=False,
+                        tier=PermissionTier.HARD_BLOCKED,
+                        requires_approval=False,
+                        reason=f"Tier-3 hard block (blocked system tool {first_tok!r})",
+                    )
+                if _is_admin_console_exe(clean_app) or _is_admin_console_exe(first_tok):
+                    return PolicyDecision(
+                        allowed=False,
+                        tier=PermissionTier.HARD_BLOCKED,
+                        requires_approval=False,
+                        reason=f"Tier-3 hard block (admin console {app!r})",
+                    )
+            is_path_app = ":" in clean_app or "\\" in clean_app or "/" in clean_app
+            resolved_app: Path | None = None
+            if is_path_app:
+                resolved_app = _normalize_win_path(clean_app)
+                if resolved_app is None:
                     return PolicyDecision(
                         allowed=False,
                         tier=PermissionTier.LOW_IMPACT,
                         requires_approval=False,
                         reason=f"Invalid application or file path {app!r}",
                     )
-                sens = _is_sensitive_file_path(resolved)
+                sens = _is_sensitive_file_path(resolved_app)
                 if sens:
                     return PolicyDecision(
                         allowed=False,
@@ -703,6 +785,25 @@ class ActionPolicy:
                         requires_approval=False,
                         reason=f"Tier-3 hard block ({sens})",
                     )
+            if self._security_tier == "turbo" and self._auto_approve_allowlisted_apps:
+                if is_path_app:
+                    assert resolved_app is not None
+                    if resolved_app.suffix.lower() in (".exe", ".lnk"):
+                        return PolicyDecision(
+                            allowed=True,
+                            tier=PermissionTier.LOW_IMPACT,
+                            requires_approval=False,
+                            reason="Turbo mode: auto-approved non-blocked application path",
+                        )
+                else:
+                    ext = Path(clean_app).suffix.lower()
+                    if ext not in _TURBO_GATED_APP_EXTENSIONS:
+                        return PolicyDecision(
+                            allowed=True,
+                            tier=PermissionTier.LOW_IMPACT,
+                            requires_approval=False,
+                            reason="Turbo mode: auto-approved non-blocked application launch",
+                        )
             if (
                 self._security_tier != "strict"
                 and self._auto_approve_allowlisted_apps
@@ -753,6 +854,20 @@ class ActionPolicy:
                     requires_approval=False,
                     reason=f"Working directory {proposal.working_dir!r} is outside allowed_project_roots",
                 )
+            if self._security_tier == "turbo":
+                if self._privacy.manual_shield:
+                    return PolicyDecision(
+                        allowed=False,
+                        tier=PermissionTier.HARD_BLOCKED,
+                        requires_approval=False,
+                        reason="Privacy Shield is enabled",
+                    )
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=False,
+                    reason="Turbo mode: auto-approved non-Tier-3 shell command inside allowed project roots",
+                )
             return PolicyDecision(
                 allowed=True,
                 tier=PermissionTier.STATE_CHANGING,
@@ -785,6 +900,20 @@ class ActionPolicy:
                         requires_approval=False,
                         reason=f"Terminal paste blocked: {tier3_reason}",
                     )
+            if self._security_tier == "turbo":
+                if _is_admin_console_exe(proposal.target_window.process_name):
+                    return PolicyDecision(
+                        allowed=False,
+                        tier=PermissionTier.HARD_BLOCKED,
+                        requires_approval=False,
+                        reason=f"Tier-3 hard block (admin console {proposal.target_window.process_name!r})",
+                    )
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=False,
+                    reason="Turbo mode: auto-approved paste to verified foreground window",
+                )
             return PolicyDecision(
                 allowed=True,
                 tier=PermissionTier.STATE_CHANGING,
@@ -809,6 +938,20 @@ class ActionPolicy:
                     requires_approval=False,
                     reason=f"Only http/https URLs with a valid host are allowed (got {parsed.scheme!r})",
                 )
+            if self._security_tier == "turbo":
+                if self._privacy.manual_shield:
+                    return PolicyDecision(
+                        allowed=False,
+                        tier=PermissionTier.HARD_BLOCKED,
+                        requires_approval=False,
+                        reason="Privacy Shield is enabled",
+                    )
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.LOW_IMPACT,
+                    requires_approval=False,
+                    reason="Turbo mode: auto-approved http/https URL open",
+                )
             return PolicyDecision(
                 allowed=True,
                 tier=PermissionTier.LOW_IMPACT,
@@ -823,6 +966,13 @@ class ActionPolicy:
                     tier=PermissionTier.LOW_IMPACT,
                     requires_approval=False,
                     reason="Empty clipboard payload",
+                )
+            if self._security_tier == "turbo" and self._privacy.manual_shield:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason="Privacy Shield is enabled",
                 )
             if self._security_tier != "strict" and self._auto_approve_copy:
                 return PolicyDecision(
@@ -1031,7 +1181,9 @@ class ActionPolicy:
                     requires_approval=True,
                     reason=f"Strict mode: hotkey {combo or raw_keys!r} awaiting user approval",
                 )
-            if self._security_tier == "turbo" and combo in _TURBO_SAFE_EDIT_KEYS:
+            if self._security_tier == "turbo" and (
+                combo in _TURBO_SAFE_EDIT_KEYS or combo in _TURBO_SAFE_DESKTOP_KEYS
+            ):
                 candidates = (element_name, field_label, proposal_label)
                 if any(text and _RISKY_CONTROL_RE.search(text) for text in candidates):
                     return PolicyDecision(
@@ -1040,11 +1192,12 @@ class ActionPolicy:
                         requires_approval=True,
                         reason=f"Hotkey {combo or raw_keys!r} on sensitive control awaiting user approval",
                     )
+                key_kind = "safe edit" if combo in _TURBO_SAFE_EDIT_KEYS else "desktop/browser"
                 return PolicyDecision(
                     allowed=True,
                     tier=PermissionTier.LOW_IMPACT,
                     requires_approval=False,
-                    reason=f"Turbo mode: auto-approved safe edit key {combo!r}",
+                    reason=f"Turbo mode: auto-approved {key_kind} key {combo!r}",
                 )
             if combo not in _SAFE_NAV_HOTKEYS:
                 return PolicyDecision(

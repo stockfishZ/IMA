@@ -105,10 +105,10 @@ class OrbWindow(QWidget):
             "IMA · Click to chat · Double-click to talk · Drag to move · Right-click for History"
         )
 
-        # Initial resting spot at bottom-right above Windows taskbar
+        # Initial resting spot at top-right corner of the work area
         work_area = screen_work_area()
         init_x = work_area[2] - self.ORB_CANVAS_SIZE - self.EDGE_MARGIN
-        init_y = work_area[3] - self.ORB_CANVAS_SIZE - self.EDGE_MARGIN - 24.0
+        init_y = work_area[1] + self.EDGE_MARGIN
         init_x, init_y = clamp_to_work_area(
             init_x, init_y, self.ORB_CANVAS_SIZE, work_area, margin=self.EDGE_MARGIN
         )

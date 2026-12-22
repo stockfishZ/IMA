@@ -585,6 +585,7 @@ class HudWindow(QWidget):
         self._anchor_center: QPoint | None = None
         self._last_fitted_size: tuple[int, int] = (0, 0)
         self._capsule_mode = "listening"
+        self._transcript_is_placeholder = True
         self._assistant_mode: str = "buddy"
         self._live_mic_active: bool = False
 
@@ -773,6 +774,7 @@ class HudWindow(QWidget):
         listen_layout.addWidget(self._live_waveform, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.transcript_label = QLabel("Speak now…", self._listen_page)
+        self.transcript_label.setTextFormat(Qt.TextFormat.PlainText)
         self.transcript_label.setWordWrap(True)
         self.transcript_label.setFont(answer_font)
         listen_layout.addWidget(self.transcript_label, 1, Qt.AlignmentFlag.AlignVCenter)
@@ -1115,21 +1117,51 @@ class HudWindow(QWidget):
         anchor_center: QPoint | None = None,
     ) -> None:
         """Display the Skydive Dynamic-Island listening pill."""
+        already_listening = (
+            self.isVisible()
+            and self._capsule_mode == "listening"
+            and self._stack.currentWidget() is self._listen_page
+        )
         self._capsule_mode = "listening"
         pal = get_palette(self._theme, self._reduce_transparency)
-        self._refresh_capsule_style(pal=pal)
         if anchor_center is not None:
             self._anchor_center = anchor_center
 
         clean = (transcript or "").strip()
-        if not clean or clean.rstrip(".…").lower() == "listening":
-            self.transcript_label.setText("Speak now…")
-            self.transcript_label.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
-        else:
-            self.transcript_label.setText(clean)
-            self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
-        self.transcript_label.setVisible(True)
-        self.transcript_label.setWordWrap(len(self.transcript_label.text()) > 38)
+        is_placeholder = not clean or clean.rstrip(".…").lower() == "listening"
+        display_text = "Speak now…" if is_placeholder else clean
+        text_color = pal.ink_3 if is_placeholder else pal.ink
+
+        if not already_listening:
+            self._refresh_capsule_style(pal=pal)
+
+        placeholder_changed = self._transcript_is_placeholder != is_placeholder
+        text_changed = self.transcript_label.text() != display_text
+        if not already_listening or placeholder_changed:
+            self._transcript_is_placeholder = is_placeholder
+            self.transcript_label.setStyleSheet(f"color: {text_color}; background: transparent;")
+        if not already_listening or text_changed:
+            self.transcript_label.setText(display_text)
+            self.transcript_label.setToolTip("" if is_placeholder else clean)
+            self.transcript_label.setWordWrap(len(display_text) > 38)
+        if not already_listening:
+            self.transcript_label.setVisible(True)
+
+        if already_listening:
+            if text_changed or placeholder_changed:
+                self._root_layout.activate()
+                hint = self.sizeHint()
+                target_w = max(260, min(468, hint.width()))
+                target_h = max(44, hint.height())
+                need_w = max(self.width(), target_w)
+                need_h = max(self.height(), target_h) if self.transcript_label.wordWrap() else target_h
+                if need_w != self.width() or need_h != self.height():
+                    self.resize(need_w, need_h)
+                    pos = self._target_position(self.width(), self.height())
+                    if pos is not None:
+                        self.move(pos)
+                self.update()
+            return
 
         self._fit_and_anchor_pill()
         self._set_capsule_anim_active(True)

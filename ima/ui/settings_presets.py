@@ -112,8 +112,8 @@ SECURITY_TIER_HINTS: dict[str, str] = {
     "strict": "Confirms every click, copy, and app launch.",
     "balanced": "Auto-runs safe clicks, copy, and allowlisted apps.",
     "turbo": (
-        "Also auto-types and presses Enter/Ctrl+S outside terminals. "
-        "Passwords, UIPI & destructive actions stay blocked."
+        "Auto-runs apps, URLs, paste, workspace writes/shell, typing & common keys. "
+        "Passwords, UIPI, terminals & Tier-3 stay blocked or gated."
     ),
 }
 

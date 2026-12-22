@@ -424,3 +424,120 @@ def test_recorder_ignores_stale_partial_result_after_speech_resumes() -> None:
     assert _wav_duration_ms(wav_bytes) >= 1200.0
     assert rec.last_partial_text != "stop"
 
+
+def test_recorder_on_partial_fires_mid_speech_and_during_pauses() -> None:
+    partials: list[str] = []
+    partial_events = [threading.Event() for _ in range(3)]
+    stt_calls = [0]
+    responses = ["stop", "open chrome", "open chrome now"]
+
+    def partial_stt(_wav_bytes: bytes) -> str:
+        idx = stt_calls[0]
+        stt_calls[0] += 1
+        text = responses[min(idx, len(responses) - 1)]
+        if idx < len(partial_events):
+            partial_events[idx].set()
+        return text
+
+    def on_partial(text: str) -> None:
+        partials.append(text)
+
+    def source(frame_len: int, _cancel):
+        for _ in range(5):
+            yield _tone(0)
+        # 50 frames of continuous speech (1.5s):
+        # - mid-speech #1 triggers once len(captured) >= 15 (speech_frame ~10), returns "stop" (must NOT abort!)
+        # - mid-speech #2 triggers ~20 frames (600ms) later
+        for i in range(50):
+            yield _tone(9000)
+            if i == 11:
+                partial_events[0].wait(timeout=2.0)
+                time.sleep(0.02)
+            elif i == 32:
+                partial_events[1].wait(timeout=2.0)
+                time.sleep(0.02)
+        # Pause triggers pause-peek #3
+        for i in range(45):
+            yield _tone(0)
+            if i == 15:
+                partial_events[2].wait(timeout=2.0)
+                time.sleep(0.02)
+
+    rec = AudioRecorder(
+        sample_rate=SR,
+        silence_ms=1200,
+        noise_escape_enabled=False,
+        smart_endpoint_enabled=True,
+        mid_speech_peek_ms=600,
+        on_partial=on_partial,
+        frame_source=source,
+    )
+    wav_bytes = rec.record_until_silence(max_seconds=10.0, partial_stt_fn=partial_stt)
+    assert wav_bytes[:4] == b"RIFF"
+    # Mid-speech "stop" must NOT abort early; pause peek still completes the utterance.
+    assert _wav_duration_ms(wav_bytes) >= 1700.0
+    assert stt_calls[0] >= 3
+    assert "stop" in partials
+    assert "open chrome" in partials
+    assert "open chrome now" in partials
+
+
+def test_recorder_on_partial_throttles_to_single_inflight_thread_and_ignores_exceptions() -> None:
+    lock = threading.Lock()
+    active = [0]
+    max_active = [0]
+    first_started = threading.Event()
+    release_first = threading.Event()
+    first_done = threading.Event()
+    callback_calls: list[str] = []
+
+    def slow_partial(_wav_bytes: bytes) -> str:
+        with lock:
+            active[0] += 1
+            max_active[0] = max(max_active[0], active[0])
+        try:
+            first_started.set()
+            release_first.wait(timeout=2.0)
+            return "live words"
+        finally:
+            with lock:
+                active[0] -= 1
+            first_done.set()
+
+    def boom_on_partial(text: str) -> None:
+        callback_calls.append(text)
+        raise RuntimeError("ui callback boom")
+
+    def source(frame_len: int, _cancel):
+        for _ in range(5):
+            yield _tone(0)
+        # Keep speaking past multiple 600ms intervals while the 1st STT thread is blocked
+        for i in range(60):
+            yield _tone(9000)
+            if i == 11:
+                first_started.wait(timeout=2.0)
+        # Still blocked into the pause; must NOT pile up a second overlapping thread
+        for i in range(45):
+            yield _tone(0)
+            if i == 14:
+                release_first.set()
+                first_done.wait(timeout=2.0)
+                time.sleep(0.02)
+
+    rec = AudioRecorder(
+        sample_rate=SR,
+        silence_ms=1200,
+        noise_escape_enabled=False,
+        smart_endpoint_enabled=True,
+        mid_speech_peek_ms=600,
+        on_partial=boom_on_partial,
+        frame_source=source,
+    )
+    wav_bytes = rec.record_until_silence(max_seconds=10.0, partial_stt_fn=slow_partial)
+    assert wav_bytes[:4] == b"RIFF"
+    assert rec.last_error is None
+    assert max_active[0] == 1
+    assert callback_calls
+    assert callback_calls[0] == "live words"
+
+

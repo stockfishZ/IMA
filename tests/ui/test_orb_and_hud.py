@@ -931,3 +931,65 @@ def test_history_drawer_uses_plain_text_and_formats_latex_preview(qtbot) -> None
     assert "$" not in preview_label.text()
     assert r"\Omega" not in preview_label.text()
     assert "<b>hi</b>" in preview_label.text()
+
+
+def test_orb_default_spawn_is_top_right(qtbot) -> None:
+    orb = OrbWindow(settings=ImaSettings(gateway_url="https://example.trycloudflare.com"))
+    qtbot.addWidget(orb)
+    work_area = screen_work_area()
+    expected_x = int(round(work_area[2] - orb.ORB_CANVAS_SIZE - orb.EDGE_MARGIN))
+    expected_y = int(round(work_area[1] + orb.EDGE_MARGIN))
+    assert orb.x() == expected_x
+    assert orb.y() == expected_y
+
+
+def test_hud_show_listening_live_updates_plain_text_and_no_flicker(qtbot, monkeypatch) -> None:
+    hud = HudWindow(theme=GlassTheme.DARK)
+    qtbot.addWidget(hud)
+
+    hud.show_listening("", anchor_center=QPoint(1000, 600))
+    assert hud.isVisible()
+    assert hud.capsule_mode == "listening"
+    assert hud.transcript_label.textFormat() == Qt.TextFormat.PlainText
+    assert hud.transcript_label.text() == "Speak now…"
+    assert hud.transcript_label.toolTip() == ""
+
+    style_calls = [0]
+    reveal_calls = [0]
+    orig_style = hud._refresh_capsule_style
+    orig_reveal = hud._reveal
+
+    def _spy_style(*args, **kwargs):
+        style_calls[0] += 1
+        return orig_style(*args, **kwargs)
+
+    def _spy_reveal(*args, **kwargs):
+        reveal_calls[0] += 1
+        return orig_reveal(*args, **kwargs)
+
+    monkeypatch.setattr(hud, "_refresh_capsule_style", _spy_style)
+    monkeypatch.setattr(hud, "_reveal", _spy_reveal)
+
+    w0 = hud.width()
+    hud.show_listening("<b>hello</b>")
+    assert hud.transcript_label.text() == "<b>hello</b>"
+    assert hud.transcript_label.toolTip() == "<b>hello</b>"
+    assert style_calls[0] == 0
+    assert reveal_calls[0] == 0
+
+    w1 = hud.width()
+    assert w0 <= w1 <= 468
+    hud.show_listening("<b>hello</b> world, this is a longer live utterance")
+    w2 = hud.width()
+    assert w1 <= w2 <= 468
+    assert hud.height() >= 44
+    assert style_calls[0] == 0
+    assert reveal_calls[0] == 0
+
+    hud.show_listening("hi")
+    assert hud.transcript_label.text() == "hi"
+    assert hud.transcript_label.toolTip() == "hi"
+    assert hud.width() >= w2
+    assert style_calls[0] == 0
+    assert reveal_calls[0] == 0
+

@@ -195,6 +195,7 @@ class AudioRecorder:
         device: str | int | None = None,
         frame_source: FrameSource | None = None,
         on_rms: Callable[[float], None] | None = None,
+        on_partial: Callable[[str], None] | None = None,
         ignore_leading_ms: int = 0,
         adaptive_silence_ms: int | None = None,
         use_room_ear: bool = True,
@@ -204,6 +205,7 @@ class AudioRecorder:
         short_app_silence_ms: int = 600,
         min_speech_ms: int = 150,
         partial_check_ms: int = 350,
+        mid_speech_peek_ms: int = 600,
     ) -> None:
         self.sample_rate = sample_rate
         self.frame_ms = frame_ms
@@ -218,6 +220,7 @@ class AudioRecorder:
         self.noise_steady_db = noise_steady_db
         self.device = resolve_input_device(device) if device not in (None, "") else None
         self.on_rms = on_rms
+        self.on_partial = on_partial
         self.ignore_leading_ms = max(0, int(ignore_leading_ms))
         self.adaptive_silence_ms = adaptive_silence_ms
         self.use_room_ear = bool(use_room_ear)
@@ -227,6 +230,7 @@ class AudioRecorder:
         self.short_app_silence_ms = max(0, int(short_app_silence_ms))
         self.min_speech_ms = max(0, int(min_speech_ms))
         self.partial_check_ms = max(0, int(partial_check_ms))
+        self.mid_speech_peek_ms = max(0, int(mid_speech_peek_ms))
         self.last_partial_text: str = ""
         self.last_error: str | None = None
         self._frame_source: FrameSource = frame_source or _sounddevice_frames(sample_rate, device=self.device)
@@ -268,10 +272,14 @@ class AudioRecorder:
         min_speech_s = self.min_speech_ms / 1000.0
         click_check_s = max(0.35, self.partial_check_ms / 1000.0) if self.partial_check_ms > 0 else 0.35
         partial_check_s = self.partial_check_ms / 1000.0
+        mid_peek_s = self.mid_speech_peek_ms / 1000.0
+        mid_peek_reset_frames = max(1, int(math.ceil(mid_peek_s / frame_s))) if mid_peek_s > 0 else 1
         on_rms = self.on_rms
+        on_partial = self.on_partial
         use_room_ear = self.use_room_ear
         ear = RoomEar(min_start_thresh=self.energy_threshold) if use_room_ear else None
         smart_enabled = self.smart_endpoint_enabled and partial_stt_fn is not None
+        mid_peek_enabled = mid_peek_s > 0 and partial_stt_fn is not None and on_partial is not None
 
         def cancelled() -> bool:
             return cancel_event is not None and cancel_event.is_set()
@@ -298,50 +306,100 @@ class AudioRecorder:
 
         state_lock = threading.Lock()
         pause_gen = 0
+        talk_gen = 0
+        spawn_seq = 0
+        latest_emitted_seq = 0
         partial_started_for_gen = -1
+        partial_in_flight = False
+        recording_done = False
+        last_mid_peek_frame = -mid_peek_reset_frames
         dynamic_silence_s = effective_base_s
         stop_on_partial = False
 
-        def _spawn_partial_check(gen_id: int, frames_copy: list[np.ndarray]) -> None:
+        def _spawn_partial_check(
+            gen_id: int,
+            frames_copy: list[np.ndarray],
+            *,
+            is_mid_speech: bool,
+            seq_id: int,
+            talk_gen_id: int,
+        ) -> None:
+            nonlocal partial_in_flight
             assert partial_stt_fn is not None
 
             def _worker() -> None:
-                nonlocal dynamic_silence_s, stop_on_partial
+                nonlocal dynamic_silence_s, stop_on_partial, partial_in_flight, latest_emitted_seq
+                emit_text: str | None = None
                 try:
                     if cancelled():
                         return
                     with state_lock:
-                        if gen_id != pause_gen:
+                        if recording_done or talk_gen_id != talk_gen:
+                            return
+                        if not is_mid_speech and gen_id != pause_gen:
                             return
                     combined_part = normalize_pcm16(np.concatenate(frames_copy))
                     pcm_part = combined_part.astype("<i2", copy=False).tobytes()
                     wav_part = pcm16_to_wav(pcm_part, self.sample_rate)
                     text = partial_stt_fn(wav_part)
+                    if not isinstance(text, str):
+                        text = "" if text is None else str(text)
+                    clean = text.strip()
+                    if is_mid_speech:
+                        if not cancelled() and clean:
+                            with state_lock:
+                                if (
+                                    not recording_done
+                                    and talk_gen_id == talk_gen
+                                    and seq_id > latest_emitted_seq
+                                ):
+                                    latest_emitted_seq = seq_id
+                                    self.last_partial_text = clean
+                                    emit_text = clean
+                    elif is_stop_phrase(text):
+                        with state_lock:
+                            if not recording_done and talk_gen_id == talk_gen and gen_id == pause_gen:
+                                self.last_partial_text = text
+                                stop_on_partial = True
+                                if not cancelled() and clean and seq_id > latest_emitted_seq:
+                                    latest_emitted_seq = seq_id
+                                    emit_text = clean
+                    else:
+                        next_silence_s = incomplete_pause_seconds(
+                            text,
+                            base_silence_s=effective_base_s,
+                            unfinished_silence_s=self.unfinished_silence_ms / 1000.0,
+                            object_silence_s=self.object_silence_ms / 1000.0,
+                            short_app_silence_s=self.short_app_silence_ms / 1000.0,
+                        )
+                        with state_lock:
+                            if not recording_done and talk_gen_id == talk_gen and gen_id == pause_gen:
+                                self.last_partial_text = text
+                                dynamic_silence_s = next_silence_s
+                                if not cancelled() and clean and seq_id > latest_emitted_seq:
+                                    latest_emitted_seq = seq_id
+                                    emit_text = clean
                 except Exception as exc:
                     log.debug("Partial STT endpoint check failed: %s", exc)
-                    return
-                if not isinstance(text, str):
-                    text = "" if text is None else str(text)
-                if is_stop_phrase(text):
+                finally:
                     with state_lock:
-                        if gen_id == pause_gen:
-                            self.last_partial_text = text
-                            stop_on_partial = True
-                    return
-                next_silence_s = incomplete_pause_seconds(
-                    text,
-                    base_silence_s=effective_base_s,
-                    unfinished_silence_s=self.unfinished_silence_ms / 1000.0,
-                    object_silence_s=self.object_silence_ms / 1000.0,
-                    short_app_silence_s=self.short_app_silence_ms / 1000.0,
-                )
-                with state_lock:
-                    if gen_id == pause_gen:
-                        self.last_partial_text = text
-                        dynamic_silence_s = next_silence_s
+                        partial_in_flight = False
+                if emit_text and on_partial is not None and not cancelled():
+                    with state_lock:
+                        still_active = not recording_done and talk_gen_id == talk_gen
+                    if still_active:
+                        try:
+                            on_partial(emit_text)
+                        except Exception:
+                            pass
 
-            thread = threading.Thread(target=_worker, name="ima-partial-stt", daemon=True)
-            thread.start()
+            try:
+                thread = threading.Thread(target=_worker, name="ima-partial-stt", daemon=True)
+                thread.start()
+            except Exception as exc:
+                with state_lock:
+                    partial_in_flight = False
+                log.debug("Failed to start partial STT thread: %s", exc)
 
         try:
             for frame in self._frame_source(frame_len, cancel_event):
@@ -444,6 +502,29 @@ class AudioRecorder:
                             else:
                                 steady_lo = steady_hi = db
                                 steady_frames = 1
+                        if (
+                            mid_peek_enabled
+                            and len(captured) >= 15
+                            and (speech_frames - last_mid_peek_frame) * frame_s >= mid_peek_s - 1e-9
+                        ):
+                            do_mid_spawn = False
+                            with state_lock:
+                                if not partial_in_flight:
+                                    partial_in_flight = True
+                                    last_mid_peek_frame = speech_frames
+                                    spawn_seq += 1
+                                    my_seq = spawn_seq
+                                    my_talk_gen = talk_gen
+                                    my_pause_gen = pause_gen
+                                    do_mid_spawn = True
+                            if do_mid_spawn:
+                                _spawn_partial_check(
+                                    my_pause_gen,
+                                    list(captured),
+                                    is_mid_speech=True,
+                                    seq_id=my_seq,
+                                    talk_gen_id=my_talk_gen,
+                                )
                     else:
                         steady_frames = 0
                         trailing_silence += 1
@@ -475,20 +556,34 @@ class AudioRecorder:
                                 ear.clear_voice_state()
                             with state_lock:
                                 pause_gen += 1
+                                talk_gen += 1
                                 dynamic_silence_s = effective_base_s
                                 stop_on_partial = False
+                            last_mid_peek_frame = -mid_peek_reset_frames
                             if pre_seen >= no_speech_frames:
                                 return b""
                             continue
 
                         if smart_enabled and quiet_s >= partial_check_s - 1e-9:
+                            gen_to_run = -1
+                            my_seq = -1
+                            my_talk_gen = -1
                             with state_lock:
-                                should_spawn = partial_started_for_gen != pause_gen
-                                if should_spawn:
+                                if partial_started_for_gen != pause_gen and not partial_in_flight:
+                                    partial_in_flight = True
                                     partial_started_for_gen = pause_gen
                                     gen_to_run = pause_gen
-                            if should_spawn:
-                                _spawn_partial_check(gen_to_run, list(captured))
+                                    spawn_seq += 1
+                                    my_seq = spawn_seq
+                                    my_talk_gen = talk_gen
+                            if gen_to_run >= 0:
+                                _spawn_partial_check(
+                                    gen_to_run,
+                                    list(captured),
+                                    is_mid_speech=False,
+                                    seq_id=my_seq,
+                                    talk_gen_id=my_talk_gen,
+                                )
 
                     with state_lock:
                         cur_dynamic_silence_s = dynamic_silence_s
@@ -509,6 +604,9 @@ class AudioRecorder:
             self.last_error = f"{type(exc).__name__}: {exc}"
             log.warning("Audio capture unavailable: %s", self.last_error)
             return b""
+        finally:
+            with state_lock:
+                recording_done = True
 
         if cancelled() or not captured:
             return b""

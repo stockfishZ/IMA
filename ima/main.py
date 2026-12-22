@@ -127,6 +127,7 @@ class ImaController(
     _wake_signal = Signal(str)
     _kill_signal = Signal()
     _audio_rms_signal = Signal(float)
+    _partial_text_signal = Signal(str)
     _kill_registered_signal = Signal(bool, str)
     _tts_speaking_signal = Signal(bool)
     _cursor_signal = Signal(int, int, bool, str)
@@ -282,6 +283,7 @@ class ImaController(
             smart_endpoint_enabled=self.settings.vad_smart_endpoint_enabled,
             unfinished_silence_ms=self.settings.vad_unfinished_silence_ms,
             on_rms=self._on_audio_rms_from_thread,
+            on_partial=self._on_partial_text_from_thread,
         )
         self.tts = tts or LocalTTS(
             enabled=self.settings.tts_enabled,
@@ -400,6 +402,7 @@ class ImaController(
         self._wake_signal.connect(self._on_wake_qt)
         self._kill_signal.connect(self._on_kill_qt)
         self._audio_rms_signal.connect(self._on_audio_rms_qt)
+        self._partial_text_signal.connect(self._on_partial_text_qt)
         self._kill_registered_signal.connect(self._on_kill_registered_qt)
         self._tts_speaking_signal.connect(self._on_tts_speaking_qt)
         self._cursor_signal.connect(self._on_cursor_qt)
@@ -680,6 +683,26 @@ class ImaController(
     def _reset_audio_level(self) -> None:
         self.last_audio_rms = 0.0
         self.audio_rms_changed.emit(0.0)
+
+    def _on_partial_text_from_thread(self, text: str) -> None:
+        """Thread-safe live partial transcript callback from AudioRecorder."""
+        if self._stopped or self._record_cancel_event.is_set() or self._turn_cancel_event.is_set():
+            return
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return
+        self._partial_text_signal.emit(clean)
+
+    def _on_partial_text_qt(self, text: str) -> None:
+        if self._stopped or self._record_cancel_event.is_set() or self._turn_cancel_event.is_set():
+            return
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return
+        in_chat = bool(self.hud.is_chat_mode()) if hasattr(self.hud, "is_chat_mode") else False
+        mode = getattr(self.hud, "capsule_mode", "")
+        if self.orb.state == ImaState.LISTENING or (self.hud.isVisible() and not in_chat and mode == "listening"):
+            self.hud.show_listening(clean, anchor_center=self.orb.center_point())
 
     def _begin_tts_gen(self) -> int:
         self._tts_gen += 1
