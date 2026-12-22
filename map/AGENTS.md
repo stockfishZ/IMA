@@ -1,11 +1,12 @@
 # IMA System Map
 
-Citation-only map of the `v2.1` codebase. The code in `ima/`, `colab/`, and `tests/` is always the source of truth.
+Citation-only map and architecture contract for the `v2.1.1` codebase. The code in `ima/`, `colab/`, and `tests/` is always the source of truth.
 
 ## Start here
 
 | File | Purpose |
 |---|---|
+| [architecture.md](architecture.md) | Binding rules for where new code goes, layering, file sizes, and shims |
 | [CONTEXT.md](CONTEXT.md) | Ground-truth branch rule, universe tags, known doc drift, end-of-task sync |
 | [effects/CONTEXT.md](effects/CONTEXT.md) | First-order change-impact table + targeted `pytest` files |
 | [objects/_index.md](objects/_index.md) | Generated index of core noun cards |

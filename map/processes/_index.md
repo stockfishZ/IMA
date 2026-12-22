@@ -2,4 +2,4 @@
 # Processes
 
 - [Hands & Safety Gate](hands-and-safety.md) - Action proposal, security tier policy, acting lock, takeover guard, execution, and audit (verified)
-- [Turn Loop](turn-loop.md) - End-to-end voice/text turn loop inside ImaController (verified)
+- [Turn Loop](turn-loop.md) - End-to-end voice/text turn loop across ima/controller/ and ImaController (verified)

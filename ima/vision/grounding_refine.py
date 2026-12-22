@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Sequence
 
-from ima.ui.guide_grammar import AnnotationKind, _normalize_kind
+from ima.vision.guide_grammar import AnnotationKind, _normalize_kind
 
 log = logging.getLogger(__name__)
 

@@ -142,7 +142,11 @@ def test_settings_dialog_local_only_keeps_allow_cloud_tts_false_when_selecting_e
 
 
 def test_preview_voice_is_single_definition_and_enables_cloud_preview_when_not_local_only() -> None:
-    src = inspect.getsource(ImaController)
+    src = "\n".join(
+        inspect.getsource(cls)
+        for cls in ImaController.__mro__
+        if cls is not object and cls.__module__.startswith("ima.")
+    )
     assert src.count("def preview_voice(") == 1
 
     calls: list[tuple[str, object]] = []

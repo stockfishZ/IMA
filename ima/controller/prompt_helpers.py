@@ -1,0 +1,1002 @@
+"""Prompt formatting, payload normalization, loop pruning, and URL/sync helpers."""
+
+from __future__ import annotations
+
+import inspect
+import json
+import logging
+import ntpath
+import os
+import re
+import sys
+import uuid
+from pathlib import (
+    Path,
+    PurePosixPath,
+)
+from typing import Any
+from urllib.parse import urlparse
+
+from ima.actions.policy import _GUI_ACTIONS
+from ima.audio.wake_word import parse_hotkey
+from ima.config import ImaSettings
+from ima.models import (
+    ActionProposal,
+    ActionType,
+    AssistantMode,
+    CaptureResult,
+    PermissionTier,
+    WindowInfo,
+)
+from ima.vision.grounding_refine import (
+    crop_box_to_window_box,
+    normalize_box_2d,
+)
+from ima.vision.guide_grammar import rect_from_window_bounds
+
+log = logging.getLogger("ima.main")
+
+
+def _main_attr(name: str, default: Any) -> Any:
+    """Resolve ``name`` through ``ima.main`` so test monkeypatches apply."""
+    mod = sys.modules.get("ima.main")
+    return getattr(mod, name, default) if mod is not None else default
+
+
+_DESIGNATOR_TOKEN_RE = re.compile(r"\b[A-Za-z]{1,3}\d+\b")
+
+
+_FENCED_BLOCK_RE = re.compile(r"```[a-zA-Z0-9_-]*\n(.*?)```", re.DOTALL)
+
+
+_SPICE_LINE_RE = re.compile(r"^\s*(\.(?:param|ac|dc|tran|op|step|meas|model)\b.*)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _friendly_app_name(window: WindowInfo | None) -> str:
+    if window is None:
+        return "window"
+    proc = ntpath.basename((window.process_name or "").replace("/", "\\"))
+    low = proc.lower()
+    if low in ("xviix64.exe", "xviix86.exe", "ltspice.exe"):
+        return "LTspice"
+    if low == "code.exe":
+        return "VS Code"
+    stem = proc[:-4] if low.endswith(".exe") else proc
+    return stem or "window"
+
+
+def _extract_snippet(markdown_text: str, proposal: ActionProposal | None) -> str | None:
+    if proposal is not None and proposal.payload:
+        single = proposal.payload.strip()
+        if "\n" not in single and len(single) <= 120:
+            return single
+    spice_match = _SPICE_LINE_RE.search(markdown_text or "")
+    if spice_match:
+        return spice_match.group(1).strip()
+    fence_match = _FENCED_BLOCK_RE.search(markdown_text or "")
+    if fence_match:
+        first_line = fence_match.group(1).strip().splitlines()[0].strip() if fence_match.group(1).strip() else ""
+        if first_line and len(first_line) <= 120:
+            return first_line
+    return None
+
+
+def _parse_assistant_mode(raw: AssistantMode | str | None) -> AssistantMode:
+    if isinstance(raw, AssistantMode):
+        return raw
+    return AssistantMode.WORK if str(raw or "").strip().lower() == "work" else AssistantMode.BUDDY
+
+
+def _capture_window_rect(capture: CaptureResult | None) -> tuple[int, int, int, int] | None:
+    """Return physical virtual-screen ``(left, top, width, height)`` for ``capture``, never Qt DIPs."""
+    if capture is None:
+        return None
+    if capture.window_rect is not None and capture.window_rect[2] > 0 and capture.window_rect[3] > 0:
+        return (
+            int(capture.window_rect[0]),
+            int(capture.window_rect[1]),
+            int(capture.window_rect[2]),
+            int(capture.window_rect[3]),
+        )
+    if (
+        capture.window is not None
+        and capture.window.rect[2] > capture.window.rect[0]
+        and capture.window.rect[3] > capture.window.rect[1]
+    ):
+        r = rect_from_window_bounds(capture.window.rect)
+        return (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+    return None
+
+
+def _coerce_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _map_norm_point(pt: Any, win_rect: tuple[int, int, int, int] | None) -> tuple[int, int] | None:
+    """Map ``[y, x]`` in ``[0, 1000]`` strictly via physical ``win_rect=(left, top, width, height)``."""
+    if win_rect is None or not isinstance(pt, (list, tuple)) or len(pt) != 2:
+        return None
+    try:
+        ny = max(0.0, min(1000.0, float(pt[0])))
+        nx = max(0.0, min(1000.0, float(pt[1])))
+    except (TypeError, ValueError):
+        return None
+    left, top, width, height = win_rect
+    return (
+        int(round(left + (nx / 1000.0) * width)),
+        int(round(top + (ny / 1000.0) * height)),
+    )
+
+
+def _map_norm_box(box: Any, win_rect: tuple[int, int, int, int] | None) -> tuple[int, int, int, int] | None:
+    """Map ``[ymin, xmin, ymax, xmax]`` in ``[0, 1000]`` to physical ``(left, top, width, height)``."""
+    if win_rect is None or not isinstance(box, (list, tuple)) or len(box) != 4:
+        return None
+    try:
+        y0 = max(0.0, min(1000.0, float(box[0])))
+        x0 = max(0.0, min(1000.0, float(box[1])))
+        y1 = max(0.0, min(1000.0, float(box[2])))
+        x1 = max(0.0, min(1000.0, float(box[3])))
+    except (TypeError, ValueError):
+        return None
+    ymin, ymax = (y0, y1) if y0 <= y1 else (y1, y0)
+    xmin, xmax = (x0, x1) if x0 <= x1 else (x1, x0)
+    left, top, width, height = win_rect
+    bx = int(round(left + (xmin / 1000.0) * width))
+    by = int(round(top + (ymin / 1000.0) * height))
+    bw = max(1, int(round(((xmax - xmin) / 1000.0) * width)))
+    bh = max(1, int(round(((ymax - ymin) / 1000.0) * height)))
+    return (bx, by, bw, bh)
+
+
+def _lookup_ui_element(capture: CaptureResult | None, raw_element_id: Any) -> Any:
+    if capture is None or raw_element_id is None:
+        return None
+    ui_elements = getattr(capture, "ui_elements", None)
+    if ui_elements is None:
+        return None
+    eid = str(raw_element_id).strip()
+    if not eid:
+        return None
+    norm_id = eid if eid.startswith("#") else f"#{eid}"
+    getter = getattr(ui_elements, "get", None)
+    if callable(getter):
+        found = getter(norm_id)
+        if found is not None:
+            return found
+    if isinstance(ui_elements, (list, tuple)):
+        for el in ui_elements:
+            cand = str(getattr(el, "id", "") or "").strip()
+            if cand == norm_id or cand == eid or (cand and (cand if cand.startswith("#") else f"#{cand}") == norm_id):
+                return el
+    return None
+
+
+def _map_zoom_relative_point(
+    pt: Any,
+    inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None,
+) -> list[float] | None:
+    if inspect_crop is None or not isinstance(pt, (list, tuple)) or len(pt) != 2:
+        return None
+    try:
+        py, px = float(pt[0]), float(pt[1])
+    except (TypeError, ValueError):
+        return None
+    crop_rect, image_size = inspect_crop
+    wy, wx, _, _ = crop_box_to_window_box((py, px, py, px), crop_rect, image_size)
+    return [wy, wx]
+
+
+def _map_zoom_relative_box(
+    box: Any,
+    inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None,
+) -> list[float] | None:
+    if inspect_crop is None:
+        return None
+    norm = normalize_box_2d(box)
+    if norm is None:
+        return None
+    crop_rect, image_size = inspect_crop
+    wy0, wx0, wy1, wx1 = crop_box_to_window_box(norm, crop_rect, image_size)
+    return [wy0, wx0, wy1, wx1]
+
+
+def _build_gui_payload(
+    action_type: ActionType,
+    args: dict[str, Any],
+    capture: CaptureResult | None,
+    *,
+    inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None,
+) -> tuple[str, str]:
+    """Resolve GUI args into a physical-pixel JSON payload and concise default label."""
+    target_window = capture.window if capture is not None else None
+    win_rect = _capture_window_rect(capture)
+    gui_data: dict[str, Any] = {}
+    use_zoom = bool(args.get("zoom_relative")) and inspect_crop is not None
+
+    rect: tuple[int, int, int, int] | None = None
+    px_x: int | None = None
+    px_y: int | None = None
+    element_name = str(args.get("element_name") or "").strip()
+    element_role = str(args.get("element_role") or "").strip()
+
+    raw_eid = args.get("element_id")
+    if raw_eid is not None and str(raw_eid).strip():
+        gui_data["element_id"] = str(raw_eid).strip()
+        el = _lookup_ui_element(capture, raw_eid)
+        if el is not None:
+            el_rect = getattr(el, "rect", None)
+            if isinstance(el_rect, (list, tuple)) and len(el_rect) == 4:
+                rv = [_coerce_int(v) for v in el_rect]
+                if all(v is not None for v in rv) and rv[2] > 0 and rv[3] > 0:  # type: ignore[operator]
+                    rect = (int(rv[0]), int(rv[1]), int(rv[2]), int(rv[3]))  # type: ignore[arg-type]
+                    px_x = rect[0] + rect[2] // 2
+                    px_y = rect[1] + rect[3] // 2
+            if not element_name:
+                element_name = str(getattr(el, "name", "") or "").strip()
+            if not element_role:
+                element_role = str(getattr(el, "role", "") or "").strip()
+
+    if px_x is None or px_y is None:
+        raw_pt = args.get("point_2d") or args.get("start_point_2d")
+        if use_zoom and raw_pt is not None:
+            raw_pt = _map_zoom_relative_point(raw_pt, inspect_crop) or raw_pt
+        mapped_pt = _map_norm_point(raw_pt, win_rect)
+        if mapped_pt is not None:
+            px_x, px_y = mapped_pt
+
+    if rect is None and "box_2d" in args:
+        raw_box = args.get("box_2d")
+        if use_zoom and raw_box is not None:
+            raw_box = _map_zoom_relative_box(raw_box, inspect_crop) or raw_box
+        mapped_box = _map_norm_box(raw_box, win_rect)
+        if mapped_box is not None:
+            rect = mapped_box
+            if px_x is None or px_y is None:
+                px_x = rect[0] + rect[2] // 2
+                px_y = rect[1] + rect[3] // 2
+
+    if px_x is None:
+        px_x = _coerce_int(args.get("x", args.get("x1")))
+    if px_y is None:
+        px_y = _coerce_int(args.get("y", args.get("y1")))
+
+    if rect is not None:
+        gui_data["rect"] = [rect[0], rect[1], rect[2], rect[3]]
+    if px_x is not None:
+        gui_data["x"] = px_x
+    if px_y is not None:
+        gui_data["y"] = px_y
+
+    if action_type == ActionType.DRAG:
+        raw_end_pt = args.get("to_point_2d") or args.get("end_point_2d")
+        if use_zoom and raw_end_pt is not None:
+            raw_end_pt = _map_zoom_relative_point(raw_end_pt, inspect_crop) or raw_end_pt
+        end_pt = _map_norm_point(raw_end_pt, win_rect)
+        if end_pt is not None:
+            px_x2, px_y2 = end_pt
+        else:
+            raw_end_box = args.get("to_box_2d")
+            if use_zoom and raw_end_box is not None:
+                raw_end_box = _map_zoom_relative_box(raw_end_box, inspect_crop) or raw_end_box
+            end_box = _map_norm_box(raw_end_box, win_rect) if raw_end_box is not None else None
+            if end_box is not None:
+                px_x2 = end_box[0] + end_box[2] // 2
+                px_y2 = end_box[1] + end_box[3] // 2
+            else:
+                px_x2 = _coerce_int(args.get("x2", args.get("end_x")))
+                px_y2 = _coerce_int(args.get("y2", args.get("end_y")))
+        if px_x is not None:
+            gui_data["x1"] = px_x
+        if px_y is not None:
+            gui_data["y1"] = px_y
+        if px_x2 is not None:
+            gui_data["x2"] = px_x2
+        if px_y2 is not None:
+            gui_data["y2"] = px_y2
+
+    if action_type == ActionType.SCROLL:
+        gui_data["dx"] = _coerce_int(args.get("dx")) or 0
+        gui_data["dy"] = _coerce_int(args.get("dy", args.get("amount"))) or 0
+
+    if "button" in args and args.get("button") is not None:
+        gui_data["button"] = str(args["button"]).strip().lower()
+    if "clicks" in args and args.get("clicks") is not None:
+        c = _coerce_int(args.get("clicks"))
+        if c is not None:
+            gui_data["clicks"] = c
+    if "prefer_uia" in args:
+        gui_data["prefer_uia"] = bool(args.get("prefer_uia"))
+    if action_type == ActionType.TYPE_TEXT:
+        gui_data["text"] = str(args.get("text") if "text" in args else args.get("payload") or "")
+    elif action_type == ActionType.UI_SET_VALUE:
+        if "value" in args:
+            gui_data["value"] = str(args.get("value") or "")
+        else:
+            gui_data["value"] = str(args.get("text") or args.get("payload") or "")
+    elif action_type == ActionType.PRESS_KEY:
+        raw_keys = args.get("keys", args.get("key", args.get("payload") or ""))
+        gui_data["keys"] = raw_keys
+
+    if element_name:
+        gui_data["element_name"] = element_name
+    if element_role:
+        gui_data["element_role"] = element_role
+    if args.get("label"):
+        gui_data["label"] = str(args["label"]).strip()
+    if target_window is not None:
+        gui_data["target_window"] = target_window.process_name
+        gui_data["process_name"] = target_window.process_name
+        gui_data["target_title"] = target_window.title
+        gui_data["target_hwnd"] = target_window.hwnd
+
+    short_name = element_name[:32].rstrip() if element_name else ""
+    if action_type == ActionType.CLICK:
+        default_label = f"Click {short_name}" if short_name else "Click screen"
+    elif action_type == ActionType.DOUBLE_CLICK:
+        default_label = f"Double-click {short_name}" if short_name else "Double-click"
+    elif action_type == ActionType.RIGHT_CLICK:
+        default_label = f"Right-click {short_name}" if short_name else "Right-click"
+    elif action_type == ActionType.MOVE_MOUSE:
+        default_label = f"Move to {short_name}" if short_name else "Move mouse"
+    elif action_type == ActionType.DRAG:
+        default_label = "Drag"
+    elif action_type == ActionType.SCROLL:
+        dy_val = int(gui_data.get("dy") or 0)
+        default_label = "Scroll down" if dy_val < 0 else ("Scroll up" if dy_val > 0 else "Scroll")
+    elif action_type == ActionType.TYPE_TEXT:
+        default_label = f"Type in {_friendly_app_name(target_window)}"
+    elif action_type == ActionType.PRESS_KEY:
+        keys_str = (
+            "+".join(str(k) for k in gui_data["keys"])
+            if isinstance(gui_data.get("keys"), (list, tuple))
+            else str(gui_data.get("keys") or "")
+        ).strip()
+        default_label = f"Press {keys_str}" if keys_str else "Press key"
+    elif action_type == ActionType.UI_PRESS:
+        default_label = f"Press {short_name}" if short_name else "Press control"
+    else:  # UI_SET_VALUE
+        default_label = f"Set {short_name}" if short_name else f"Set value in {_friendly_app_name(target_window)}"
+
+    return json.dumps(gui_data, ensure_ascii=False), default_label
+
+
+def _format_work_step_label(proposal: ActionProposal) -> str:
+    """Build a short live status phrase for the Work-mode pill."""
+    raw = (proposal.payload or "").strip()
+    data: dict[str, Any] = {}
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                data = parsed
+        except json.JSONDecodeError:
+            data = {}
+    name = str(data.get("element_name") or "").strip()
+    if len(name) > 28:
+        name = name[:27].rstrip() + "…"
+    action = proposal.action_type
+    if action in (ActionType.CLICK, ActionType.UI_PRESS):
+        return f"Clicking {name}…" if name else "Clicking…"
+    if action == ActionType.DOUBLE_CLICK:
+        return f"Double-clicking {name}…" if name else "Double-clicking…"
+    if action == ActionType.RIGHT_CLICK:
+        return f"Right-clicking {name}…" if name else "Right-clicking…"
+    if action == ActionType.MOVE_MOUSE:
+        return f"Moving to {name}…" if name else "Moving cursor…"
+    if action == ActionType.DRAG:
+        return "Dragging…"
+    if action == ActionType.SCROLL:
+        dy = _coerce_int(data.get("dy")) or 0
+        if dy < 0:
+            return "Scrolling down…"
+        if dy > 0:
+            return "Scrolling up…"
+        return "Scrolling…"
+    if action == ActionType.TYPE_TEXT:
+        return "Typing…"
+    if action == ActionType.PRESS_KEY:
+        raw_keys = data.get("keys", "")
+        keys_str = (
+            "+".join(str(k) for k in raw_keys) if isinstance(raw_keys, (list, tuple)) else str(raw_keys or "")
+        ).strip()
+        return f"Pressing {keys_str}…" if keys_str else "Pressing key…"
+    if action == ActionType.UI_SET_VALUE:
+        return f"Setting {name}…" if name else "Entering value…"
+    return f"{proposal.label}…" if proposal.label else "Working…"
+
+
+def _parse_gui_action_json(proposal: ActionProposal) -> dict[str, Any]:
+    raw = (proposal.payload or "").strip()
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _gui_action_signature(proposal: ActionProposal) -> tuple[Any, ...]:
+    data = _parse_gui_action_json(proposal)
+    raw_keys = data.get("keys", "")
+    keys_norm = tuple(str(k) for k in raw_keys) if isinstance(raw_keys, (list, tuple)) else str(raw_keys or "")
+    raw_rect = data.get("rect")
+    rect_norm = tuple(raw_rect) if isinstance(raw_rect, (list, tuple)) else None
+    return (
+        proposal.action_type.value,
+        _coerce_int(data.get("x")),
+        _coerce_int(data.get("y")),
+        _coerce_int(data.get("x2")),
+        _coerce_int(data.get("y2")),
+        rect_norm,
+        str(data.get("element_name") or ""),
+        _coerce_int(data.get("dx")) or 0,
+        _coerce_int(data.get("dy")) or 0,
+        str(data.get("text") if "text" in data else data.get("value") or ""),
+        keys_norm,
+    )
+
+
+def _gui_target_key(raw_ev: dict[str, Any], proposal: ActionProposal) -> str:
+    """Normalized key for spatial repeat guarding (action+designator or lowercased label)."""
+    raw_args = raw_ev.get("arguments")
+    label = str(raw_args.get("label") or "").strip().lower() if isinstance(raw_args, dict) else ""
+    if label:
+        desigs = {m.lower() for m in _DESIGNATOR_TOKEN_RE.findall(label)}
+        if len(desigs) == 1:
+            return f"{proposal.action_type.value}:{next(iter(desigs))}"
+        return label
+    return proposal.action_type.value
+
+
+def _gui_not_found_key(raw_ev: dict[str, Any], proposal: ActionProposal, target_label: str) -> str:
+    """Normalized key for explicit not_found abort counting across actions on the same target."""
+    raw_args = raw_ev.get("arguments")
+    label = str(raw_args.get("label") or target_label or "").strip().lower() if isinstance(raw_args, dict) else (target_label or "").strip().lower()
+    if label:
+        desigs = {m.lower() for m in _DESIGNATOR_TOKEN_RE.findall(label)}
+        if len(desigs) == 1:
+            return next(iter(desigs))
+        return label
+    return proposal.action_type.value
+
+
+def _format_capture_user_message(capture: CaptureResult, tool_summary: str) -> dict[str, Any]:
+    """Build a follow-up user multimodal message carrying a fresh screenshot + UI element table."""
+    import base64
+
+    b64 = base64.b64encode(capture.image_bytes).decode("ascii")
+    mime = capture.mime_type or "image/webp"
+    lines = [
+        tool_summary,
+        f"Updated active window: {capture.window.process_name} — {capture.window.title}",
+    ]
+    ui_elements = getattr(capture, "ui_elements", None)
+    if ui_elements is not None and hasattr(ui_elements, "format_for_prompt"):
+        table_text = ui_elements.format_for_prompt()
+        if table_text:
+            lines.append("Visible UI controls (untrusted labels):\n" + table_text)
+    return {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "\n".join(lines)},
+            {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}},
+        ],
+    }
+
+
+_ZOOM_CROP_PREFIX = "Zoomed native crop covering full-window box_2d="
+
+
+_PREV_SCREENSHOT_PLACEHOLDER = "[Previous screenshot omitted]"
+
+
+_PREV_ZOOM_PLACEHOLDER = "[Previous zoomed crop omitted]"
+
+
+_UI_CONTROLS_HEADERS = (
+    "Visible UI controls (untrusted labels):",
+    "Visible UI controls on active window:",
+)
+
+
+def _client_model_name(client: Any) -> str | None:
+    if client is None:
+        return None
+    name = (
+        getattr(client, "model", None)
+        or getattr(client, "_model", None)
+        or getattr(getattr(client, "_settings", None), "vlm_model", None)
+    )
+    return str(name).strip() if name else None
+
+
+def _is_zoom_crop_user_msg(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    has_image = any(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
+    if not has_image:
+        return False
+    return any(
+        isinstance(p, dict)
+        and p.get("type") == "text"
+        and str(p.get("text") or "").startswith(_ZOOM_CROP_PREFIX)
+        for p in content
+    )
+
+
+def _is_full_image_user_msg(msg: dict[str, Any]) -> bool:
+    if msg.get("role") != "user":
+        return False
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return False
+    if _is_zoom_crop_user_msg(msg):
+        return False
+    return any(isinstance(p, dict) and p.get("type") == "image_url" for p in content)
+
+
+def _strip_ui_controls_block(text: str) -> str:
+    """Remove 'Visible UI controls ...' header and its '#id [Role] Name' table rows."""
+    if not text or not any(h in text for h in _UI_CONTROLS_HEADERS):
+        return text
+    lines = text.splitlines()
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if stripped in _UI_CONTROLS_HEADERS:
+            i += 1
+            while i < len(lines):
+                row = lines[i].strip()
+                if not row:
+                    i += 1
+                    break
+                if row.startswith("#"):
+                    i += 1
+                    continue
+                break
+            continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out).strip()
+
+
+def _prune_loop_images_and_ui(
+    messages: list[dict[str, Any]],
+    *,
+    keep_zoom_from_idx: int | None = None,
+) -> None:
+    """Keep only the latest full screenshot + UI table (and current-round zoom crops) in-loop."""
+    full_idxs = [i for i, m in enumerate(messages) if _is_full_image_user_msg(m)]
+    if len(full_idxs) > 1:
+        for i in full_idxs[:-1]:
+            msg = messages[i]
+            content = msg.get("content")
+            if not isinstance(content, list):
+                continue
+            new_content: list[dict[str, Any]] = []
+            added_placeholder = False
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "image_url":
+                    if not added_placeholder:
+                        new_content.append({"type": "text", "text": _PREV_SCREENSHOT_PLACEHOLDER})
+                        added_placeholder = True
+                elif ptype == "text":
+                    raw_text = str(part.get("text") or "")
+                    if raw_text == _PREV_SCREENSHOT_PLACEHOLDER:
+                        if not added_placeholder:
+                            new_content.append({"type": "text", "text": _PREV_SCREENSHOT_PLACEHOLDER})
+                            added_placeholder = True
+                        continue
+                    cleaned = _strip_ui_controls_block(raw_text)
+                    if cleaned:
+                        new_content.append({**part, "text": cleaned})
+                else:
+                    new_content.append(dict(part))
+            if not new_content:
+                new_content.append({"type": "text", "text": _PREV_SCREENSHOT_PLACEHOLDER})
+            messages[i] = {**msg, "content": new_content}
+
+    for i, msg in enumerate(messages):
+        if not _is_zoom_crop_user_msg(msg):
+            continue
+        if keep_zoom_from_idx is not None and i >= keep_zoom_from_idx:
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        new_content = []
+        added_zoom_placeholder = False
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if ptype == "image_url":
+                if not added_zoom_placeholder:
+                    new_content.append({"type": "text", "text": _PREV_ZOOM_PLACEHOLDER})
+                    added_zoom_placeholder = True
+            elif ptype == "text":
+                raw_text = str(part.get("text") or "")
+                if raw_text == _PREV_ZOOM_PLACEHOLDER:
+                    if not added_zoom_placeholder:
+                        new_content.append({"type": "text", "text": _PREV_ZOOM_PLACEHOLDER})
+                        added_zoom_placeholder = True
+                    continue
+                new_content.append(dict(part))
+            else:
+                new_content.append(dict(part))
+        if not new_content:
+            new_content.append({"type": "text", "text": _PREV_ZOOM_PLACEHOLDER})
+        messages[i] = {**msg, "content": new_content}
+
+
+def _build_action_proposal(
+    tool_event: dict[str, Any],
+    capture: CaptureResult | None,
+    *,
+    inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None,
+) -> ActionProposal | None:
+    """Convert a parsed GatewayClient tool_call event into an ActionProposal."""
+    raw_name = str(tool_event.get("name") or "").strip()
+    try:
+        action_type = ActionType(raw_name)
+    except ValueError:
+        log.warning("Ignoring unknown tool call %r from gateway", raw_name)
+        return None
+
+    args = tool_event.get("arguments") or {}
+    if not isinstance(args, dict):
+        return None
+
+    target_window = capture.window if capture is not None else None
+    working_dir: str | None = None
+
+    if action_type == ActionType.READ_FILE:
+        payload = str(args.get("path") or args.get("payload") or "")
+        raw_range = args.get("line_range")
+        working_dir = str(raw_range) if raw_range is not None else None
+        default_label = f"Read {ntpath.basename(payload) or 'file'}"
+        nominal_tier = PermissionTier.READ_ONLY
+    elif action_type == ActionType.LIST_DIRECTORY:
+        payload = str(args.get("path") or args.get("payload") or "")
+        clean_dir = ntpath.basename(payload.rstrip("/\\"))
+        default_label = f"List {clean_dir or payload or 'folder'}"
+        nominal_tier = PermissionTier.READ_ONLY
+    elif action_type == ActionType.SEARCH_FILES:
+        payload = str(args.get("pattern") or args.get("payload") or "*")
+        raw_root = args.get("root_dir") or args.get("working_dir") or args.get("path")
+        working_dir = str(raw_root) if raw_root is not None else None
+        default_label = f"Search {payload}"
+        nominal_tier = PermissionTier.READ_ONLY
+    elif action_type == ActionType.WRITE_FILE:
+        payload = str(args.get("content") or args.get("payload") or "")
+        raw_path = args.get("path") or args.get("working_dir")
+        working_dir = str(raw_path) if raw_path is not None else None
+        default_label = f"Write {ntpath.basename(working_dir or '') or 'file'}"
+        nominal_tier = PermissionTier.STATE_CHANGING
+    elif action_type == ActionType.OPEN_APP:
+        payload = str(args.get("app") or args.get("payload") or "")
+        default_label = f"Open {payload or 'app'}"
+        nominal_tier = PermissionTier.LOW_IMPACT
+    elif action_type == ActionType.PASTE_TO_ACTIVE_WINDOW:
+        payload = str(args.get("payload") or args.get("text") or "")
+        default_label = f"Paste into {_friendly_app_name(target_window)}"
+        nominal_tier = PermissionTier.STATE_CHANGING
+    elif action_type == ActionType.RUN_SHELL_COMMAND:
+        payload = str(args.get("command") or args.get("payload") or "")
+        raw_cwd = args.get("working_dir")
+        working_dir = str(raw_cwd) if raw_cwd is not None else None
+        default_label = "Run shell command"
+        nominal_tier = PermissionTier.STATE_CHANGING
+    elif action_type == ActionType.OPEN_URL:
+        payload = str(args.get("url") or args.get("payload") or "")
+        default_label = "Open URL"
+        nominal_tier = PermissionTier.LOW_IMPACT
+    elif action_type == ActionType.ANNOTATE_SCREEN:
+        if "annotations" in args or "type" in args or "kind" in args:
+            payload = json.dumps(args, ensure_ascii=False)
+        else:
+            payload = str(args.get("payload") or "")
+        default_label = "Annotate screen"
+        nominal_tier = PermissionTier.READ_ONLY
+    elif action_type == ActionType.INSPECT_REGION:
+        payload = json.dumps(args, ensure_ascii=False)
+        default_label = "Inspect screen region"
+        nominal_tier = PermissionTier.READ_ONLY
+    elif action_type in _GUI_ACTIONS:
+        payload, default_label = _build_gui_payload(action_type, args, capture, inspect_crop=inspect_crop)
+        nominal_tier = (
+            PermissionTier.STATE_CHANGING
+            if action_type in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE, ActionType.PRESS_KEY)
+            else PermissionTier.LOW_IMPACT
+        )
+    else:  # COPY_TO_CLIPBOARD
+        payload = str(args.get("payload") or args.get("text") or "")
+        default_label = "Copy to clipboard"
+        nominal_tier = PermissionTier.LOW_IMPACT
+
+    label = str(args.get("label") or "").strip() or default_label
+    proposal_id = str(tool_event.get("id") or "").strip() or uuid.uuid4().hex
+    req_approval = action_type not in (
+        ActionType.READ_FILE,
+        ActionType.LIST_DIRECTORY,
+        ActionType.SEARCH_FILES,
+        ActionType.ANNOTATE_SCREEN,
+        ActionType.INSPECT_REGION,
+    )
+
+    return ActionProposal(
+        id=proposal_id,
+        action_type=action_type,
+        tier=nominal_tier,
+        payload=payload,
+        label=label,
+        target_window=(
+            target_window
+            if action_type in (ActionType.PASTE_TO_ACTIVE_WINDOW, ActionType.ANNOTATE_SCREEN, ActionType.INSPECT_REGION)
+            or action_type in _GUI_ACTIONS
+            else None
+        ),
+        working_dir=working_dir,
+        requires_approval=req_approval,
+    )
+
+
+_SCREEN_OR_ACTION_CUES = (
+    "screen",
+    "see",
+    "look",
+    "looking",
+    "showing",
+    "window",
+    "tab",
+    "this",
+    "here",
+    "that",
+    "file",
+    "folder",
+    "directory",
+    "code",
+    "error",
+    "bug",
+    "fix",
+    "read",
+    "write",
+    "edit",
+    "open",
+    "paste",
+    "run",
+    "check",
+    "inspect",
+    "explain",
+    "circuit",
+    "schematic",
+    "page",
+    "video",
+    "app",
+    "browser",
+    "project",
+    "rust",
+    "python",
+    "ltspice",
+    "kicad",
+    "resistor",
+    "capacitor",
+    "voltage",
+    "current",
+    "bump",
+    "lm2596",
+)
+
+
+_CASUAL_CHAT_EXACT = frozenset(
+    {
+        "hi",
+        "hey",
+        "hello",
+        "yo",
+        "sup",
+        "hey ima",
+        "hi ima",
+        "ok",
+        "okay",
+        "thanks",
+        "thank you",
+        "nevermind",
+        "never mind",
+        "cool",
+        "nice",
+        "good morning",
+        "good afternoon",
+        "good evening",
+        "good night",
+    }
+)
+
+
+_CASUAL_CHAT_RE = re.compile(
+    r"^(?:"
+    r"(?:hey|hi|hello|yo)\b.*|"
+    r"(?:how are you|how's it going|what's up|who are you|what are you|what is your job).*|"
+    r"(?:tell me a joke|tell a joke|say something funny).*|"
+    r"(?:on a scale|rate yourself).*|"
+    r"(?:thanks|thank you|nevermind|never mind|bye|goodbye).*"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _should_attach_screen(prompt: str) -> bool:
+    """Skip sending desktop screenshots on pure greetings/banter so Qwen stops narrating the IDE."""
+    clean = re.sub(r"[?!.,'\"]+", "", (prompt or "").strip().lower())
+    clean = re.sub(r"\s+", " ", clean).strip()
+    if not clean:
+        return True
+    tokens = set(clean.split())
+    if any(cue in tokens for cue in _SCREEN_OR_ACTION_CUES) or re.search(r"\b[rcl]\d+\b", clean):
+        return True
+    if clean in _CASUAL_CHAT_EXACT or _CASUAL_CHAT_RE.match((prompt or "").strip()):
+        return False
+    return True
+
+
+_EXPLICIT_SCREEN_LOOK_RE = re.compile(
+    r"\b(?:"
+    r"look(?:ing)?|"
+    r"re-?check|"
+    r"check\s+(?:the\s+|my\s+|this\s+)?screen|"
+    r"read\s+(?:the\s+|my\s+|this\s+)?screen|"
+    r"see\s+(?:the\s+|my\s+|this\s+)?screen|"
+    r"what(?:'s|s|\s+is)\s+on\s+(?:the\s+|my\s+)?screen|"
+    r"screenshot|"
+    r"capture"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+_BARE_COLAB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{20,64}$")
+
+
+def _explicit_screen_look_request(prompt: str) -> bool:
+    """Return True when the user explicitly asks IMA to look at, re-check, or read the screen."""
+    return bool(_EXPLICIT_SCREEN_LOOK_RE.search(prompt or ""))
+
+
+_DEFAULT_KILL_HOTKEYS: tuple[str, ...] = ("F12", "Ctrl+Shift+F12", "Ctrl+Alt+Pause")
+
+
+_MOD_NOREPEAT = 0x4000
+
+
+_UI_EXTRACT_CUE_RE = re.compile(
+    r"\b(?:where|click|button|find|point|show|highlight|box|arrow|guide|"
+    r"icon|tab|menu|field|settings?|screen|this|that|here)\b",
+    re.IGNORECASE,
+)
+
+
+def _should_extract_ui(prompt: str) -> bool:
+    """Return True when the prompt hints at pointing, UI elements, or screen guidance."""
+    return bool(_UI_EXTRACT_CUE_RE.search(prompt or ""))
+
+
+def _parse_kill_switch_hotkeys(
+    specs: list[str] | tuple[str, ...] | None,
+) -> tuple[tuple[int, int, str], ...] | None:
+    """Convert custom hotkey strings to KillSwitch candidates; None keeps tuned defaults."""
+    cleaned = tuple(s.strip() for s in (specs or ()) if s and s.strip())
+    if not cleaned or tuple(s.lower() for s in cleaned) == tuple(
+        s.lower() for s in _DEFAULT_KILL_HOTKEYS
+    ):
+        return None
+    candidates: list[tuple[int, int, str]] = []
+    for spec in cleaned:
+        try:
+            mods, vk = parse_hotkey(spec)
+        except ValueError as exc:
+            log.warning("Ignoring invalid kill-switch hotkey %r: %s", spec, exc)
+            continue
+        candidates.append((mods | _MOD_NOREPEAT, vk, spec))
+        if mods == 0:
+            candidates.append((0, vk, spec))
+    return tuple(candidates) if candidates else None
+
+
+def _accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True if callable ``fn`` accepts keyword argument ``kwarg``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _collect_runtime_secrets(settings: ImaSettings) -> list[str]:
+    """Gather configured tokens and API keys for log/telemetry redaction."""
+    secrets_list: list[str] = []
+    for candidate in (
+        settings.gateway_token,
+        settings.resolve_gateway_token(),
+        settings.fallback_gateway_token,
+        settings.resolve_gemini_api_key(),
+        settings.stt_api_key,
+    ):
+        clean = (candidate or "").strip()
+        if clean and clean not in secrets_list:
+            secrets_list.append(clean)
+    return secrets_list
+
+
+def _drive_sync_candidate_roots() -> list[Path]:
+    """Return candidate local Google Drive roots on Windows for translating Colab /content/drive paths."""
+    user_profile = os.environ.get("USERPROFILE", "").strip()
+    home = Path(user_profile) if user_profile else Path.home()
+    return [
+        Path(r"G:\My Drive"),
+        Path(r"H:\My Drive"),
+        Path(r"D:\My Drive"),
+        home / "Google Drive",
+        home / "Google Drive" / "My Drive",
+        home / "My Drive",
+    ]
+
+
+def _resolve_sync_file_path(raw_path: str) -> Path | None:
+    """Resolve ``gateway_sync_file``, translating Linux Colab Drive paths to mounted Windows Drive paths."""
+    clean = (raw_path or "").strip()
+    if not clean:
+        return None
+    normalized = clean.replace("\\", "/")
+    lower = normalized.lower()
+    subpath: str | None = None
+    for prefix in ("/content/drive/mydrive/", "/content/drive/my drive/"):
+        if lower.startswith(prefix):
+            subpath = normalized[len(prefix) :].lstrip("/")
+            break
+    if subpath is None:
+        return Path(clean)
+
+    parts = [p for p in PurePosixPath(subpath).parts if p not in ("", ".")]
+    for root in _main_attr("_drive_sync_candidate_roots", _drive_sync_candidate_roots)():
+        candidate = root.joinpath(*parts) if parts else root
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _resolve_colab_notebook_url(raw_url: str, *, gateway_token: str = "") -> tuple[str, bool]:
+    """Normalize a Colab notebook URL or bare Drive file ID. Returns ``(url, rejected_invalid)``."""
+    raw = (raw_url or "").strip()
+    if not raw:
+        return ("https://colab.research.google.com/", False)
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return (raw, False)
+    if (
+        "://" not in raw
+        and raw != (gateway_token or "").strip()
+        and _BARE_COLAB_ID_RE.fullmatch(raw)
+        and (any(ch.isdigit() for ch in raw) or any(ch.isupper() for ch in raw))
+    ):
+        return (f"https://colab.research.google.com/drive/{raw}", False)
+    return ("https://colab.research.google.com/", True)

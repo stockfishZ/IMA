@@ -157,7 +157,6 @@ If a primary global hotkey is already occupied by another app, IMA automatically
 
 ## Roadmap
 
-- **DeepSeek API Compatibility:** First-class DeepSeek provider preset and routing cleanly integrated into **Settings…**.
 - **Optional Local GPU Presets:** One-click Ollama / `llama-server` presets (`Qwen3-VL-4B` / `Qwen2.5-VL-7B`) for running fully offline on 6 GB+ laptop GPUs.
 
 ---
@@ -178,10 +177,11 @@ IMA builds upon and integrates several outstanding open-source projects — huge
 ## Project Layout
 
 ```text
-ima/        Desktop app (ui, audio, vision, memory, actions, security, telemetry, client)
+ima/        Desktop app (ui, controller, audio, vision, memory, actions, security, telemetry, client)
 colab/      FastAPI GPU gateway (gateway_server.py, ima_colab_gateway.ipynb, tests)
 tests/      Unit and PySide6 UI test suite
+map/        Citation-only system map & architecture guide (start at AGENTS.md)
 design/     App icon and design assets
-docs/       Design specs and architecture notes
+docs/       Historical plans and migration notes
 data/       Local runtime store (SQLite, logs, models — gitignored)
 ```

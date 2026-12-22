@@ -1,21 +1,19 @@
 # How to Walk & Maintain This Map
 
-**Ground-truth branch:** `v2.1` (`origin/v2.1`). Baseline verified commit: `229250f`.
+**Ground-truth branch:** `v2.1.1` (`origin/v2.1.1`).
 
 ## Universe tags
 
-- **live:** Active on `v2.1`. Read, edit, and cite directly.
+- **live:** Active on `v2.1.1`. Read, edit, and cite directly.
 - **leftover:** Still present, partially out of date. Code wins on any conflict.
 - **ghost:** Historical or fallback-only. Do not implement new features against it.
 
 ## Known drift & traps (do not get misled)
 
-- `ima/main.py` is **5,784 lines** (and 12 `ima/` files exceed 1,000 lines). Read only cited line ranges, not whole files.
-- `README.md:160` still lists DeepSeek API compatibility under Roadmap, though the preset is live in `ima/ui/tray_settings.py:102-112` and `ima/config.py:57`.
-- `CHANGELOG.md` stops at `## [2.1.0] - 2026-12-20` (missing token-efficiency changes from `229250f`).
-- `PSD.md` is a v1.0 base with partial inline v2.0/v2.1 notes; it omits `chatterbox`, `opencode`, `pocket-tts`, `edge-tts`, DeepSeek preset, and security tiers.
-- `pyproject.toml:28-32` (`[voice]` extras) lists `openwakeword>=0.6`, `kokoro-onnx>=0.4`, `piper-tts>=1.2`, omitting `sherpa-onnx`, `edge-tts`, `pocket-tts`, `chatterbox`.
-- `openwakeword` in `ima/audio/wake_word.py` is a lazy fallback behind `sherpa_onnx` KWS despite docstrings calling it primary.
+- Follow [architecture.md](architecture.md) when adding features — never add new logic to compatibility shims (`ima/ui/guide_grammar.py`, `ima/ui/tray_settings.py`) or bloat `ima/main.py` / `ima/audio/tts.py`.
+- `PSD.md` is a historical v1.0 base with partial inline v2.0/v2.1 notes; it omits `chatterbox`, `opencode`, `pocket-tts`, `edge-tts`, DeepSeek preset, and security tiers.
+- `openwakeword` (`pyproject.toml:34`, `ima/audio/wake_word.py`) is a lazy fallback behind `sherpa_onnx` KWS despite older docstrings calling it primary.
+- `chatterbox-tts` runs in an isolated worker venv (see `ima/audio/chatterbox_worker.py`), so it is intentionally commented in `pyproject.toml:35` instead of pinned in `[voice]`.
 - `SECURITY_TIER_PRESETS["turbo"]` in `ima/config.py:77-86` matches `"balanced"`; real `turbo` behavior lives in `ima/actions/policy.py:998-1038`.
 
 ## End-of-task sync checklist

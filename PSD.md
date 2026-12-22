@@ -1,5 +1,7 @@
 # IMA — Product & System Design Specification (`PSD.md`)
 
+> **Status notice (`v2.1.1`):** Historical v1.0 baseline with partial inline v2.0/v2.1 notes. Current live code, layout, and architecture rules live in [AGENTS.md](AGENTS.md) and [map/architecture.md](map/architecture.md).
+
 **Version:** 1.0 (v2.0.0 & v2.1.0 deltas noted inline)  
 **Status:** Ready for Spec Review  
 **Platform:** Windows 11 Desktop Client (`PySide6`) + Google AI Pro Colab GPU Gateway  

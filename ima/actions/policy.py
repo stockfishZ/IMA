@@ -25,7 +25,7 @@ from ima.models import (
     PolicyDecision,
     WindowInfo,
 )
-from ima.ui.guide_grammar import asks_for_secret, parse_annotations
+from ima.vision.guide_grammar import asks_for_secret, parse_annotations
 from ima.vision.privacy_guard import PrivacyGuard
 
 MAX_PAYLOAD_CHARS = 65_536

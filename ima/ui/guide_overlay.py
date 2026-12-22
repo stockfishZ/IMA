@@ -29,7 +29,7 @@ from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QWidget
 
 from ima.models import GlassTheme
-from ima.ui.guide_grammar import (
+from ima.vision.guide_grammar import (
     MAX_ANNOTATIONS,
     AnnotationKind,
     GuideAnnotation,

@@ -2,6 +2,24 @@
 
 All notable changes to **IMA** are documented in this file.
 
+## [2.1.1] - 2026-12-22
+
+Branch: `v2.1.1` · Tests: `721 passed, 1 skipped` (723 total; 1 pre-existing Windows timer jitter: `test_controller_offline_control_dispatch_fast_path` `7.78 ms` / `5.30 ms` vs `5.0 ms` budget)
+
+### Added
+- **Agent-Friendly ICM System Map & Architecture Guide (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `map/`):** Citation-only system map (`objects/`, `processes/`, `effects/CONTEXT.md`), mandatory `v2.1.1` ground-truth branch check, end-of-task `.md` sync rule, stdlib `_tools/{index.py,links.py}`, and binding [map/architecture.md](map/architecture.md) rules for layering, file-size guardrails, and compatibility shims.
+- **Modular `ima/controller/` Package:** Extracted `tools.py`, `prompt_helpers.py`, `backends_mixin.py`, `grounding_mixin.py`, `actions_mixin.py`, `settings_mixin.py`, and `turn_loop_mixin.py` out of `ima/main.py`.
+- **Modular `ima/audio/tts_backends/` Package:** Extracted `common.py`, `cloud.py` (`GeminiTTSBackend`, `EdgeNeuralBackend`), `local_light.py` (`KokoroBackend`, `PiperBackend`, `SapiBackend`, `PocketTTSBackend`), and `chatterbox.py` (`ChatterboxBackend`).
+- **Modular Settings & Tray UI:** Split `ima/ui/tray_settings.py` into `settings_presets.py`, `settings_dialog.py`, and `tray_controller.py`.
+- **Token Efficiency & Usage Telemetry (carried from `229250f`):** Loop image/UI pruning, static/dynamic prefix stability in `ContextBuilder`, unchanged-screen skip in `submit_prompt`, and OpenAI/Gemini token/cache/reasoning accounting in `TurnClock.add_usage`.
+
+### Changed
+- **Broke `ima/ui ↔ ima/vision` Cycle:** Moved `guide_grammar.py` from `ima/ui/` to `ima/vision/guide_grammar.py`; updated `ima/actions/policy.py`, `ima/vision/grounding_refine.py`, `ima/ui/guide_overlay.py`, and `ima/main.py`.
+- **Backwards-Compatible Facades & Shims:** Slimmed `ima/main.py` (`5,784 → 1,313` lines) and `ima/audio/tts.py` (`2,450 → 893` lines) while preserving all existing imports, monkeypatch hooks (`_main_attr`, `_tts_attr`), and logger names (`ima.main`, `ima.audio.tts`). Kept pure re-export shims at `ima/ui/guide_grammar.py` and `ima/ui/tray_settings.py`.
+- **Version & Doc Sync:** Bumped version to `2.1.1` in `pyproject.toml` and `ima/__init__.py`; updated `pyproject.toml` (`readme = "README.md"`, `[voice]` extras matching `sherpa-onnx`, `edge-tts`, `pocket-tts`, `kokoro-onnx`, `piper-tts`, and `openwakeword` fallback); removed completed DeepSeek item from `README.md` Roadmap; added status notice banner to `PSD.md`.
+
+---
+
 ## [2.1.0] - 2026-12-20
 
 Branch: `v2.1` · Tests: `669 passed in 68.36s` (670 total; 1 Windows NTFS/timer jitter: `test_controller_offline_control_dispatch_fast_path` `7.40 ms` vs `5.0 ms` under full-suite load, passed in isolation)

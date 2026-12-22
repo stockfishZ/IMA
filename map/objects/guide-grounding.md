@@ -2,27 +2,28 @@
 type: object
 universe: live
 status: verified
-verified_commit: 229250f
+verified_commit: uncommitted
 description: Guide Mode grammar, screen overlay, UIA extraction, and 2x crop refinement
 ---
 
 # Guide Mode & Grounding
 
-Annotation grammar, screen capture, UIA/MSAA element tree, 2x native-crop refinement, and Cloud Cursor/overlay drawing.
+Annotation grammar (`ima/vision/guide_grammar.py`), screen capture, UIA/MSAA element tree, 2x native-crop refinement, and Cloud Cursor/overlay drawing.
 
 ## Source citations
 
-- Annotation grammar & schemas: `ima/ui/guide_grammar.py:90` (`AnnotationKind`), `:105` (`GuideAnnotation`), `:517` (`parse_annotation_dict`), `:732` (`parse_annotation_line`), `:952` (`parse_annotations`), `:1021` (`map_annotation_to_rect`), `:1141` (`resolve_element_annotations`)
+- Annotation grammar & schemas (pure stdlib, lives in `ima/vision/`): `ima/vision/guide_grammar.py:90` (`AnnotationKind`), `:105` (`GuideAnnotation`), `:517` (`parse_annotation_dict`), `:732` (`parse_annotation_line`), `:952` (`parse_annotations`), `:1021` (`map_annotation_to_rect`), `:1141` (`resolve_element_annotations`)
+- Compatibility shim: `ima/ui/guide_grammar.py` (21 lines, pure re-export — do not add logic or new imports)
 - Screen overlay & cursor: `ima/ui/guide_overlay.py:56` (`_ClickRipple`), `:65` (`_load_cursor_svg_asset`), `:137` (`_cached_cursor_pixmaps`), `:192` (`GuideOverlay`)
 - Crop & zoom refinement: `ima/vision/grounding_refine.py:66` (`RefineOutcome`), `:129` (`compute_refine_crop`), `:662` (`refine_box`), `:766` (`refine_annotation_items`), `:902` (`refine_annotation_payload`), `:948` (`refine_gui_target`)
 - UI tree & background UIA actions: `ima/vision/ui_elements.py:175` (`UIElement`), `:185` (`UiaActionResult`), `:196` (`UIElementTable`), `:670` (`uia_press_element`), `:720` (`uia_set_value`), `:1015` (`extract_ui_elements`)
 - Capture, diff gate & privacy: `ima/vision/capture.py:124` (`exclude_window_from_capture`), `:325` (`get_foreground_window`), `:426` (`extract_ui_for_capture`), `:444` (`ScreenCapturer`), `ima/vision/change_gate.py:37` (`ChangeGate`), `ima/vision/privacy_guard.py:41` (`PrivacyGuard`)
-- Controller wiring: `ima/main.py:2840` (`_capture_screen_safe`), `:2943` (`_refine_model_call`), `:2978` (`_maybe_refine_annotate_payload`), `:3168` (`_maybe_refine_gui_proposal_detailed`), `:3260` (`_execute_annotate_screen`), `:3435` (`_execute_inspect_region`)
+- Controller wiring: `ima/main.py:1147` (`_capture_screen_safe`), `ima/controller/grounding_mixin.py:59` (`_refine_model_call`), `:94` (`_maybe_refine_annotate_payload`), `:284` (`_maybe_refine_gui_proposal_detailed`), `:376` (`_execute_annotate_screen`), `:551` (`_execute_inspect_region`)
 
 ## Known traps
 
-- `ima/ui/guide_grammar.py` (1,192 lines), `ima/ui/guide_overlay.py` (1,251 lines), `ima/vision/grounding_refine.py` (1,068 lines), and `ima/vision/ui_elements.py` (1,064 lines) are all >1,000 lines — read targeted ranges.
-- `guide_grammar.py` is shared across `ima/ui/`, `ima/vision/`, and `ima/actions/policy.py` (creating the `ima/ui` ↔ `ima/vision` cycle).
+- The former `ima/ui` ↔ `ima/vision` cycle is **resolved** by moving `guide_grammar.py` into `ima/vision/`. Keep all new imports pointing to `ima.vision.guide_grammar`.
+- `guide_grammar.py` (1,192), `guide_overlay.py` (1,251), `grounding_refine.py` (1,068), and `ui_elements.py` (1,064) are >1,000 lines — read targeted ranges.
 
 ## If you change this
 

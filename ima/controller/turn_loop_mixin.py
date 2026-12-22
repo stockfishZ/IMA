@@ -1,0 +1,1296 @@
+"""Voice and text turn orchestration mixin."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import threading
+from typing import Any
+
+from ima.actions.policy import _GUI_ACTIONS
+from ima.audio.recorder import (
+    AudioRecorder,
+    play_wake_chime,
+)
+from ima.audio.speech_filter import (
+    IncrementalSpeechChunker,
+    filter_for_speech,
+)
+from ima.audio.tts import SpeechStream
+from ima.client.gateway_client import (
+    GatewayError,
+    GatewayUnavailableError,
+)
+from ima.models import (
+    ActionProposal,
+    ActionType,
+    AssistantMode,
+    AssistantReply,
+    CaptureResult,
+    ImaState,
+    PermissionTier,
+)
+from ima.telemetry.clock import TurnClock
+from ima.vision.capture import (
+    CaptureError,
+    extract_ui_for_capture,
+)
+from ima.vision.privacy_guard import PrivacyBlockedError
+from ima.controller.prompt_helpers import (
+    _accepts_kwarg,
+    _build_action_proposal,
+    _client_model_name,
+    _coerce_int,
+    _explicit_screen_look_request,
+    _extract_snippet,
+    _format_capture_user_message,
+    _format_work_step_label,
+    _gui_action_signature,
+    _gui_not_found_key,
+    _gui_target_key,
+    _is_full_image_user_msg,
+    _parse_gui_action_json,
+    _prune_loop_images_and_ui,
+    _should_attach_screen,
+    _should_extract_ui,
+)
+from ima.controller.tools import (
+    IMA_TOOLS,
+    MAX_TOOL_ROUNDS,
+    _NOT_FOUND_ABORT_LIMIT,
+    _SPATIAL_GUARD_ACTIONS,
+    _SPATIAL_MISS_LIMIT,
+    _SPATIAL_MISS_RADIUS_PX,
+    _WORK_CAPTURE_MIN_MAX_EDGE,
+)
+
+log = logging.getLogger("ima.main")
+
+
+class TurnLoopMixin:
+    """Voice and text prompt turn loop mixin."""
+
+    async def handle_voice_turn(
+        self,
+        source: str = "wake_word",
+        wait_for_prev: asyncio.Task[Any] | None = None,
+    ) -> AssistantReply | None:
+        """Full voice summon pipeline: PrivacyGuard -> Capture -> Record -> STT -> VLM -> Dual-Channel Output."""
+        self._turn_seq += 1
+        my_seq = self._turn_seq
+        if wait_for_prev is not None and not wait_for_prev.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(wait_for_prev), timeout=0.5)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+
+        self._stop_tts()
+        self._work_pill_hide_timer.stop()
+        self.guide_overlay.clear()
+        self.session_monitor.record_activity()
+        turn_clock = TurnClock(session_id=self.session_id)
+        turn_cancel = threading.Event()
+        self._record_cancel_event = turn_cancel
+        self._turn_cancel_event = turn_cancel
+        self.orb.set_state(ImaState.LISTENING)
+        need_ui = self.assistant_mode == AssistantMode.WORK
+
+        # Fast metadata-only privacy check before opening the microphone
+        capture: CaptureResult | None = None
+        pre_checked_privacy = False
+        if hasattr(self.capturer, "get_foreground_window"):
+            try:
+                win = await asyncio.to_thread(self.capturer.get_foreground_window)
+                blocked, reason = self.privacy_guard.check_window(win)
+                if blocked:
+                    self._disable_live_mic_quietly()
+                    self._handle_privacy_block(
+                        PrivacyBlockedError(reason or "Privacy Shield blocked capture", win)
+                    )
+                    return None
+                pre_checked_privacy = True
+            except CaptureError as exc:
+                log.warning("Pre-record foreground window check skipped: %s", exc)
+        if not pre_checked_privacy:
+            capture, blocked = await self._capture_screen_safe(
+                turn_clock=turn_clock,
+                extract_ui=need_ui,
+                check_change_gate=False,
+            )
+            if blocked:
+                self._disable_live_mic_quietly()
+                return None
+
+        if self.gateway_client is None:
+            self._disable_live_mic_quietly()
+            self._handle_gateway_disconnect("not configured")
+            return None
+
+        self.hud.show_listening("Listening…", anchor_center=self.orb.center_point())
+        chime_active = (
+            self.settings.wake_chime_enabled
+            and self.tts.enabled
+            and isinstance(self.recorder, AudioRecorder)
+        )
+        if isinstance(self.recorder, AudioRecorder):
+            self.recorder.ignore_leading_ms = 140 if chime_active else 0
+        if chime_active:
+            play_wake_chime()
+
+        capture_task: asyncio.Task[tuple[CaptureResult | None, bool]] | None = None
+        if capture is None:
+            capture_task = asyncio.create_task(
+                self._capture_screen_safe(
+                    turn_clock=turn_clock,
+                    extract_ui=need_ui,
+                    check_change_gate=False,
+                )
+            )
+
+        self.wake_word.pause()
+        try:
+            wav_bytes = await asyncio.to_thread(
+                self.recorder.record_until_silence,
+                12.0,
+                turn_cancel,
+            )
+        except asyncio.CancelledError:
+            turn_cancel.set()
+            if capture_task is not None:
+                if not capture_task.done():
+                    capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
+            raise
+        finally:
+            if my_seq == self._turn_seq:
+                self.wake_word.resume()
+                self._reset_audio_level()
+
+        if not wav_bytes:
+            if capture_task is not None:
+                if not capture_task.done():
+                    capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
+            last_err = str(getattr(self.recorder, "last_error", "") or "").strip()
+            if last_err:
+                log.warning("Microphone unavailable: %s", last_err)
+                self._disable_live_mic_quietly()
+                if hasattr(self.tray, "show_warning_toast"):
+                    self.tray.show_warning_toast("IMA · Microphone Warning", last_err)
+                self.hud.hide_animated()
+                self._set_idle_or_offline()
+                return None
+            if (
+                self._live_mic_active
+                and not turn_cancel.is_set()
+                and not self._stopped
+                and my_seq == self._turn_seq
+            ):
+                self.hud.show_listening("Listening…", anchor_center=self.orb.center_point())
+                self._schedule_live_mic_continue(my_seq, delay_s=0.15)
+                return None
+            self.hud.hide_animated()
+            self._set_idle_or_offline()
+            return None
+
+        self.orb.set_state(ImaState.THINKING)
+        self.hud.show_thinking("Transcribing…", anchor_center=self.orb.center_point())
+        turn_clock.mark_stt_start()
+
+        transcript = ""
+        stt_done_locally = False
+        provider = str(self.settings.stt_provider or "auto").strip().lower()
+        can_run_local_stt = (
+            provider in ("auto", "local")
+            and self.local_stt is not None
+            and self.local_stt.available()
+        )
+        try:
+            if capture_task is not None and can_run_local_stt:
+                (local_ok, local_text), (capture, blocked) = await asyncio.gather(
+                    self._try_local_stt(wav_bytes),
+                    capture_task,
+                )
+                if blocked:
+                    turn_clock.mark_stt_done()
+                    self._disable_live_mic_quietly()
+                    return None
+                if local_ok:
+                    stt_done_locally = True
+                    transcript = local_text
+            elif capture_task is not None:
+                capture, blocked = await capture_task
+                if blocked:
+                    turn_clock.mark_stt_done()
+                    self._disable_live_mic_quietly()
+                    return None
+            elif can_run_local_stt:
+                local_ok, local_text = await self._try_local_stt(wav_bytes)
+                if local_ok:
+                    stt_done_locally = True
+                    transcript = local_text
+
+            if not stt_done_locally:
+                transcript = await self._transcribe_voice(wav_bytes, skip_local=can_run_local_stt)
+        except asyncio.CancelledError:
+            if capture_task is not None and not capture_task.done():
+                capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
+            raise
+        except GatewayUnavailableError as exc:
+            if capture_task is not None and not capture_task.done():
+                capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
+            turn_clock.mark_stt_done()
+            if (
+                self._live_mic_active
+                and not turn_cancel.is_set()
+                and not self._stopped
+                and my_seq == self._turn_seq
+                and self.gateway_client is not None
+            ):
+                self._handle_turn_error(
+                    f"Voice transcription failed ({exc}) — still listening."
+                )
+                self._schedule_live_mic_continue(my_seq, delay_s=0.35)
+                return None
+            if exc.kind in ("audio_error", "unavailable", "egress_blocked") or (
+                exc.kind == "http_error"
+                and exc.status_code is not None
+                and exc.status_code not in (502, 503, 504)
+            ):
+                self._handle_turn_error(
+                    f"Voice transcription failed ({exc}). You can still type in the HUD or retry."
+                )
+            else:
+                self._disable_live_mic_quietly()
+                self._handle_gateway_disconnect(str(exc))
+            return None
+        except GatewayError as exc:
+            if capture_task is not None and not capture_task.done():
+                capture_task.cancel()
+                await asyncio.gather(capture_task, return_exceptions=True)
+            turn_clock.mark_stt_done()
+            if (
+                self._live_mic_active
+                and not turn_cancel.is_set()
+                and not self._stopped
+                and my_seq == self._turn_seq
+                and self.gateway_client is not None
+            ):
+                self._handle_turn_error(f"STT error ({exc}) — still listening.")
+                self._schedule_live_mic_continue(my_seq, delay_s=0.35)
+                return None
+            self._disable_live_mic_quietly()
+            self._handle_gateway_disconnect(str(exc))
+            return None
+        turn_clock.mark_stt_done()
+
+        if not transcript or not transcript.strip():
+            if (
+                self._live_mic_active
+                and not turn_cancel.is_set()
+                and not self._stopped
+                and my_seq == self._turn_seq
+            ):
+                self.hud.show_listening("Listening…", anchor_center=self.orb.center_point())
+                self._schedule_live_mic_continue(my_seq, delay_s=0.15)
+                return None
+            self.hud.hide_animated()
+            self._set_idle_or_offline()
+            return None
+
+        self.hud.show_thinking("Thinking…", detail=transcript, anchor_center=self.orb.center_point())
+        reply = await self.submit_prompt(
+            transcript,
+            capture=capture,
+            capture_screen=False,
+            turn_clock=turn_clock,
+        )
+        if self.orb.state == ImaState.BLOCKED and self._live_mic_active:
+            self._disable_live_mic_quietly()
+        elif (
+            self._live_mic_active
+            and not turn_cancel.is_set()
+            and not self._turn_cancel_event.is_set()
+            and not self._stopped
+            and my_seq == self._turn_seq
+            and self._pending_proposal is None
+            and self.gateway_client is not None
+        ):
+            self._schedule_live_mic_continue(my_seq, delay_s=0.20 if reply is not None else 0.35)
+        return reply
+
+    async def submit_prompt(
+        self,
+        prompt: str,
+        *,
+        capture: CaptureResult | None = None,
+        capture_screen: bool = False,
+        turn_clock: TurnClock | None = None,
+    ) -> AssistantReply | None:
+        """Send a transcribed or typed prompt through 3-layer memory, Colab VLM stream, HUD, and TTS."""
+        text_prompt = (prompt or "").strip()
+        if not text_prompt:
+            return None
+
+        clock = turn_clock or TurnClock(session_id=self.session_id)
+        self.session_monitor.record_activity()
+
+        if self.settings.instant_commands_enabled:
+            ctrl_cmd = self.instant_matcher.match_control(text_prompt)
+            if ctrl_cmd is not None:
+                return self._execute_local_control(ctrl_cmd, turn_clock=clock)
+
+        self._work_pill_hide_timer.stop()
+        self._stop_tts()
+        self.guide_overlay.clear()
+        self._last_inspect_crop = None
+
+        if self.settings.instant_commands_enabled:
+            instant_match = self.instant_matcher.match(text_prompt)
+            if instant_match is not None:
+                return await self._execute_instant_match(
+                    text_prompt,
+                    instant_match,
+                    capture=capture,
+                    turn_clock=clock,
+                )
+
+        if self._maybe_auto_refresh_session():
+            clock.session_id = self.session_id
+
+        is_work_mode = self.assistant_mode == AssistantMode.WORK
+        turn_cancel = threading.Event()
+        self._turn_cancel_event = turn_cancel
+        if hasattr(self.executor, "clear_kill"):
+            self.executor.clear_kill()
+
+        if capture is None and capture_screen:
+            capture, blocked = await self._capture_screen_safe(
+                turn_clock=clock,
+                extract_ui=is_work_mode,
+                check_change_gate=False,
+            )
+            if blocked:
+                return None
+
+        if self.gateway_client is None:
+            self._handle_gateway_disconnect("not configured")
+            return None
+
+        self.orb.set_state(ImaState.THINKING)
+        if is_work_mode:
+            if hasattr(self.hud, "show_work_step"):
+                self.hud.show_work_step("Looking…", anchor_center=self.orb.center_point())
+            else:
+                self.hud.show_thinking("Working…", anchor_center=self.orb.center_point())
+        elif not (self.hud.isVisible() and self.hud.capsule_mode == "thinking"):
+            self.hud.show_thinking("Thinking…", detail=text_prompt, anchor_center=self.orb.center_point())
+
+        use_screen = True if is_work_mode else _should_attach_screen(text_prompt)
+        if use_screen and capture is not None and clock.screen_changed is None:
+            try:
+                gate_input = (
+                    capture.native_image
+                    if getattr(capture, "native_image", None) is not None
+                    else capture.image_bytes
+                )
+                changed, mad = self.change_gate.check(gate_input)
+                clock.screen_changed = changed
+                clock.extra["screen_mad"] = mad
+            except Exception as exc:
+                log.debug("ChangeGate check skipped: %s", exc)
+
+        effective_capture = capture if use_screen else None
+        if capture is not None:
+            self._sync_refined_cache_window(capture)
+        dedup_omitted = False
+        if (
+            not is_work_mode
+            and effective_capture is not None
+            and clock.screen_changed is False
+            and not _explicit_screen_look_request(text_prompt)
+            and self._prev_user_turn_attached_same_window(effective_capture)
+        ):
+            effective_capture = None
+            dedup_omitted = True
+
+        if (
+            effective_capture is not None
+            and effective_capture.ui_elements is None
+            and (is_work_mode or _should_extract_ui(text_prompt))
+        ):
+            effective_capture.ui_elements = await asyncio.to_thread(
+                extract_ui_for_capture,
+                effective_capture,
+            )
+
+        # Build 3-layer prompt BEFORE persisting the current turn (ContextBuilder contract)
+        if _accepts_kwarg(self.context_builder.build_messages, "assistant_mode"):
+            messages = self.context_builder.build_messages(
+                self.session_id,
+                text_prompt,
+                effective_capture,
+                include_screen_history=use_screen,
+                assistant_mode=self.assistant_mode.value,
+            )
+        else:
+            messages = self.context_builder.build_messages(
+                self.session_id,
+                text_prompt,
+                effective_capture,
+                include_screen_history=use_screen,
+            )
+
+        # Persist user message immediately so local SQLite history is never lost on mid-stream disconnect
+        persist_win = (
+            effective_capture.window
+            if effective_capture is not None
+            else (capture.window if capture is not None and use_screen else None)
+        )
+        user_msg_id = self.store.add_message(
+            self.session_id,
+            "user",
+            text_prompt,
+            has_image=effective_capture is not None,
+            screenshot_path=effective_capture.saved_path if effective_capture is not None else None,
+            app_name=persist_win.process_name if persist_win is not None else None,
+            window_title=persist_win.title if persist_win is not None else None,
+        )
+        if not dedup_omitted:
+            self._last_capture = effective_capture
+        self._last_user_message_id = user_msg_id
+        self._last_visual_note_id = None
+        self.hud.set_pinned(False)
+
+        full_text = ""
+        proposal: ActionProposal | None = None
+        speech_chunker = IncrementalSpeechChunker()
+        speech_stream: SpeechStream | None = None
+        streamed_any_speech = False
+        use_agent_loop = is_work_mode
+        max_rounds = max(1, int(self.settings.agent_max_steps)) if use_agent_loop else MAX_TOOL_ROUNDS
+        holding_acting_lock = False
+        takeover_armed = False
+        last_gui_sig: tuple[Any, ...] | None = None
+        no_change_streak = 0
+        recent_gui_clicks: list[tuple[str, int, int, int]] = []
+        not_found_counts: dict[str, int] = {}
+        work_notice_shown = False
+
+        def _mark_first_audio() -> None:
+            if clock.tts_first_audio_t is None:
+                clock.mark_tts_first_audio()
+
+        def _emit_speech(chunks: list[str]) -> None:
+            nonlocal speech_stream, streamed_any_speech
+            if not chunks or not self.tts.enabled or is_work_mode:
+                return
+            if speech_stream is None:
+                if clock.tts_start_t is None:
+                    clock.mark_tts_start()
+                tts_gen = self._begin_tts_gen()
+
+                def _stream_first_audio() -> None:
+                    _mark_first_audio()
+                    if tts_gen == self._tts_gen and self._tts_speaking_allowed:
+                        self._tts_speaking_signal.emit(True)
+
+                speech_stream = self._open_tts_stream(_stream_first_audio)
+                self._tts_task = self._schedule_coro(
+                    self._run_speech_stream_tracked(speech_stream, tts_gen)
+                )
+            for chunk in chunks:
+                if not self.tts.enabled:
+                    break
+                speech_stream.push(chunk)
+                streamed_any_speech = True
+
+        def _abort_speech_stream() -> None:
+            if speech_stream is not None:
+                speech_stream.abort()
+            self._stop_tts()
+
+        prev_active_clock = self._active_turn_clock
+        self._active_turn_clock = clock
+        try:
+            round_idx = 0
+            while round_idx < max_rounds:
+                if turn_cancel.is_set():
+                    return None
+                round_text = ""
+                round_tool_events: list[dict[str, Any]] = []
+                started_stream_ui = False
+                if round_idx < max_rounds - 1:
+                    round_tools = (
+                        IMA_TOOLS
+                        if self.settings.guide_overlay_enabled
+                        else [
+                            t
+                            for t in IMA_TOOLS
+                            if t.get("function", {}).get("name") != ActionType.ANNOTATE_SCREEN.value
+                        ]
+                    )
+                else:
+                    round_tools = None
+
+                if round_idx == 0:
+                    clock.mark_request_sent()
+
+                async for event in self.gateway_client.stream_chat(messages, tools=round_tools):
+                    if clock.headers_t is None:
+                        clock.mark_headers_received()
+                    ev_type = event.get("type")
+                    if ev_type == "delta":
+                        delta = str(event.get("content") or "")
+                        if not delta:
+                            continue
+                        if clock.first_token_t is None:
+                            clock.mark_first_token()
+                        round_text += delta
+                        if not is_work_mode:
+                            if not started_stream_ui:
+                                started_stream_ui = True
+                                self.orb.set_state(ImaState.ANSWERING)
+                                self.hud.show_reply(
+                                    AssistantReply(text="", spoken_text=""),
+                                    anchor_center=self.orb.center_point(),
+                                )
+                            self.hud.stream_token(delta)
+                            if self.tts.enabled:
+                                _emit_speech(speech_chunker.feed(delta))
+
+                    elif ev_type == "tool_call":
+                        round_tool_events.append(event)
+
+                    elif ev_type == "error":
+                        _abort_speech_stream()
+                        kind = str(event.get("kind") or "")
+                        if kind == "aborted":
+                            turn_cancel.set()
+                            return None
+                        if kind in ("client", "server", "bad_tool_call") or self._live_mic_active:
+                            msg = str(event.get("message") or kind or "request error")
+                            if self._live_mic_active and kind not in ("client", "server", "bad_tool_call"):
+                                msg = f"{msg} — still listening."
+                            self._handle_turn_error(msg)
+                            return None
+                        self._handle_gateway_disconnect(str(event.get("message") or kind or "gateway error"))
+                        return None
+
+                    elif ev_type == "done":
+                        clock.add_usage(event.get("usage"), model=_client_model_name(self.gateway_client))
+                        break
+
+                if not round_tool_events:
+                    full_text = round_text
+                    break
+
+                auto_read_pairs: list[tuple[dict[str, Any], ActionProposal]] = []
+                auto_read_results: list[tuple[dict[str, Any], ActionProposal, str]] = []
+                gui_planned: list[tuple[dict[str, Any], ActionProposal]] = []
+                zoom_images: list[tuple[str, list[int]]] = []
+                followup_user_msgs: list[dict[str, Any]] = []
+                clock.mark_dispatch_start()
+                active_cap = effective_capture or capture or self._last_capture
+
+                # Pass 1: sync partition and deterministic policy checks on Qt thread
+                planned: list[tuple[int, str, dict[str, Any], ActionProposal, Any]] = []
+                coro_indices: list[int] = []
+                coros: list[Any] = []
+                io_labels: list[str] = []
+                has_inspect = False
+                has_read = False
+                for idx, raw_ev in enumerate(round_tool_events):
+                    prop = _build_action_proposal(
+                        raw_ev,
+                        active_cap,
+                        inspect_crop=self._last_inspect_crop,
+                    )
+                    if prop is None:
+                        continue
+                    if prop.action_type == ActionType.ANNOTATE_SCREEN:
+                        planned.append((idx, "annotate", raw_ev, prop, None))
+                        coro_indices.append(idx)
+                        coros.append(
+                            self._maybe_refine_annotate_payload(
+                                prop,
+                                active_cap,
+                                context=text_prompt,
+                            )
+                        )
+                    elif prop.action_type == ActionType.INSPECT_REGION:
+                        decision = self.policy.evaluate(prop)
+                        if not decision.allowed or decision.requires_approval:
+                            if decision.tier == PermissionTier.HARD_BLOCKED:
+                                self.audit.record(
+                                    self.audit.make_record(
+                                        session_id=self.session_id,
+                                        tier=decision.tier,
+                                        action_type=prop.action_type.value,
+                                        decision="blocked_policy",
+                                        payload=prop.payload,
+                                        target_app=(
+                                            prop.target_window.process_name
+                                            if prop.target_window
+                                            else None
+                                        ),
+                                        target_hwnd=(
+                                            prop.target_window.hwnd
+                                            if prop.target_window
+                                            else None
+                                        ),
+                                        result_status=decision.reason,
+                                    )
+                                )
+                            planned.append(
+                                (
+                                    idx,
+                                    "blocked_read",
+                                    raw_ev,
+                                    prop,
+                                    f"Blocked by local safety policy: {decision.reason}",
+                                )
+                            )
+                        else:
+                            has_inspect = True
+                            io_labels.append("Inspecting region…")
+                            planned.append((idx, "inspect", raw_ev, prop, decision))
+                            coro_indices.append(idx)
+                            coros.append(
+                                asyncio.to_thread(
+                                    self._prepare_inspect_region,
+                                    prop,
+                                    active_cap,
+                                )
+                            )
+                    elif prop.action_type in (
+                        ActionType.READ_FILE,
+                        ActionType.LIST_DIRECTORY,
+                        ActionType.SEARCH_FILES,
+                    ):
+                        decision = self.policy.evaluate(prop)
+                        if decision.allowed and not decision.requires_approval:
+                            has_read = True
+                            io_labels.append(f"{prop.label}…")
+                            planned.append((idx, "read", raw_ev, prop, decision))
+                            coro_indices.append(idx)
+                            coros.append(
+                                asyncio.to_thread(
+                                    self.executor.execute,
+                                    prop,
+                                    True,
+                                    self.session_id,
+                                )
+                            )
+                        else:
+                            if decision.tier == PermissionTier.HARD_BLOCKED:
+                                self.audit.record(
+                                    self.audit.make_record(
+                                        session_id=self.session_id,
+                                        tier=decision.tier,
+                                        action_type=prop.action_type.value,
+                                        decision="blocked_policy",
+                                        payload=prop.payload,
+                                        result_status=decision.reason,
+                                    )
+                                )
+                            planned.append(
+                                (
+                                    idx,
+                                    "blocked_read",
+                                    raw_ev,
+                                    prop,
+                                    f"Blocked by local safety policy: {decision.reason}",
+                                )
+                            )
+                    elif prop.action_type in _GUI_ACTIONS:
+                        use_agent_loop = True
+                        max_rounds = max(max_rounds, max(1, int(self.settings.agent_max_steps)))
+                        gui_planned.append((raw_ev, prop))
+                    elif proposal is None:
+                        proposal = prop
+                    else:
+                        log.warning(
+                            "Dropping extra non-read action proposal %s (%s) in same tool round",
+                            prop.id,
+                            prop.action_type.value,
+                        )
+
+                # Pass 2: run all auto-read / refine / inspect work concurrently
+                if has_inspect or has_read:
+                    status_text = (
+                        io_labels[0]
+                        if len(io_labels) == 1
+                        else f"Running {len(io_labels)} read tools…"
+                    )
+                    self.orb.set_state(ImaState.THINKING)
+                    if is_work_mode and hasattr(self.hud, "show_work_step"):
+                        self.hud.show_work_step(status_text, anchor_center=self.orb.center_point())
+                    else:
+                        self.hud.show_thinking(status_text, anchor_center=self.orb.center_point())
+
+                batch_map: dict[int, Any] = {}
+                if coros:
+                    gathered = await asyncio.gather(*coros)
+                    batch_map = dict(zip(coro_indices, gathered))
+
+                # Pass 3: apply results synchronously in original index order on Qt thread
+                for idx, kind, raw_ev, prop, meta in planned:
+                    auto_read_pairs.append((raw_ev, prop))
+                    if kind == "annotate":
+                        refined_prop = batch_map[idx]
+                        out_txt = self._execute_annotate_screen(refined_prop, active_cap)
+                    elif kind == "inspect":
+                        out_txt, zoom_info, crop_meta, audit_payload = batch_map[idx]
+                        if crop_meta is not None:
+                            self._last_inspect_crop = crop_meta
+                        if zoom_info is not None:
+                            zoom_images.append(zoom_info)
+                        if audit_payload is not None:
+                            self.audit.record(
+                                self.audit.make_record(
+                                    session_id=self.session_id,
+                                    tier=meta.tier,
+                                    action_type=prop.action_type.value,
+                                    decision="auto_read",
+                                    payload=audit_payload,
+                                    target_app=active_cap.window.process_name if active_cap is not None else None,
+                                    target_hwnd=active_cap.window.hwnd if active_cap is not None else None,
+                                    result_status="ok",
+                                )
+                            )
+                    elif kind == "read":
+                        res = batch_map[idx]
+                        out_txt = res.output if res.ok else (res.error or "Failed to read target")
+                    else:
+                        out_txt = str(meta)
+                    auto_read_results.append((raw_ev, prop, out_txt))
+
+                # Pass 4: execute GUI actions sequentially with ActingLock, TakeoverMonitor, UIPI fallback, verify
+                stop_loop_early = False
+                for raw_ev, prop in gui_planned:
+                    if turn_cancel.is_set():
+                        stop_loop_early = True
+                        break
+                    pre_decision = self.policy.evaluate(prop)
+                    if not pre_decision.allowed or pre_decision.tier == PermissionTier.HARD_BLOCKED:
+                        auto_read_pairs.append((raw_ev, prop))
+                        self.audit.record(
+                            self.audit.make_record(
+                                session_id=self.session_id,
+                                tier=pre_decision.tier,
+                                action_type=prop.action_type.value,
+                                decision="blocked_policy",
+                                payload=prop.payload,
+                                target_app=prop.target_window.process_name if prop.target_window else None,
+                                target_hwnd=prop.target_window.hwnd if prop.target_window else None,
+                                result_status=pre_decision.reason,
+                            )
+                        )
+                        out_txt = f"Blocked by local safety policy: {pre_decision.reason}"
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        continue
+
+                    prop, refine_outcome = await self._maybe_refine_gui_proposal_detailed(
+                        raw_ev,
+                        prop,
+                        active_cap,
+                        context=text_prompt,
+                    )
+                    if turn_cancel.is_set():
+                        stop_loop_early = True
+                        break
+                    auto_read_pairs.append((raw_ev, prop))
+                    if refine_outcome is not None and refine_outcome.not_found:
+                        raw_args_nf = raw_ev.get("arguments")
+                        raw_label_nf = (
+                            str(raw_args_nf.get("label") or "").strip()
+                            if isinstance(raw_args_nf, dict)
+                            else ""
+                        )
+                        target_label = (refine_outcome.target or raw_label_nf or prop.label or "target").strip()
+                        crop_desc = (
+                            list(refine_outcome.crop_rect)
+                            if refine_outcome.crop_rect is not None
+                            else "unknown"
+                        )
+                        out_txt = (
+                            f"NOT EXECUTED: Target '{target_label}' was not found inside crop {crop_desc} "
+                            "or on the full screenshot. Re-scan carefully from the full image — do not retry near that empty region."
+                        )
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        nf_key = _gui_not_found_key(raw_ev, prop, target_label)
+                        not_found_counts[nf_key] = not_found_counts.get(nf_key, 0) + 1
+                        if not_found_counts[nf_key] >= _NOT_FOUND_ABORT_LIMIT:
+                            notice = f"Couldn't locate {target_label}"
+                            if hasattr(self.hud, "show_work_step"):
+                                self.hud.show_work_step(
+                                    notice,
+                                    done=True,
+                                    anchor_center=self.orb.center_point(),
+                                )
+                                if not self._live_mic_active:
+                                    self._schedule_work_pill_hide(2500)
+                            work_notice_shown = True
+                            full_text = notice
+                            stop_loop_early = True
+                            break
+                        if hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(
+                                f"Couldn't find {target_label} — re-scanning…",
+                                anchor_center=self.orb.center_point(),
+                            )
+                        continue
+                    decision = self.policy.evaluate(prop)
+                    if not decision.allowed or decision.tier == PermissionTier.HARD_BLOCKED:
+                        self.audit.record(
+                            self.audit.make_record(
+                                session_id=self.session_id,
+                                tier=decision.tier,
+                                action_type=prop.action_type.value,
+                                decision="blocked_policy",
+                                payload=prop.payload,
+                                target_app=prop.target_window.process_name if prop.target_window else None,
+                                target_hwnd=prop.target_window.hwnd if prop.target_window else None,
+                                result_status=decision.reason,
+                            )
+                        )
+                        out_txt = f"Blocked by local safety policy: {decision.reason}"
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        continue
+
+                    exec_prop = prop
+                    if decision.requires_approval:
+                        if takeover_armed:
+                            self._set_takeover_armed(False)
+                            takeover_armed = False
+                        gated = prop.model_copy(
+                            update={"tier": decision.tier, "requires_approval": True}
+                        )
+                        approved = await self._wait_for_safety_decision(gated)
+                        if not approved:
+                            await asyncio.to_thread(
+                                self._exec_proposal_sync,
+                                gated,
+                                False,
+                                turn_cancel,
+                            )
+                            auto_read_results.append(
+                                (raw_ev, prop, "User declined this action on SafetySheet.")
+                            )
+                            continue
+                        exec_prop = gated
+
+                    if not holding_acting_lock:
+                        if not self._acting_lock.acquire():
+                            if hasattr(self.hud, "show_work_step"):
+                                self.hud.show_work_step(
+                                    "Another agent is using the mouse",
+                                    done=True,
+                                    anchor_center=self.orb.center_point(),
+                                )
+                                if not self._live_mic_active:
+                                    self._schedule_work_pill_hide(2500)
+                            work_notice_shown = True
+                            auto_read_results.append(
+                                (raw_ev, prop, "Acting lock is busy — another agent is controlling input.")
+                            )
+                            stop_loop_early = True
+                            break
+                        holding_acting_lock = True
+
+                    self._ensure_takeover_armed()
+                    takeover_armed = True
+                    step_label = _format_work_step_label(exec_prop)
+                    prev_win = active_cap.window if active_cap is not None else None
+                    prev_hwnd = int(prev_win.hwnd) if prev_win is not None else 0
+                    prev_title = str(prev_win.title or "") if prev_win is not None else ""
+                    exec_data = _parse_gui_action_json(exec_prop)
+                    is_spatial_click = (
+                        exec_prop.action_type in _SPATIAL_GUARD_ACTIONS
+                        and not str(exec_data.get("element_id") or "").strip()
+                    )
+                    click_x = _coerce_int(exec_data.get("x"))
+                    click_y = _coerce_int(exec_data.get("y"))
+                    self.orb.set_state(ImaState.THINKING)
+                    if hasattr(self.hud, "show_work_step"):
+                        self.hud.show_work_step(step_label, anchor_center=self.orb.center_point())
+
+                    hid_hud_for_click = self._gui_proposal_hits_hud(exec_prop)
+                    if hid_hud_for_click:
+                        self.hud.hide()
+                        await asyncio.sleep(0.03)
+                    try:
+                        res = await asyncio.to_thread(
+                            self._exec_proposal_sync,
+                            exec_prop,
+                            True,
+                            turn_cancel,
+                        )
+                    finally:
+                        if hid_hud_for_click and not turn_cancel.is_set() and hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(step_label, anchor_center=self.orb.center_point())
+
+                    if turn_cancel.is_set() or res.decision == "killed":
+                        turn_cancel.set()
+                        stop_loop_early = True
+                        break
+
+                    if res.decision == "blocked_uipi":
+                        target_exe = self._show_uipi_guide_fallback(exec_prop, active_cap)
+                        msg = (
+                            f"{target_exe} is elevated — pointing instead"
+                        )
+                        if hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(
+                                msg,
+                                done=True,
+                                anchor_center=self.orb.center_point(),
+                            )
+                            if not self._live_mic_active:
+                                self._schedule_work_pill_hide(3000)
+                        work_notice_shown = True
+                        auto_read_results.append(
+                            (
+                                raw_ev,
+                                prop,
+                                f"Blocked by Windows UIPI: {target_exe} is elevated; pointed at the target on screen instead.",
+                            )
+                        )
+                        full_text = msg
+                        stop_loop_early = True
+                        break
+
+                    if not res.ok:
+                        out_txt = res.error or f"Action failed ({res.decision})."
+                        auto_read_results.append((raw_ev, prop, out_txt))
+                        continue
+
+                    out_txt = res.output.strip() or f"Completed {exec_prop.action_type.value}."
+                    settle_s = max(0.0, float(self.settings.agent_settle_ms) / 1000.0)
+                    if settle_s > 0.0:
+                        cancelled_during_settle = await asyncio.to_thread(turn_cancel.wait, settle_s)
+                        if cancelled_during_settle or turn_cancel.is_set():
+                            stop_loop_early = True
+                            break
+
+                    clock.screen_changed = None
+                    new_cap, blocked = await self._capture_screen_safe(
+                        turn_clock=clock,
+                        extract_ui=True,
+                        check_change_gate=True,
+                        max_edge=(
+                            max(int(self.settings.capture_max_edge), _WORK_CAPTURE_MIN_MAX_EDGE)
+                            if (is_work_mode or use_agent_loop)
+                            else None
+                        ),
+                    )
+                    if blocked or turn_cancel.is_set():
+                        stop_loop_early = True
+                        break
+
+                    sig = _gui_action_signature(exec_prop)
+                    screen_changed = clock.screen_changed
+                    if sig == last_gui_sig and screen_changed is False:
+                        no_change_streak += 1
+                    else:
+                        last_gui_sig = sig
+                        no_change_streak = 1 if screen_changed is False else 0
+
+                    if new_cap is not None:
+                        cap_prev_win = getattr(active_cap, "window", None)
+                        cap_prev_hwnd = getattr(cap_prev_win, "hwnd", None)
+                        cap_prev_title = getattr(cap_prev_win, "title", None)
+                        cap_new_win = getattr(new_cap, "window", None)
+                        cap_new_hwnd = getattr(cap_new_win, "hwnd", None)
+                        cap_new_title = getattr(cap_new_win, "title", None)
+                        window_changed = (cap_prev_hwnd is not None and cap_new_hwnd != cap_prev_hwnd) or (
+                            cap_prev_title is not None and cap_new_title != cap_prev_title
+                        )
+                        has_prior_screen = any(_is_full_image_user_msg(m) for m in messages) or any(
+                            _is_full_image_user_msg(m) for m in followup_user_msgs
+                        )
+
+                        capture = new_cap
+                        effective_capture = new_cap
+                        active_cap = new_cap
+                        self._last_capture = new_cap
+                        self._last_inspect_crop = None
+                        self._sync_refined_cache_window(new_cap)
+                        if screen_changed is False and has_prior_screen and not window_changed:
+                            followup_user_msgs.append(
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"{out_txt}\nScreen unchanged after last action; "
+                                        "refer to the most recent screenshot above."
+                                    ),
+                                }
+                            )
+                        else:
+                            followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
+
+                    post_win = new_cap.window if new_cap is not None else prev_win
+                    post_hwnd = int(post_win.hwnd) if post_win is not None else prev_hwnd
+                    post_title = str(post_win.title or "") if post_win is not None else prev_title
+                    opened_new_window = (post_hwnd != prev_hwnd) or (post_title != prev_title)
+                    spatial_miss_limit_hit = False
+                    spatial_miss_label = ""
+                    if is_spatial_click and click_x is not None and click_y is not None and not opened_new_window:
+                        target_key = _gui_target_key(raw_ev, exec_prop)
+                        recent_gui_clicks.append((target_key, click_x, click_y, post_hwnd))
+                        region_misses = sum(
+                            1
+                            for k, px, py, ph in recent_gui_clicks
+                            if k == target_key
+                            and ph == post_hwnd
+                            and math.hypot(click_x - px, click_y - py) <= _SPATIAL_MISS_RADIUS_PX
+                        )
+                        if region_misses >= _SPATIAL_MISS_LIMIT:
+                            spatial_miss_limit_hit = True
+                            raw_args_sp = raw_ev.get("arguments")
+                            raw_label_sp = (
+                                str(raw_args_sp.get("label") or "").strip()
+                                if isinstance(raw_args_sp, dict)
+                                else ""
+                            )
+                            spatial_miss_label = raw_label_sp or exec_prop.label or "target"
+
+                    auto_read_results.append((raw_ev, prop, out_txt))
+                    if no_change_streak >= 3:
+                        notice = "Stopped — screen didn't change"
+                        if hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(
+                                notice,
+                                done=True,
+                                anchor_center=self.orb.center_point(),
+                            )
+                            if not self._live_mic_active:
+                                self._schedule_work_pill_hide(2500)
+                        work_notice_shown = True
+                        full_text = notice
+                        stop_loop_early = True
+                        break
+                    if spatial_miss_limit_hit:
+                        notice = f"Couldn't locate {spatial_miss_label}"
+                        if hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(
+                                notice,
+                                done=True,
+                                anchor_center=self.orb.center_point(),
+                            )
+                            if not self._live_mic_active:
+                                self._schedule_work_pill_hide(2500)
+                        work_notice_shown = True
+                        full_text = notice
+                        stop_loop_early = True
+                        break
+
+                clock.mark_dispatch_done()
+
+                if stop_loop_early or turn_cancel.is_set():
+                    if turn_cancel.is_set():
+                        return None
+                    break
+
+                if auto_read_results:
+                    if not is_work_mode and self.tts.enabled:
+                        _emit_speech(speech_chunker.finish())
+                    speech_chunker = IncrementalSpeechChunker()
+
+                    def _format_assistant_tool_call(raw_ev: dict[str, Any], prop: ActionProposal) -> dict[str, Any]:
+                        tc_entry: dict[str, Any] = {
+                            "id": str(raw_ev.get("id") or prop.id),
+                            "type": "function",
+                            "function": {
+                                "name": str(raw_ev.get("name") or prop.action_type.value),
+                                "arguments": json.dumps(raw_ev.get("arguments") or {}),
+                            },
+                        }
+                        thought_sig = raw_ev.get("thought_signature")
+                        if isinstance(thought_sig, str) and thought_sig:
+                            tc_entry["extra_content"] = {"google": {"thought_signature": thought_sig}}
+                        return tc_entry
+
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": round_text or "",
+                            "tool_calls": [
+                                _format_assistant_tool_call(raw_ev, prop)
+                                for raw_ev, prop in auto_read_pairs
+                            ],
+                        }
+                    )
+                    for raw_ev, prop, tool_out in auto_read_results:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": str(raw_ev.get("id") or prop.id),
+                                "content": tool_out,
+                            }
+                        )
+                    round_zoom_start_idx: int | None = len(messages) if zoom_images else None
+                    for zoom_uri, box_norm in zoom_images:
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": [
+                                    {
+                                        "type": "text",
+                                        "text": (
+                                            f"Zoomed native crop covering full-window box_2d={box_norm} (0-1000). "
+                                            "If the control is in Visible UI controls, pass its element_id to annotate_screen "
+                                            "or click/ui_press; otherwise pass zoom_relative: true with box_2d/point_2d "
+                                            "relative to this crop (0=top/left, 1000=bottom/right), or full-window box_2d "
+                                            "inside this region."
+                                        ),
+                                    },
+                                    {"type": "image_url", "image_url": {"url": zoom_uri}},
+                                ],
+                            }
+                        )
+                    for user_msg in followup_user_msgs:
+                        messages.append(user_msg)
+                    _prune_loop_images_and_ui(messages, keep_zoom_from_idx=round_zoom_start_idx)
+                    round_idx += 1
+                    continue
+
+                full_text = round_text
+                break
+        except asyncio.CancelledError:
+            _abort_speech_stream()
+            raise
+        except GatewayError as exc:
+            _abort_speech_stream()
+            if self._live_mic_active and not turn_cancel.is_set() and self.gateway_client is not None:
+                self._handle_turn_error(f"{exc} — still listening.")
+            else:
+                self._handle_gateway_disconnect(str(exc))
+            return None
+        except Exception as exc:
+            _abort_speech_stream()
+            log.exception("Unexpected error during chat stream")
+            if self._live_mic_active and not turn_cancel.is_set() and self.gateway_client is not None:
+                self._handle_turn_error(f"{exc} — still listening.")
+            else:
+                self._handle_gateway_disconnect(str(exc))
+            return None
+        finally:
+            self._active_turn_clock = prev_active_clock
+            if takeover_armed:
+                self._set_takeover_armed(False)
+            if holding_acting_lock:
+                self._acting_lock.release()
+            self._cancel_safety_waiter()
+
+        spoken_text = "" if is_work_mode else filter_for_speech(full_text)
+        snippet = _extract_snippet(full_text, proposal)
+        visual_entities = self.compressor.extract_entities(full_text)
+        visual_summary = self.compressor.summarize(full_text) if capture is not None else None
+
+        reply = AssistantReply(
+            text=full_text,
+            spoken_text=spoken_text,
+            snippet=snippet,
+            proposal=proposal,
+            visual_note_summary=visual_summary,
+            visual_entities=visual_entities,
+        )
+        self._last_reply = reply
+
+        # Persist Layer-2 visual note from VLM analysis when a screen capture accompanied this turn
+        if effective_capture is not None and user_msg_id:
+            note = self.compressor.build_note_record(
+                message_id=user_msg_id,
+                session_id=self.session_id,
+                app_name=effective_capture.window.process_name,
+                window_title=effective_capture.window.title,
+                screenshot_path=effective_capture.saved_path or "",
+                text=full_text,
+                summary=visual_summary,
+                entities=visual_entities,
+            )
+            saved_note = self.store.upsert_visual_note(note)
+            self._last_visual_note_id = saved_note.id
+
+        # Persist assistant turn to SQLite FTS5
+        self.store.add_message(
+            self.session_id,
+            "assistant",
+            full_text,
+            spoken_summary=spoken_text,
+            app_name=effective_capture.window.process_name if effective_capture is not None else None,
+            window_title=effective_capture.window.title if effective_capture is not None else None,
+        )
+
+        if is_work_mode:
+            if not work_notice_shown and not turn_cancel.is_set() and proposal is None:
+                if self._live_mic_active:
+                    if hasattr(self.guide_overlay, "hide_cursor"):
+                        self.guide_overlay.hide_cursor()
+                    if hasattr(self.hud, "show_listening"):
+                        self.hud.show_listening("Listening…", anchor_center=self.orb.center_point())
+                else:
+                    if hasattr(self.hud, "show_work_step"):
+                        self.hud.show_work_step("Done", done=True, anchor_center=self.orb.center_point())
+                    self._schedule_work_pill_hide(1600)
+                self._set_idle_or_offline()
+            elif proposal is not None:
+                self.handle_action_request(proposal, preserve_hud_text=False)
+            elif hasattr(self.guide_overlay, "hide_cursor"):
+                self.guide_overlay.hide_cursor()
+                self._set_idle_or_offline()
+            clock.finish()
+            self._record_telemetry(clock)
+            return reply
+
+        # Render final 3-layer Q&A HUD + Dual-Channel Local TTS (Buddy mode)
+        self.orb.set_state(ImaState.ANSWERING)
+        if not work_notice_shown:
+            self.hud.show_reply(reply, anchor_center=self.orb.center_point())
+        if hasattr(self.guide_overlay, "hide_cursor"):
+            self.guide_overlay.hide_cursor()
+        if proposal is not None:
+            self.handle_action_request(proposal, preserve_hud_text=True)
+
+        if self.tts.enabled:
+            _emit_speech(speech_chunker.finish())
+        if speech_stream is not None:
+            speech_stream.finish()
+        elif self.tts.enabled and spoken_text and not streamed_any_speech:
+            if clock.tts_start_t is None:
+                clock.mark_tts_start()
+            tts_gen = self._begin_tts_gen()
+
+            def _speak_first_audio() -> None:
+                _mark_first_audio()
+                if tts_gen == self._tts_gen and self._tts_speaking_allowed:
+                    self._tts_speaking_signal.emit(True)
+
+            self._tts_task = self._schedule_coro(
+                self._run_speak_tts_tracked(spoken_text, _speak_first_audio, tts_gen)
+            )
+
+        clock.finish()
+        self._record_telemetry(clock)
+        return reply
+
+    def _prev_user_turn_attached_same_window(self, capture: CaptureResult) -> bool:
+        """Return True if the immediately preceding hot user turn attached a screenshot for the same window."""
+        if self.settings.hot_image_limit < 1:
+            return False
+        recent = self.store.get_recent_messages(self.session_id, max(2, self.settings.hot_text_turns))
+        for msg in reversed(recent):
+            if msg.get("role") != "user":
+                continue
+            return (
+                bool(msg.get("has_image"))
+                and (msg.get("app_name") or "") == (capture.window.process_name or "")
+                and (msg.get("window_title") or "") == (capture.window.title or "")
+            )
+        return False
