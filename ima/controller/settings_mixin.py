@@ -307,6 +307,14 @@ class SettingsMixin:
                 if self.settings.vad_adaptive_silence_ms > 0
                 else None
             )
+            if hasattr(self.recorder, "smart_endpoint_enabled"):
+                self.recorder.smart_endpoint_enabled = bool(
+                    getattr(self.settings, "vad_smart_endpoint_enabled", True)
+                )
+            if hasattr(self.recorder, "unfinished_silence_ms"):
+                self.recorder.unfinished_silence_ms = int(
+                    getattr(self.settings, "vad_unfinished_silence_ms", 2200)
+                )
         if self.local_stt is not None and hasattr(self.local_stt, "configure"):
             self.local_stt.configure(model_name=self.settings.local_stt_model)
         normalized_tier = normalize_security_tier(getattr(self.settings, "security_tier", "balanced"))

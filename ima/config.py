@@ -211,9 +211,12 @@ class ImaSettings(BaseSettings):
     guide_refine_enabled: bool = True
     guide_refine_timeout_s: float = 8.0
     instant_commands_enabled: bool = True
-    vad_noise_escape_enabled: bool = True
-    vad_silence_ms: int = 900
-    vad_adaptive_silence_ms: int = 700
+    vad_noise_escape_enabled: bool = False
+    vad_silence_ms: int = 1200
+    vad_adaptive_silence_ms: int = 1000
+    vad_smart_endpoint_enabled: bool = True
+    vad_unfinished_silence_ms: int = 2200
+    vad_max_record_seconds: float = 40.0
     wake_hotkeys: list[str] = Field(
         default_factory=lambda: ["Alt+Space", "Ctrl+Shift+Space", "Ctrl+Alt+Space"]
     )

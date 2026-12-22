@@ -14,6 +14,12 @@ from typing import Callable, Iterator
 
 import numpy as np
 
+from ima.audio.speech_endpoint import (
+    RoomEar,
+    incomplete_pause_seconds,
+    is_stop_phrase,
+    is_too_short_click,
+)
 from ima.rust_bridge import rust_module
 
 log = logging.getLogger(__name__)
@@ -177,10 +183,11 @@ class AudioRecorder:
         sample_rate: int = DEFAULT_SAMPLE_RATE,
         *,
         frame_ms: int = 30,
-        energy_threshold: float = 0.008,
+        energy_threshold: float = 0.006,
         silence_ms: int = 1350,
         no_speech_timeout_s: float = 8.0,
-        pre_roll_ms: int = 420,
+        pre_roll_ms: int = 500,
+        tail_keep_ms: int = 250,
         noise_escape_enabled: bool = True,
         noise_escape_ms: int = 750,
         noise_escape_db: float = 10.0,
@@ -190,6 +197,13 @@ class AudioRecorder:
         on_rms: Callable[[float], None] | None = None,
         ignore_leading_ms: int = 0,
         adaptive_silence_ms: int | None = None,
+        use_room_ear: bool = True,
+        smart_endpoint_enabled: bool = True,
+        unfinished_silence_ms: int = 2200,
+        object_silence_ms: int = 1600,
+        short_app_silence_ms: int = 600,
+        min_speech_ms: int = 150,
+        partial_check_ms: int = 350,
     ) -> None:
         self.sample_rate = sample_rate
         self.frame_ms = frame_ms
@@ -197,6 +211,7 @@ class AudioRecorder:
         self.silence_ms = silence_ms
         self.no_speech_timeout_s = no_speech_timeout_s
         self.pre_roll_ms = pre_roll_ms
+        self.tail_keep_ms = tail_keep_ms
         self.noise_escape_enabled = noise_escape_enabled
         self.noise_escape_ms = noise_escape_ms
         self.noise_escape_db = noise_escape_db
@@ -205,6 +220,14 @@ class AudioRecorder:
         self.on_rms = on_rms
         self.ignore_leading_ms = max(0, int(ignore_leading_ms))
         self.adaptive_silence_ms = adaptive_silence_ms
+        self.use_room_ear = bool(use_room_ear)
+        self.smart_endpoint_enabled = bool(smart_endpoint_enabled)
+        self.unfinished_silence_ms = max(0, int(unfinished_silence_ms))
+        self.object_silence_ms = max(0, int(object_silence_ms))
+        self.short_app_silence_ms = max(0, int(short_app_silence_ms))
+        self.min_speech_ms = max(0, int(min_speech_ms))
+        self.partial_check_ms = max(0, int(partial_check_ms))
+        self.last_partial_text: str = ""
         self.last_error: str | None = None
         self._frame_source: FrameSource = frame_source or _sounddevice_frames(sample_rate, device=self.device)
 
@@ -212,11 +235,19 @@ class AudioRecorder:
     def frame_len(self) -> int:
         return int(self.sample_rate * self.frame_ms / 1000)
 
-    def record_until_silence(self, max_seconds: float = 12.0, cancel_event: threading.Event | None = None) -> bytes:
+    def record_until_silence(
+        self,
+        max_seconds: float = 40.0,
+        cancel_event: threading.Event | None = None,
+        *,
+        partial_stt_fn: Callable[[bytes], str] | None = None,
+    ) -> bytes:
         self.last_error = None
+        self.last_partial_text = ""
         frame_len = self.frame_len
+        frame_s = self.frame_ms / 1000.0
         max_frames = max(1, int(max_seconds * 1000 / self.frame_ms))
-        silence_frames_needed = max(1, int(self.silence_ms / self.frame_ms))
+        effective_base_s = max(frame_s, self.silence_ms / 1000.0)
         no_speech_frames = max(1, int(self.no_speech_timeout_s * 1000 / self.frame_ms))
         pre_roll_frames = max(0, int(self.pre_roll_ms / self.frame_ms))
         ignore_leading_frames = (
@@ -233,7 +264,14 @@ class AudioRecorder:
             if self.noise_escape_enabled and self.noise_escape_ms > 0
             else 0
         )
+        peak_decay_db = 0.25 * (self.frame_ms / 30.0)
+        min_speech_s = self.min_speech_ms / 1000.0
+        click_check_s = max(0.35, self.partial_check_ms / 1000.0) if self.partial_check_ms > 0 else 0.35
+        partial_check_s = self.partial_check_ms / 1000.0
         on_rms = self.on_rms
+        use_room_ear = self.use_room_ear
+        ear = RoomEar(min_start_thresh=self.energy_threshold) if use_room_ear else None
+        smart_enabled = self.smart_endpoint_enabled and partial_stt_fn is not None
 
         def cancelled() -> bool:
             return cancel_event is not None and cancel_event.is_set()
@@ -252,12 +290,58 @@ class AudioRecorder:
         pre_seen = 0
         speech_frames = 0
         active_speech_frames = 0
-        onset_pre_roll_len = 0
         min_speech_frames = min(2, max_frames)
         peak_db = -120.0
         steady_frames = 0
         steady_lo = 0.0
         steady_hi = 0.0
+
+        state_lock = threading.Lock()
+        pause_gen = 0
+        partial_started_for_gen = -1
+        dynamic_silence_s = effective_base_s
+        stop_on_partial = False
+
+        def _spawn_partial_check(gen_id: int, frames_copy: list[np.ndarray]) -> None:
+            assert partial_stt_fn is not None
+
+            def _worker() -> None:
+                nonlocal dynamic_silence_s, stop_on_partial
+                try:
+                    if cancelled():
+                        return
+                    with state_lock:
+                        if gen_id != pause_gen:
+                            return
+                    combined_part = normalize_pcm16(np.concatenate(frames_copy))
+                    pcm_part = combined_part.astype("<i2", copy=False).tobytes()
+                    wav_part = pcm16_to_wav(pcm_part, self.sample_rate)
+                    text = partial_stt_fn(wav_part)
+                except Exception as exc:
+                    log.debug("Partial STT endpoint check failed: %s", exc)
+                    return
+                if not isinstance(text, str):
+                    text = "" if text is None else str(text)
+                if is_stop_phrase(text):
+                    with state_lock:
+                        if gen_id == pause_gen:
+                            self.last_partial_text = text
+                            stop_on_partial = True
+                    return
+                next_silence_s = incomplete_pause_seconds(
+                    text,
+                    base_silence_s=effective_base_s,
+                    unfinished_silence_s=self.unfinished_silence_ms / 1000.0,
+                    object_silence_s=self.object_silence_ms / 1000.0,
+                    short_app_silence_s=self.short_app_silence_ms / 1000.0,
+                )
+                with state_lock:
+                    if gen_id == pause_gen:
+                        self.last_partial_text = text
+                        dynamic_silence_s = next_silence_s
+
+            thread = threading.Thread(target=_worker, name="ima-partial-stt", daemon=True)
+            thread.start()
 
         try:
             for frame in self._frame_source(frame_len, cancel_event):
@@ -270,25 +354,36 @@ class AudioRecorder:
                     except Exception:
                         pass
                 db = 20.0 * math.log10(level) if level > 0.0 else -120.0
-                start_thresh = max(self.energy_threshold, noise_floor * 2.4)
-                sustain_thresh = max(self.energy_threshold * 0.65, noise_floor * 1.8)
-                loud = level >= (sustain_thresh if speaking else start_thresh)
 
                 if not speaking:
                     pre_seen += 1
                     if pre_seen <= ignore_leading_frames:
                         pre_roll.append(frame)
-                        if len(pre_roll) > pre_roll_frames:
+                        if pre_roll_frames and len(pre_roll) > pre_roll_frames:
                             del pre_roll[: len(pre_roll) - pre_roll_frames]
+                        elif pre_roll_frames == 0:
+                            pre_roll.clear()
                         if pre_seen >= no_speech_frames:
                             return b""
                         continue
+
+                    if ear is not None:
+                        start_thresh = ear.threshold(voiced=False)
+                        loud = level >= start_thresh
+                        event = ear.feed(level, frame_s)
+                        current_floor = ear.floor
+                        onset_ready = event == "began" or (max_frames == 1 and loud)
+                    else:
+                        start_thresh = max(self.energy_threshold, noise_floor * 2.4)
+                        loud = level >= start_thresh
+                        current_floor = noise_floor
+                        onset_ready = len(pending_speech) + (1 if loud else 0) >= min_speech_frames
+
                     if loud:
                         pending_speech.append(frame)
                         pending_dbs.append(db)
-                        if len(pending_speech) >= min_speech_frames:
+                        if onset_ready:
                             speaking = True
-                            onset_pre_roll_len = len(pre_roll)
                             captured.extend(pre_roll)
                             captured.extend(pending_speech)
                             speech_frames = len(pending_speech)
@@ -304,20 +399,38 @@ class AudioRecorder:
                             pre_roll.extend(pending_speech)
                             pending_speech.clear()
                             pending_dbs.clear()
-                        noise_floor = level if noise_floor == 0.0 else 0.9 * noise_floor + 0.1 * level
+                        if ear is None:
+                            noise_floor = level if noise_floor == 0.0 else 0.9 * noise_floor + 0.1 * level
                         pre_roll.append(frame)
-                        if len(pre_roll) > pre_roll_frames:
+                        if pre_roll_frames and len(pre_roll) > pre_roll_frames:
                             del pre_roll[: len(pre_roll) - pre_roll_frames]
+                        elif pre_roll_frames == 0:
+                            pre_roll.clear()
                         if pre_seen >= no_speech_frames:
                             return b""
                     if speech_frames >= max_frames:
                         break
                 else:
+                    if ear is not None:
+                        sustain_thresh = ear.threshold(voiced=True)
+                        loud = level >= sustain_thresh
+                        ear.feed(level, frame_s)
+                        current_floor = ear.floor
+                    else:
+                        sustain_thresh = max(self.energy_threshold * 0.65, noise_floor * 1.8)
+                        loud = level >= sustain_thresh
+                        current_floor = noise_floor
+
                     captured.append(frame)
                     speech_frames += 1
                     if loud:
                         active_speech_frames += 1
-                        peak_db = max(peak_db, db)
+                        peak_db = max(db, peak_db - peak_decay_db)
+                        if trailing_silence > 0:
+                            with state_lock:
+                                pause_gen += 1
+                                dynamic_silence_s = effective_base_s
+                                stop_on_partial = False
                         trailing_silence = 0
                         clean_silence_frames = 0
                         if db > peak_db - self.noise_escape_db:
@@ -332,20 +445,65 @@ class AudioRecorder:
                                 steady_lo = steady_hi = db
                                 steady_frames = 1
                     else:
+                        steady_frames = 0
                         trailing_silence += 1
-                        quiet_floor = max(noise_floor * 1.2, self.energy_threshold * 0.25)
+                        quiet_floor = max(current_floor * 1.2, self.energy_threshold * 0.25)
                         if level <= quiet_floor:
                             clean_silence_frames += 1
                         else:
                             clean_silence_frames = 0
 
+                        quiet_s = trailing_silence * frame_s
+                        voiced_s = active_speech_frames * frame_s
+                        if quiet_s >= click_check_s - 1e-9 and is_too_short_click(voiced_s, min_speech_s):
+                            pre_seen += speech_frames
+                            if pre_roll_frames > 0:
+                                pre_roll = captured[-pre_roll_frames:]
+                            else:
+                                pre_roll = []
+                            captured.clear()
+                            pending_speech.clear()
+                            pending_dbs.clear()
+                            speaking = False
+                            speech_frames = 0
+                            active_speech_frames = 0
+                            trailing_silence = 0
+                            clean_silence_frames = 0
+                            steady_frames = 0
+                            peak_db = -120.0
+                            if ear is not None:
+                                ear.clear_voice_state()
+                            with state_lock:
+                                pause_gen += 1
+                                dynamic_silence_s = effective_base_s
+                                stop_on_partial = False
+                            if pre_seen >= no_speech_frames:
+                                return b""
+                            continue
+
+                        if smart_enabled and quiet_s >= partial_check_s - 1e-9:
+                            with state_lock:
+                                should_spawn = partial_started_for_gen != pause_gen
+                                if should_spawn:
+                                    partial_started_for_gen = pause_gen
+                                    gen_to_run = pause_gen
+                            if should_spawn:
+                                _spawn_partial_check(gen_to_run, list(captured))
+
+                    with state_lock:
+                        cur_dynamic_silence_s = dynamic_silence_s
+                        cur_stop_on_partial = stop_on_partial
+
+                    quiet_s = trailing_silence * frame_s
+                    silence_stop = quiet_s >= cur_dynamic_silence_s - 1e-9
                     adaptive_stop = (
                         adaptive_frames_needed is not None
                         and active_speech_frames >= adaptive_min_speech_frames
                         and clean_silence_frames >= adaptive_frames_needed
+                        and cur_dynamic_silence_s <= effective_base_s + 1e-9
                     )
                     escaped = escape_frames_needed > 0 and steady_frames >= escape_frames_needed
-                    if trailing_silence >= silence_frames_needed or adaptive_stop or escaped or speech_frames >= max_frames:
+                    if cur_stop_on_partial or silence_stop or adaptive_stop or escaped or speech_frames >= max_frames:
                         break
         except Exception as exc:  # no mic / PortAudio failure -> degrade, never crash the caller
             self.last_error = f"{type(exc).__name__}: {exc}"
@@ -354,13 +512,8 @@ class AudioRecorder:
 
         if cancelled() or not captured:
             return b""
-        lead_keep_frames = max(0, int(240 / self.frame_ms))
-        if onset_pre_roll_len > lead_keep_frames:
-            drop_lead = onset_pre_roll_len - lead_keep_frames
-            if drop_lead < len(captured):
-                del captured[:drop_lead]
-        if trailing_silence > 0:
-            tail_keep_frames = max(1, int(150 / self.frame_ms))
+        if trailing_silence > 0 and self.tail_keep_ms >= 0:
+            tail_keep_frames = max(1, int(self.tail_keep_ms / self.frame_ms))
             drop_tail = trailing_silence - min(trailing_silence, tail_keep_frames)
             if 0 < drop_tail < len(captured):
                 del captured[-drop_tail:]

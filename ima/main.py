@@ -279,6 +279,8 @@ class ImaController(
             noise_escape_enabled=self.settings.vad_noise_escape_enabled,
             silence_ms=self.settings.vad_silence_ms,
             adaptive_silence_ms=(self.settings.vad_adaptive_silence_ms or None),
+            smart_endpoint_enabled=self.settings.vad_smart_endpoint_enabled,
+            unfinished_silence_ms=self.settings.vad_unfinished_silence_ms,
             on_rms=self._on_audio_rms_from_thread,
         )
         self.tts = tts or LocalTTS(

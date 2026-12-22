@@ -631,9 +631,9 @@ def test_recorder_on_rms_ignore_leading_adaptive_silence_and_trim() -> None:
     samples, sr = decode_wav_to_float32(wav_bytes, target_sr=16000)
     assert sr == 16000
     duration_ms = (samples.size / sr) * 1000.0
-    # Expected trimmed length: <=240 ms lead + 1950 ms speech + 150 ms tail = ~2340 ms
-    # (and definitely much shorter than full 450 ms pre-roll + 1950 ms + 750 ms = 3150 ms)
-    assert 2100.0 <= duration_ms <= 2550.0
+    # Expected trimmed length: full 450 ms pre-roll + 1950 ms speech + ~240 ms tail = ~2640 ms
+    # (preserves soft word endings; shorter than full 450 ms + 1950 ms + 750 ms = 3150 ms)
+    assert 2100.0 <= duration_ms <= 2800.0
 
 
 def test_recorder_ignore_leading_prevents_false_onset_when_only_bleed() -> None:

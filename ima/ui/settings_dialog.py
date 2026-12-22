@@ -772,6 +772,127 @@ class SettingsDialog(QDialog):
         voice_row.addWidget(self.preview_voice_btn)
         lay.addLayout(voice_row)
 
+        # Listening & endpointing controls
+        self._listening_group = QWidget(page)
+        ls_lay = QVBoxLayout(self._listening_group)
+        ls_lay.setContentsMargins(0, 4, 0, 0)
+        ls_lay.setSpacing(8)
+
+        self._listening_caption = self._make_caption(
+            "Listening & Pause Detection", self._listening_group
+        )
+        ls_lay.addWidget(self._listening_caption)
+
+        self.smart_endpoint_cb = SkydiveSwitch("Smart pause detection", self._listening_group)
+        self.smart_endpoint_cb.setChecked(
+            bool(getattr(self._settings, "vad_smart_endpoint_enabled", True))
+        )
+        c_smart, d_smart = make_switch_card_row(
+            self._listening_group,
+            self.smart_endpoint_cb,
+            "Waits longer after words like 'and', 'open', or 'um' so you aren't cut off.",
+        )
+        if c_smart.layout() is not None:
+            c_smart.layout().setContentsMargins(12, 9, 12, 9)
+        self._switch_cards.append(c_smart)
+        self._switch_descs.append(d_smart)
+        ls_lay.addWidget(c_smart)
+
+        timing_row = QHBoxLayout()
+        timing_row.setContentsMargins(0, 0, 0, 0)
+        timing_row.setSpacing(8)
+
+        pause_col = QVBoxLayout()
+        pause_col.setContentsMargins(0, 0, 0, 0)
+        pause_col.setSpacing(4)
+        self._pause_preset_caption = self._make_caption(
+            "Pause before sending", self._listening_group
+        )
+        self._pause_preset_caption.setWordWrap(True)
+        pause_col.addWidget(self._pause_preset_caption)
+        self.pause_preset_combo = _NoWheelComboBox(self._listening_group)
+        self.pause_preset_combo.setMinimumHeight(34)
+        self.pause_preset_combo.setFont(ui_font(9))
+        for label, ms in (
+            ("Fast (0.8s)", 800),
+            ("Balanced (1.2s)", 1200),
+            ("Patient (1.8s)", 1800),
+            ("Very patient (2.5s)", 2500),
+        ):
+            self.pause_preset_combo.addItem(label, ms)
+        self.pause_preset_combo.setToolTip("Silence duration before sending your utterance")
+        pause_col.addWidget(self.pause_preset_combo)
+        timing_row.addLayout(pause_col, 1)
+
+        unfinished_col = QVBoxLayout()
+        unfinished_col.setContentsMargins(0, 0, 0, 0)
+        unfinished_col.setSpacing(4)
+        self._unfinished_wait_caption = self._make_caption(
+            "Unfinished sentence wait", self._listening_group
+        )
+        self._unfinished_wait_caption.setWordWrap(True)
+        unfinished_col.addWidget(self._unfinished_wait_caption)
+        self.unfinished_wait_combo = _NoWheelComboBox(self._listening_group)
+        self.unfinished_wait_combo.setMinimumHeight(34)
+        self.unfinished_wait_combo.setFont(ui_font(9))
+        for label, ms in (
+            ("Normal (2.2s)", 2200),
+            ("Relaxed (3.0s)", 3000),
+            ("Extra (4.0s)", 4000),
+        ):
+            self.unfinished_wait_combo.addItem(label, ms)
+        self.unfinished_wait_combo.setToolTip(
+            "Extra wait when your sentence sounds unfinished"
+        )
+        unfinished_col.addWidget(self.unfinished_wait_combo)
+        timing_row.addLayout(unfinished_col, 1)
+        ls_lay.addLayout(timing_row)
+
+        limits_row = QHBoxLayout()
+        limits_row.setContentsMargins(0, 0, 0, 0)
+        limits_row.setSpacing(8)
+
+        max_record_card = QFrame(self._listening_group)
+        mr_lay = QVBoxLayout(max_record_card)
+        mr_lay.setContentsMargins(12, 9, 12, 9)
+        mr_lay.setSpacing(4)
+        mr_lay.addStretch(1)
+        self._max_record_caption = self._make_caption("Max recording", max_record_card)
+        self._max_record_caption.setWordWrap(True)
+        mr_lay.addWidget(self._max_record_caption)
+        self.max_record_combo = _NoWheelComboBox(max_record_card)
+        self.max_record_combo.setMinimumHeight(34)
+        self.max_record_combo.setFont(ui_font(9))
+        for label, seconds in (
+            ("20 s", 20.0),
+            ("40 s", 40.0),
+            ("60 s", 60.0),
+        ):
+            self.max_record_combo.addItem(label, seconds)
+        self.max_record_combo.setToolTip("Maximum length of a single voice recording")
+        mr_lay.addWidget(self.max_record_combo)
+        mr_lay.addStretch(1)
+        self._switch_cards.append(max_record_card)
+        limits_row.addWidget(max_record_card, 1)
+
+        self.noise_escape_cb = SkydiveSwitch("Noise escape cutoff", self._listening_group)
+        self.noise_escape_cb.setChecked(
+            bool(getattr(self._settings, "vad_noise_escape_enabled", False))
+        )
+        c_noise, d_noise = make_switch_card_row(
+            self._listening_group,
+            self.noise_escape_cb,
+            "Cuts steady loud background noise early (turn off if quiet speech clips).",
+        )
+        if c_noise.layout() is not None:
+            c_noise.layout().setContentsMargins(12, 9, 12, 9)
+        self._switch_cards.append(c_noise)
+        self._switch_descs.append(d_noise)
+        limits_row.addWidget(c_noise, 2)
+        ls_lay.addLayout(limits_row)
+
+        lay.addWidget(self._listening_group)
+
         lay.addStretch(1)
         return page
 
@@ -1112,6 +1233,30 @@ class SettingsDialog(QDialog):
     # Settings <-> UI synchronization
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _safe_float(value: object, default: float) -> float:
+        try:
+            return float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return default
+
+    @staticmethod
+    def _select_nearest_combo_value(combo: _NoWheelComboBox, target: float) -> None:
+        best_idx = 0
+        best_diff: float | None = None
+        for i in range(combo.count()):
+            try:
+                val = float(combo.itemData(i))
+            except (TypeError, ValueError):
+                continue
+            diff = abs(val - target)
+            if best_diff is None or diff < best_diff:
+                best_diff = diff
+                best_idx = i
+        combo.blockSignals(True)
+        combo.setCurrentIndex(best_idx)
+        combo.blockSignals(False)
+
     def _refresh_backend_widgets(self) -> None:
         idx = self.backend_mode_combo.findData(self._settings.backend_mode)
         self.backend_mode_combo.blockSignals(True)
@@ -1153,6 +1298,25 @@ class SettingsDialog(QDialog):
         self.edge_voice_combo.blockSignals(True)
         self.edge_voice_combo.setCurrentIndex(e_idx if e_idx >= 0 else 0)
         self.edge_voice_combo.blockSignals(False)
+
+        self.smart_endpoint_cb.setChecked(
+            bool(getattr(self._settings, "vad_smart_endpoint_enabled", True))
+        )
+        self._select_nearest_combo_value(
+            self.pause_preset_combo,
+            self._safe_float(getattr(self._settings, "vad_silence_ms", 1200), 1200.0),
+        )
+        self._select_nearest_combo_value(
+            self.unfinished_wait_combo,
+            self._safe_float(getattr(self._settings, "vad_unfinished_silence_ms", 2200), 2200.0),
+        )
+        self._select_nearest_combo_value(
+            self.max_record_combo,
+            self._safe_float(getattr(self._settings, "vad_max_record_seconds", 40.0), 40.0),
+        )
+        self.noise_escape_cb.setChecked(
+            bool(getattr(self._settings, "vad_noise_escape_enabled", False))
+        )
 
         self.vlm_model_combo.blockSignals(True)
         self.vlm_model_combo.setCurrentText(
@@ -1527,6 +1691,35 @@ class SettingsDialog(QDialog):
             or self.edge_voice_combo.currentText()
             or "en-US-AvaMultilingualNeural"
         ).strip()
+        if hasattr(self._settings, "vad_smart_endpoint_enabled"):
+            setattr(
+                self._settings,
+                "vad_smart_endpoint_enabled",
+                self.smart_endpoint_cb.isChecked(),
+            )
+        pause_ms = int(self.pause_preset_combo.currentData() or 1200)
+        if hasattr(self._settings, "vad_silence_ms"):
+            setattr(self._settings, "vad_silence_ms", pause_ms)
+        if hasattr(self._settings, "vad_adaptive_silence_ms"):
+            setattr(self._settings, "vad_adaptive_silence_ms", max(600, pause_ms - 200))
+        if hasattr(self._settings, "vad_unfinished_silence_ms"):
+            setattr(
+                self._settings,
+                "vad_unfinished_silence_ms",
+                int(self.unfinished_wait_combo.currentData() or 2200),
+            )
+        if hasattr(self._settings, "vad_max_record_seconds"):
+            setattr(
+                self._settings,
+                "vad_max_record_seconds",
+                float(self.max_record_combo.currentData() or 40.0),
+            )
+        if hasattr(self._settings, "vad_noise_escape_enabled"):
+            setattr(
+                self._settings,
+                "vad_noise_escape_enabled",
+                self.noise_escape_cb.isChecked(),
+            )
         self._settings.vlm_model = self.vlm_model_combo.currentText().strip() or "Qwen/Qwen2.5-VL-7B-Instruct"
         self._settings.gemini_model = self.gemini_model_input.text().strip() or "gemini-3.5-flash-lite"
         self._settings.gemini_api_key = self.gemini_key_input.text().strip()
@@ -1665,6 +1858,9 @@ class SettingsDialog(QDialog):
             self.chatterbox_variant_combo,
             self.pocket_voice_combo,
             self.edge_voice_combo,
+            self.pause_preset_combo,
+            self.unfinished_wait_combo,
+            self.max_record_combo,
             self.security_tier_combo,
         ):
             combo.setStyleSheet(combo_css)
@@ -1742,6 +1938,8 @@ class SettingsDialog(QDialog):
             desc.setStyleSheet(f"color: {pal.ink_3}; background: transparent; border: none;")
 
         for sw in (
+            self.smart_endpoint_cb,
+            self.noise_escape_cb,
             self.guide_overlay_cb,
             self.instant_commands_cb,
             self.local_only_cb,

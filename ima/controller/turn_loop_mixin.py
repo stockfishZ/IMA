@@ -174,12 +174,36 @@ class TurnLoopMixin:
             )
 
         self.wake_word.pause()
+        max_record_s = float(getattr(self.settings, "vad_max_record_seconds", 40.0) or 40.0)
+        partial_stt_fn = None
+        if (
+            getattr(self.settings, "vad_smart_endpoint_enabled", True)
+            and self.local_stt is not None
+            and hasattr(self.local_stt, "available")
+            and hasattr(self.local_stt, "transcribe_wav_bytes")
+        ):
+            try:
+                if self.local_stt.available():
+                    partial_stt_fn = self.local_stt.transcribe_wav_bytes
+            except Exception:
+                partial_stt_fn = None
         try:
-            wav_bytes = await asyncio.to_thread(
-                self.recorder.record_until_silence,
-                12.0,
-                turn_cancel,
-            )
+            def _run_record() -> bytes:
+                if partial_stt_fn is not None:
+                    try:
+                        return self.recorder.record_until_silence(
+                            max_record_s,
+                            turn_cancel,
+                            partial_stt_fn=partial_stt_fn,
+                        )
+                    except TypeError:
+                        pass
+                return self.recorder.record_until_silence(
+                    max_record_s,
+                    turn_cancel,
+                )
+
+            wav_bytes = await asyncio.to_thread(_run_record)
         except asyncio.CancelledError:
             turn_cancel.set()
             if capture_task is not None:

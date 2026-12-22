@@ -39,7 +39,13 @@ def test_noise_escape_closes_early_on_steady_fan_hum_after_speech():
     frames = [_tone(0)] * 3 + speech + fan_hum
 
     source, consumed = _counting_source(frames)
-    rec = AudioRecorder(sample_rate=SR, silence_ms=1350, frame_source=source)
+    rec = AudioRecorder(
+        sample_rate=SR,
+        silence_ms=1350,
+        noise_escape_enabled=True,
+        use_room_ear=False,
+        frame_source=source,
+    )
     assert rec.noise_escape_enabled is True
     assert rec.noise_escape_ms == 750
 
@@ -62,6 +68,7 @@ def test_noise_escape_disabled_does_not_close_early_on_fan_hum():
         sample_rate=SR,
         silence_ms=1350,
         noise_escape_enabled=False,
+        use_room_ear=False,
         frame_source=source,
     )
     wav_bytes = rec.record_until_silence(max_seconds=3.0)
@@ -79,7 +86,13 @@ def test_noise_escape_does_not_cut_off_real_speech_after_short_pause():
 
     frames = [_tone(0)] * 3 + speech_part1 + short_hum_pause + speech_part2 + trailing_silence
     source, consumed = _counting_source(frames)
-    rec = AudioRecorder(sample_rate=SR, silence_ms=1350, frame_source=source)
+    rec = AudioRecorder(
+        sample_rate=SR,
+        silence_ms=1350,
+        noise_escape_enabled=True,
+        use_room_ear=False,
+        frame_source=source,
+    )
     wav_bytes = rec.record_until_silence(max_seconds=12.0)
 
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -97,7 +110,13 @@ def test_noise_escape_ignores_dynamic_quiet_speech_exceeding_steady_band():
 
     frames = [_tone(0)] * 3 + loud_start + quiet_varying + trailing_silence
     source, consumed = _counting_source(frames)
-    rec = AudioRecorder(sample_rate=SR, silence_ms=1350, frame_source=source)
+    rec = AudioRecorder(
+        sample_rate=SR,
+        silence_ms=1350,
+        noise_escape_enabled=True,
+        use_room_ear=False,
+        frame_source=source,
+    )
     wav_bytes = rec.record_until_silence(max_seconds=12.0)
 
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
@@ -112,7 +131,13 @@ def test_normal_silence_endpoints_at_silence_ms_without_noise_escape_interferenc
     frames = [_tone(0)] * 4 + speech + silence
 
     source, consumed = _counting_source(frames)
-    rec = AudioRecorder(sample_rate=SR, silence_ms=1350, frame_source=source)
+    rec = AudioRecorder(
+        sample_rate=SR,
+        silence_ms=1350,
+        noise_escape_enabled=True,
+        use_room_ear=False,
+        frame_source=source,
+    )
     wav_bytes = rec.record_until_silence(max_seconds=12.0)
 
     with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
