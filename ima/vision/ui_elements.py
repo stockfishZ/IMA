@@ -280,6 +280,90 @@ def build_element_table(
     return UIElementTable(elements)
 
 
+def _sanitized_table_entries(table: UIElementTable) -> list[tuple[str, str, str]]:
+    entries: list[tuple[str, str, str]] = []
+    for el in table.elements:
+        safe_name = sanitize_element_name(el.name)
+        if not safe_name:
+            continue
+        safe_role = sanitize_element_name(el.role) or "Control"
+        entries.append((_normalize_element_id(el.id), safe_role, safe_name))
+    return entries
+
+
+def diff_ui_tables(
+    prev: UIElementTable | None,
+    curr: UIElementTable,
+    *,
+    max_items: int = MAX_PROMPT_ELEMENTS,
+) -> tuple[str, bool]:
+    """Return a compact delta against ``prev``, or the full ``curr`` table when fallback is safer."""
+    limit = max(1, int(max_items))
+    full_text = curr.format_for_prompt(max_items=limit)
+    if prev is None or not prev or not curr:
+        return (full_text, False)
+
+    prev_entries = _sanitized_table_entries(prev)
+    curr_entries = _sanitized_table_entries(curr)
+    if not prev_entries or not curr_entries:
+        return (full_text, False)
+
+    prev_occ: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    for idx, (el_id, role, name) in enumerate(prev_entries):
+        prev_occ.setdefault((role, name), []).append((idx, el_id))
+
+    curr_occ: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    for idx, (el_id, role, name) in enumerate(curr_entries):
+        curr_occ.setdefault((role, name), []).append((idx, el_id))
+
+    added: list[tuple[int, str]] = []
+    removed: list[tuple[int, str]] = []
+    reindexed: list[tuple[int, str]] = []
+
+    for key in dict.fromkeys((*prev_occ.keys(), *curr_occ.keys())):
+        role, name = key
+        p_list = prev_occ.get(key, [])
+        c_list = curr_occ.get(key, [])
+        common = min(len(p_list), len(c_list))
+        for i in range(common):
+            _, p_id = p_list[i]
+            c_idx, c_id = c_list[i]
+            if p_id != c_id:
+                reindexed.append((c_idx, f"~ {c_id} [{role}] {name}"))
+        for c_idx, c_id in c_list[common:]:
+            added.append((c_idx, f"+ {c_id} [{role}] {name}"))
+        for p_idx, _ in p_list[common:]:
+            removed.append((p_idx, f"- [{role}] {name}"))
+
+    churn_ratio = (len(added) + len(removed)) / max(len(prev), len(curr), 1)
+    if churn_ratio > 0.5:
+        return (full_text, False)
+
+    if not added and not removed and not reindexed:
+        return ("No UI control changes (IDs unchanged).", True)
+
+    added.sort(key=lambda item: item[0])
+    removed.sort(key=lambda item: item[0])
+    reindexed.sort(key=lambda item: item[0])
+
+    all_lines = [line for _, line in (*added, *removed, *reindexed)]
+    if len(all_lines) > len(curr_entries):
+        return (full_text, False)
+
+    truncated_count = max(0, len(all_lines) - limit)
+    diff_lines = all_lines[:limit]
+    if truncated_count > 0:
+        diff_lines.append(f"(+{truncated_count} more changes)")
+
+    diff_text = "\n".join(diff_lines)
+    unbounded_full_text = (
+        full_text if len(curr_entries) <= limit else curr.format_for_prompt(max_items=len(curr.elements))
+    )
+    if unbounded_full_text and len(diff_text) > len(unbounded_full_text):
+        return (full_text, False)
+    return (diff_text, True)
+
+
 # ------------------------------------------------ Windows MSAA + UIA ctypes ---
 
 

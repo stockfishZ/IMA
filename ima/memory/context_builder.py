@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import base64
 import logging
+import ntpath
+import re
 from pathlib import Path
 
 from ima.config import ImaSettings
@@ -78,6 +80,36 @@ WORK_MODE_ADDENDUM = (
 
 _MIME_BY_SUFFIX = {".webp": "image/webp", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}
 _NOTE_RENDER_LIMIT = 10
+_STRICT_POISONED_SUBSTRINGS = (
+    "<tool_call>",
+    "<function_call>",
+)
+_BROAD_POISONED_SUBSTRINGS = (
+    "<tool_calls>",
+    "<function_calls>",
+    "</invoke>",
+    "<parameter ",
+)
+_DSML_MARKUP_TOKENS = ("invoke", "calls", "parameter", "function_calls")
+_FENCED_CODE_RE = re.compile(r"```.*?```|`[^`\n]+`", re.DOTALL)
+
+
+def is_poisoned_tool_markup(text: str) -> bool:
+    """Return True if text contains leaked tool-call XML or DSML markup."""
+    low = (text or "").lower()
+    if any(tok in low for tok in _STRICT_POISONED_SUBSTRINGS):
+        return True
+    if "dsml" in low and any(tok in low for tok in _DSML_MARKUP_TOKENS):
+        return True
+    outside_code = _FENCED_CODE_RE.sub("", low)
+    return any(tok in outside_code for tok in _BROAD_POISONED_SUBSTRINGS)
+
+
+def _norm_app_name(raw: str | None) -> str:
+    val = (raw or "").strip().rstrip("/\\")
+    if not val:
+        return ""
+    return ntpath.basename(val).casefold()
 
 
 def _format_entities(entities: dict[str, str]) -> str:
@@ -235,6 +267,11 @@ class ContextBuilder:
             for m in self._store.get_recent_messages(session_id, text_limit)
             if m["role"] in ("user", "assistant")
         ]
+        current_app = (
+            _norm_app_name(getattr(current_capture.window, "process_name", ""))
+            if current_capture is not None and getattr(current_capture, "window", None) is not None
+            else ""
+        )
         current_title = (
             (current_capture.window.title or "").strip().lower()
             if current_capture is not None and getattr(current_capture, "window", None) is not None
@@ -259,12 +296,6 @@ class ContextBuilder:
             )
         )
 
-        def _is_poisoned_tool_markup(s: str) -> bool:
-            low = s.lower()
-            return (
-                "dsml" in low and ("invoke" in low or "calls" in low)
-            ) or "<tool_call>" in low or "<function_call>" in low
-
         history: list[dict] = []
         idx = 0
         while idx < len(raw_recent):
@@ -276,19 +307,18 @@ class ContextBuilder:
                 if idx + 1 < len(raw_recent) and raw_recent[idx + 1]["role"] == "assistant":
                     reply_row = raw_recent[idx + 1]
                     reply_text = (reply_row.get("content") or "").strip()
-                    if text and reply_text and not _is_poisoned_tool_markup(reply_text):
+                    if text and reply_text and not is_poisoned_tool_markup(reply_text):
+                        pair_app = _norm_app_name(reply_row.get("app_name") or msg.get("app_name"))
                         pair_title = (
                             (reply_row.get("window_title") or msg.get("window_title") or "")
                             .strip()
                             .lower()
                         )
-                        if (
-                            is_work
-                            and current_title
-                            and pair_title
-                            and pair_title != current_title
-                            and not is_explicit_followup
-                        ):
+                        app_mismatch = bool(current_app and pair_app and pair_app != current_app)
+                        title_mismatch = bool(
+                            current_title and pair_title and pair_title != current_title
+                        )
+                        if is_work and not is_explicit_followup and (app_mismatch or title_mismatch):
                             idx += 2
                             continue
                         history.append({"role": "user", "content": msg["content"]})

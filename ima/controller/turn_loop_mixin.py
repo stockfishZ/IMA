@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
@@ -33,12 +34,14 @@ from ima.models import (
     ImaState,
     PermissionTier,
 )
+from ima.memory.context_builder import is_poisoned_tool_markup
 from ima.telemetry.clock import TurnClock
 from ima.vision.capture import (
     CaptureError,
     extract_ui_for_capture,
 )
 from ima.vision.privacy_guard import PrivacyBlockedError
+from ima.vision.ui_elements import diff_ui_tables
 from ima.controller.prompt_helpers import (
     _accepts_kwarg,
     _append_task_state_block,
@@ -58,10 +61,14 @@ from ima.controller.prompt_helpers import (
     _prune_loop_images_and_ui,
     _should_attach_screen,
     _should_extract_ui,
+    compact_loop_messages,
+    estimate_loop_tokens,
 )
 from ima.controller.task_state import (
     DEFAULT_LEDGER_TTL_S,
+    OscillationTracker,
     TaskStateLedger,
+    action_may_open_overlay,
     format_action_target,
     is_continuation_prompt,
     should_attach_screenshot,
@@ -77,6 +84,15 @@ from ima.controller.tools import (
 )
 
 log = logging.getLogger("ima.main")
+
+
+def _accepts_explicit_kwarg(fn: Any, kwarg: str) -> bool:
+    """Return True only when ``kwarg`` is explicitly declared in ``fn``'s signature."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg in sig.parameters
 
 _DEFAULT_SAFETY_WAIT_TIMEOUT_S = 120.0
 
@@ -532,8 +548,55 @@ class TurnLoopMixin:
         completed_with_reply = False
         empty_reply = False
         hit_step_cap = False
+        dsml_aborted = False
+        dsml_leak_count = 0
         stop_loop_early = False
         deferred_warned_names: set[str] = set()
+        osc_tracker = OscillationTracker(window_size=6)
+        osc_warned_once = False
+        _MAX_ESCALATIONS = 2
+        distress_streak = 0
+        escalations_used = 0
+        next_thinking_level = "low"
+
+        def _record_progress() -> None:
+            nonlocal distress_streak, next_thinking_level, osc_warned_once
+            distress_streak = 0
+            next_thinking_level = "low"
+            osc_warned_once = False
+            osc_tracker.reset()
+
+        def _record_distress() -> None:
+            nonlocal distress_streak, escalations_used, next_thinking_level
+            distress_streak += 1
+            if escalations_used < _MAX_ESCALATIONS:
+                next_thinking_level = "high" if distress_streak == 1 else "max"
+                escalations_used += 1
+            else:
+                next_thinking_level = "low"
+
+        initial_ui_win = (
+            getattr(effective_capture, "window", None)
+            if effective_capture is not None
+            else None
+        )
+        last_ui_table: Any = (
+            getattr(effective_capture, "ui_elements", None)
+            if effective_capture is not None
+            else None
+        )
+        last_ui_hwnd: int | None = (
+            int(initial_ui_win.hwnd) if initial_ui_win is not None else None
+        )
+        base_tools = (
+            IMA_TOOLS
+            if self.settings.guide_overlay_enabled
+            else [
+                t
+                for t in IMA_TOOLS
+                if t.get("function", {}).get("name") != ActionType.ANNOTATE_SCREEN.value
+            ]
+        )
 
         raw_safety_timeout = getattr(
             self,
@@ -598,8 +661,11 @@ class TurnLoopMixin:
                 streamed_any_speech = True
 
         def _abort_speech_stream() -> None:
+            nonlocal speech_stream, speech_chunker
             if speech_stream is not None:
                 speech_stream.abort()
+                speech_stream = None
+            speech_chunker = IncrementalSpeechChunker()
             self._stop_tts()
 
         prev_active_clock = self._active_turn_clock
@@ -612,32 +678,63 @@ class TurnLoopMixin:
                 round_text = ""
                 round_tool_events: list[dict[str, Any]] = []
                 started_stream_ui = False
-                if round_idx < max_rounds - 1:
-                    round_tools = (
-                        IMA_TOOLS
-                        if self.settings.guide_overlay_enabled
-                        else [
-                            t
-                            for t in IMA_TOOLS
-                            if t.get("function", {}).get("name") != ActionType.ANNOTATE_SCREEN.value
-                        ]
-                    )
-                else:
+                is_final_round_no_tools = round_idx == max_rounds - 1
+                supports_tool_choice = (
+                    _accepts_explicit_kwarg(self.gateway_client.stream_chat, "tool_choice")
+                    and bool(getattr(self.gateway_client, "_supports_tool_choice", True))
+                )
+                if is_final_round_no_tools and base_tools and not supports_tool_choice:
                     round_tools = None
+                else:
+                    round_tools = base_tools
+
+                if round_idx > 0 and len(messages) > 4:
+                    raw_ctx = getattr(self.gateway_client, "context_limit", 128000)
+                    ctx_limit = (
+                        int(raw_ctx)
+                        if isinstance(raw_ctx, (int, float))
+                        and not isinstance(raw_ctx, bool)
+                        and raw_ctx > 0
+                        else 128000
+                    )
+                    compact_trigger = min(int(ctx_limit * 0.60), 32_000)
+                    est_tokens = estimate_loop_tokens(messages, round_tools)
+                    if est_tokens > compact_trigger:
+                        compacted = compact_loop_messages(
+                            messages,
+                            ledger.render_prompt_block(),
+                            objective=text_prompt,
+                        )
+                        if estimate_loop_tokens(compacted, round_tools) < est_tokens:
+                            log.info(
+                                "Compacted mid-loop context at round %d (est_tokens=%d > trigger=%d, msgs %d -> %d)",
+                                round_idx,
+                                est_tokens,
+                                compact_trigger,
+                                len(messages),
+                                len(compacted),
+                            )
+                            messages = compacted
+                            last_ui_table = None
 
                 if round_idx == 0:
                     clock.mark_request_sent()
 
                 stream_kwargs: dict[str, Any] = {"tools": round_tools}
+                if is_final_round_no_tools and supports_tool_choice and base_tools:
+                    stream_kwargs["tool_choice"] = "none"
                 if is_work_mode:
                     if _accepts_kwarg(self.gateway_client.stream_chat, "temperature"):
                         stream_kwargs["temperature"] = 0.0
                     if _accepts_kwarg(self.gateway_client.stream_chat, "max_tokens"):
                         stream_kwargs["max_tokens"] = 2048
-                    if _accepts_kwarg(self.gateway_client.stream_chat, "thinking_level"):
-                        stream_kwargs["thinking_level"] = "low"
-                elif (
-                    not use_agent_loop
+                if (is_work_mode or use_agent_loop) and _accepts_kwarg(
+                    self.gateway_client.stream_chat, "thinking_level"
+                ):
+                    stream_kwargs["thinking_level"] = next_thinking_level
+                if (
+                    not is_work_mode
+                    and not use_agent_loop
                     and getattr(self.gateway_client, "api_mode", None) == "colab"
                     and _accepts_kwarg(self.gateway_client.stream_chat, "frequency_penalty")
                 ):
@@ -688,11 +785,52 @@ class TurnLoopMixin:
                         clock.add_usage(event.get("usage"), model=_client_model_name(self.gateway_client))
                         break
 
+                if is_final_round_no_tools and supports_tool_choice and round_tool_events:
+                    log.warning(
+                        "Ignoring %d stray tool call(s) emitted on final tool_choice='none' round",
+                        len(round_tool_events),
+                    )
+                    round_tool_events = []
+
+                if (
+                    not round_tool_events
+                    and (is_work_mode or use_agent_loop)
+                    and is_poisoned_tool_markup(round_text)
+                ):
+                    dsml_leak_count += 1
+                    if not is_work_mode:
+                        _abort_speech_stream()
+                    if dsml_leak_count == 1 and round_idx < max_rounds - 1:
+                        log.warning(
+                            "Detected leaked tool markup on round %d; issuing 1-shot repair retry",
+                            round_idx,
+                        )
+                        _record_distress()
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "Format error: raw tool markup leaked as plain text. "
+                                    "Call a tool through the API tool interface, or reply in plain English with no markup."
+                                ),
+                            }
+                        )
+                        round_idx += 1
+                        continue
+                    log.warning(
+                        "Detected repeated/final leaked tool markup on round %d; aborting turn cleanly",
+                        round_idx,
+                    )
+                    full_text = ""
+                    empty_reply = True
+                    dsml_aborted = True
+                    break
+
                 if not round_tool_events:
                     full_text = round_text
                     if not full_text.strip() and (is_work_mode or bool(ledger.entries)):
                         empty_reply = True
-                        if round_idx >= max_rounds - 1 and round_tools is None and bool(ledger.entries):
+                        if is_final_round_no_tools and bool(ledger.entries):
                             hit_step_cap = True
                     else:
                         completed_with_reply = True
@@ -897,6 +1035,8 @@ class TurnLoopMixin:
                     elif kind == "read":
                         res = batch_map[idx]
                         out_txt = res.output if res.ok else (res.error or "Failed to read target")
+                        if res.ok:
+                            _record_progress()
                         ledger.record(
                             prop.action_type.value,
                             target_desc,
@@ -1048,6 +1188,7 @@ class TurnLoopMixin:
 
                     use_agent_loop = True
                     max_rounds = max(max_rounds, max(1, int(self.settings.agent_max_steps)))
+                    _record_progress()
                     out_txt = res.output.strip() or f"Opened {prop.payload or 'app'}."
                     settle_s = max(0.0, float(self.settings.agent_settle_ms) / 1000.0)
                     if settle_s > 0.0:
@@ -1078,6 +1219,11 @@ class TurnLoopMixin:
                         self._last_capture = new_cap
                         self._last_inspect_crop = None
                         self._sync_refined_cache_window(new_cap)
+                        new_win_oa = getattr(new_cap, "window", None)
+                        last_ui_table = getattr(new_cap, "ui_elements", None)
+                        last_ui_hwnd = (
+                            int(new_win_oa.hwnd) if new_win_oa is not None else None
+                        )
                         followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
                         ledger.record(
                             ActionType.OPEN_APP.value,
@@ -1181,6 +1327,7 @@ class TurnLoopMixin:
                         )
                         nf_key = _gui_not_found_key(raw_ev, prop, target_label)
                         not_found_counts[nf_key] = not_found_counts.get(nf_key, 0) + 1
+                        _record_distress()
                         if not_found_counts[nf_key] >= _NOT_FOUND_ABORT_LIMIT:
                             notice = f"Couldn't locate {target_label}"
                             ledger.paused_reason = notice
@@ -1426,6 +1573,7 @@ class TurnLoopMixin:
                         last_gui_sig = sig
                         no_change_streak = 1 if screen_changed is False else 0
 
+                    ui_changed = False
                     if new_cap is not None:
                         cap_prev_win = getattr(active_cap, "window", None)
                         cap_prev_hwnd = getattr(cap_prev_win, "hwnd", None)
@@ -1439,6 +1587,16 @@ class TurnLoopMixin:
                         has_prior_screen = any(_is_full_image_user_msg(m) for m in messages) or any(
                             _is_full_image_user_msg(m) for m in followup_user_msgs
                         )
+                        curr_hwnd = int(cap_new_hwnd) if cap_new_hwnd is not None else None
+                        prev_ui_for_diff = (
+                            last_ui_table
+                            if (
+                                not window_changed
+                                and curr_hwnd is not None
+                                and last_ui_hwnd == curr_hwnd
+                            )
+                            else None
+                        )
 
                         capture = new_cap
                         effective_capture = new_cap
@@ -1448,21 +1606,72 @@ class TurnLoopMixin:
                         self._sync_refined_cache_window(new_cap)
                         ui_elements = getattr(new_cap, "ui_elements", None)
                         ui_control_count = len(ui_elements) if ui_elements is not None else 0
+
+                        if ui_elements is not None and prev_ui_for_diff is not None:
+                            curr_ui_len = len(ui_elements)
+                            prev_ui_len = len(prev_ui_for_diff)
+                            if curr_ui_len == 0 and prev_ui_len == 0:
+                                ui_changed = False
+                            else:
+                                diff_preview, is_diff_preview = diff_ui_tables(
+                                    prev_ui_for_diff, ui_elements
+                                )
+                                if is_diff_preview:
+                                    ui_changed = diff_preview != "No UI control changes (IDs unchanged)."
+                                else:
+                                    curr_keys = [
+                                        (str(getattr(el, "role", "")), str(getattr(el, "name", "")))
+                                        for el in ui_elements
+                                    ]
+                                    prev_keys = [
+                                        (str(getattr(el, "role", "")), str(getattr(el, "name", "")))
+                                        for el in prev_ui_for_diff
+                                    ]
+                                    ui_changed = curr_keys != prev_keys
+                        elif window_changed and ui_elements is not None and len(ui_elements) > 0:
+                            ui_changed = True
+
+                        exec_target_role = str(exec_data.get("element_role") or "")
+                        exec_target_name = str(
+                            exec_data.get("element_name")
+                            or exec_data.get("label")
+                            or exec_prop.label
+                            or ""
+                        )
+                        action_may_open_popup = action_may_open_overlay(
+                            exec_prop.action_type.value,
+                            target_role=exec_target_role,
+                            target_name=exec_target_name,
+                        ) or (screen_changed is True and not ui_changed)
+
                         if screen_changed is False and has_prior_screen and not window_changed:
                             followup_user_msgs.append(
-                                _format_capture_text_only_message(new_cap, out_txt, unchanged=True)
+                                _format_capture_text_only_message(
+                                    new_cap,
+                                    out_txt,
+                                    unchanged=True,
+                                    prev_ui_elements=prev_ui_for_diff,
+                                )
                             )
                         elif should_attach_screenshot(
                             is_first_round=not has_prior_screen,
                             window_changed=window_changed,
                             ui_control_count=ui_control_count,
                             force_visual=(exec_prop.action_type == ActionType.SCROLL),
+                            action_may_open_popup=action_may_open_popup,
                         ):
                             followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
                         else:
                             followup_user_msgs.append(
-                                _format_capture_text_only_message(new_cap, out_txt, unchanged=False)
+                                _format_capture_text_only_message(
+                                    new_cap,
+                                    out_txt,
+                                    unchanged=False,
+                                    prev_ui_elements=prev_ui_for_diff,
+                                )
                             )
+                        last_ui_table = ui_elements
+                        last_ui_hwnd = curr_hwnd
 
                     if screen_changed is False:
                         gui_outcome = "ok (no visual change)"
@@ -1481,6 +1690,62 @@ class TurnLoopMixin:
                     post_hwnd = int(post_win.hwnd) if post_win is not None else prev_hwnd
                     post_title = str(post_win.title or "") if post_win is not None else prev_title
                     opened_new_window = (post_hwnd != prev_hwnd) or (post_title != prev_title)
+
+                    step_distressed = False
+                    if screen_changed is True or ui_changed:
+                        _record_progress()
+                    elif no_change_streak >= 1:
+                        step_distressed = True
+
+                    osc_sig = "|".join(
+                        str(part)
+                        for part in (
+                            exec_prop.action_type.value,
+                            exec_data.get("element_id") or "",
+                            exec_data.get("point_2d") or "",
+                            exec_data.get("box_2d") or "",
+                            exec_data.get("to_point_2d") or "",
+                            exec_data.get("to_x") if "to_x" in exec_data else "",
+                            exec_data.get("to_y") if "to_y" in exec_data else "",
+                            f"{click_x},{click_y}"
+                            if click_x is not None or click_y is not None
+                            else "",
+                            exec_data.get("dx") or 0,
+                            exec_data.get("dy") or 0,
+                            exec_data.get("keys") or "",
+                            exec_data.get("text")
+                            if "text" in exec_data
+                            else exec_data.get("value") or "",
+                            exec_data.get("element_name") or exec_data.get("label") or "",
+                        )
+                    )
+                    osc_tracker.record(osc_sig, screen_changed is True or ui_changed, post_hwnd)
+                    osc_cycle = osc_tracker.detect_cycle()
+                    osc_abort = False
+                    if osc_cycle is not None:
+                        if not osc_warned_once:
+                            osc_warned_once = True
+                            step_distressed = True
+                            followup_user_msgs.append(
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": (
+                                                "Loop detected: alternating between two no-effect actions. "
+                                                "Choose a different strategy or pause."
+                                            ),
+                                        }
+                                    ],
+                                }
+                            )
+                        else:
+                            osc_abort = True
+
+                    if step_distressed:
+                        _record_distress()
+
                     spatial_miss_limit_hit = False
                     spatial_miss_label = ""
                     if is_spatial_click and click_x is not None and click_y is not None and not opened_new_window:
@@ -1504,6 +1769,21 @@ class TurnLoopMixin:
                             spatial_miss_label = raw_label_sp or exec_prop.label or "target"
 
                     auto_read_results.append((raw_ev, prop, out_txt))
+                    if osc_abort:
+                        notice = "Paused — repeating two actions with no screen change"
+                        ledger.paused_reason = notice
+                        if hasattr(self.hud, "show_work_step"):
+                            self.hud.show_work_step(
+                                notice,
+                                done=True,
+                                anchor_center=self.orb.center_point(),
+                            )
+                            if not self._live_mic_active:
+                                self._schedule_work_pill_hide(2500)
+                        work_notice_shown = True
+                        full_text = notice
+                        stop_loop_early = True
+                        break
                     if no_change_streak >= 3:
                         notice = "Stopped — screen didn't change"
                         ledger.paused_reason = notice
@@ -1680,7 +1960,11 @@ class TurnLoopMixin:
             self._cancel_safety_waiter()
 
         pause_msg = ""
-        if hit_step_cap:
+        if dsml_aborted:
+            pause_msg = "Paused — model emitted malformed tool markup"
+            ledger.paused_reason = pause_msg
+            full_text = ""
+        elif hit_step_cap:
             shown_steps = ledger.last_step or max_rounds
             ledger.paused_reason = f"Reached step limit ({max_rounds}/{max_rounds})"
             pause_msg = f"Paused at step {shown_steps}/{max_rounds} — say 'continue'"
@@ -1713,7 +1997,7 @@ class TurnLoopMixin:
         self._last_reply = reply
 
         # Persist Layer-2 visual note from VLM analysis when a screen capture accompanied this turn
-        if effective_capture is not None and user_msg_id:
+        if effective_capture is not None and user_msg_id and not dsml_aborted:
             note_screenshot_path = effective_capture.saved_path or ""
             if not note_screenshot_path and effective_capture.image_bytes:
                 try:
@@ -1740,15 +2024,16 @@ class TurnLoopMixin:
             saved_note = self.store.upsert_visual_note(note)
             self._last_visual_note_id = saved_note.id
 
-        # Persist assistant turn to SQLite FTS5
-        self.store.add_message(
-            self.session_id,
-            "assistant",
-            full_text,
-            spoken_summary=spoken_text,
-            app_name=effective_capture.window.process_name if effective_capture is not None else None,
-            window_title=effective_capture.window.title if effective_capture is not None else None,
-        )
+        # Persist assistant turn to SQLite FTS5 (never persist aborted malformed tool markup)
+        if not dsml_aborted:
+            self.store.add_message(
+                self.session_id,
+                "assistant",
+                full_text,
+                spoken_summary=spoken_text,
+                app_name=effective_capture.window.process_name if effective_capture is not None else None,
+                window_title=effective_capture.window.title if effective_capture is not None else None,
+            )
 
         if is_work_mode:
             if pause_msg and not work_notice_shown and not turn_cancel.is_set() and proposal is None:

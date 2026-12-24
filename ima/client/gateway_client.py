@@ -23,6 +23,13 @@ _RETRYABLE_EXCEPTIONS = (httpx.ConnectError, httpx.ReadTimeout, httpx.PoolTimeou
 _RETRY_BACKOFFS: tuple[float, ...] = (0.35, 0.85)
 _HEALTH_TIMEOUT_S = 8.0
 _DEFAULT_OPENAI_CONTEXT_LIMIT = 128000
+_DEFAULT_COLAB_CONTEXT_LIMIT = 32768
+_THINKING_TO_REASONING_EFFORT: dict[str, str] = {
+    "low": "low",
+    "medium": "medium",
+    "high": "high",
+    "max": "high",
+}
 
 
 def _extract_error_detail(body: bytes, secret: str = "") -> str:
@@ -177,6 +184,9 @@ class GatewayClient:
         self._active_responses: set[httpx.Response] = set()
         self._closing_tasks: set[asyncio.Task[Any]] = set()
         self._supports_stream_options: bool = True
+        self._supports_reasoning_effort: bool = True
+        self._supports_tool_choice: bool = True
+        self._context_limit: int | None = None
 
     @property
     def _active_response(self) -> httpx.Response | None:
@@ -189,6 +199,14 @@ class GatewayClient:
     @property
     def stt_model(self) -> str:
         return self._stt_model
+
+    @property
+    def context_limit(self) -> int:
+        if self._context_limit is not None:
+            return self._context_limit
+        if self._health_cache is not None and self._health_cache.context_limit > 0:
+            return self._health_cache.context_limit
+        return _DEFAULT_OPENAI_CONTEXT_LIMIT if self._api_mode == "openai_compatible" else _DEFAULT_COLAB_CONTEXT_LIMIT
 
     @property
     def egress_policy(self) -> EgressPolicy | None:
@@ -389,6 +407,7 @@ class GatewayClient:
             except (ValueError, ValidationError, TypeError) as exc:
                 raise GatewayBadResponseError(self._scrub(f"Invalid /models payload: {exc}")) from exc
 
+            self._context_limit = health_obj.context_limit
             self._health_cache = health_obj
             self._health_cache_at = time.monotonic()
             return health_obj
@@ -400,9 +419,12 @@ class GatewayClient:
             transport_label="Gateway transport error",
         )
         try:
-            return GatewayHealth.model_validate(resp.json())
+            health_obj = GatewayHealth.model_validate(resp.json())
         except (ValueError, ValidationError) as exc:
             raise GatewayBadResponseError(self._scrub(f"Invalid /health payload: {exc}")) from exc
+        if health_obj.context_limit > 0:
+            self._context_limit = health_obj.context_limit
+        return health_obj
 
     async def check_health(self) -> GatewayHealth:
         """Backward-compatible alias for :meth:`health`."""
@@ -439,6 +461,9 @@ class GatewayClient:
         max_tokens: int | None = None,
         temperature: float | None = 0.75,
         frequency_penalty: float | None = None,
+        tool_choice: str | dict[str, Any] | None = None,
+        reasoning_effort: str | None = None,
+        thinking_level: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream OpenAI-compatible SSE chunks as structured events (never raises HTTP/network exceptions)."""
         self._enforce_egress()
@@ -454,6 +479,25 @@ class GatewayClient:
             body["stream_options"] = {"include_usage": True}
         if tools is not None:
             body["tools"] = tools
+        if self._supports_tool_choice and tool_choice is not None and bool(tools):
+            if isinstance(tool_choice, str):
+                cleaned_tool_choice = tool_choice.strip()
+                if cleaned_tool_choice:
+                    body["tool_choice"] = cleaned_tool_choice
+            else:
+                body["tool_choice"] = tool_choice
+        if self._supports_reasoning_effort:
+            eff_reasoning: str | None = None
+            if reasoning_effort is not None and reasoning_effort.strip():
+                eff_reasoning = reasoning_effort.strip().lower()
+            elif (
+                thinking_level is not None
+                and thinking_level.strip()
+                and self._api_mode != "colab"
+            ):
+                eff_reasoning = _THINKING_TO_REASONING_EFFORT.get(thinking_level.strip().lower())
+            if eff_reasoning is not None:
+                body["reasoning_effort"] = eff_reasoning
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
         if temperature is not None:
@@ -475,6 +519,8 @@ class GatewayClient:
         usage: dict[str, Any] | None = None
 
         retried_without_stream_options = False
+        retried_without_reasoning_effort = False
+        retried_without_tool_choice = False
         attempt = 0
 
         try:
@@ -488,7 +534,7 @@ class GatewayClient:
                 usage = None
                 first_event_seen = False
                 retry_delay: float | None = None
-                retry_without_stream_options = False
+                retry_without_optional_param = False
 
                 try:
                     async with self._client.stream("POST", url, json=body) as resp:
@@ -545,20 +591,40 @@ class GatewayClient:
                                 raw_err = await resp.aread()
                                 detail = _extract_error_detail(raw_err, self._token)
                                 raw_lower = raw_err.decode("utf-8", errors="replace").lower()
-                                mentions_stream_options = "stream_options" in detail.lower() or (
-                                    not raw_err.lstrip().startswith(b"<") and "stream_options" in raw_lower
+                                searchable_lower = (
+                                    detail.lower()
+                                    if raw_err.lstrip().startswith(b"<")
+                                    else f"{detail.lower()} {raw_lower}"
                                 )
-                                if (
-                                    code == 400
-                                    and not retried_without_stream_options
-                                    and "stream_options" in body
-                                    and mentions_stream_options
-                                ):
-                                    self._supports_stream_options = False
-                                    body.pop("stream_options", None)
-                                    retried_without_stream_options = True
-                                    retry_without_stream_options = True
-                                else:
+                                if code == 400:
+                                    if (
+                                        not retried_without_stream_options
+                                        and "stream_options" in body
+                                        and "stream_options" in searchable_lower
+                                    ):
+                                        self._supports_stream_options = False
+                                        body.pop("stream_options", None)
+                                        retried_without_stream_options = True
+                                        retry_without_optional_param = True
+                                    if (
+                                        not retried_without_reasoning_effort
+                                        and "reasoning_effort" in body
+                                        and "reasoning_effort" in searchable_lower
+                                    ):
+                                        self._supports_reasoning_effort = False
+                                        body.pop("reasoning_effort", None)
+                                        retried_without_reasoning_effort = True
+                                        retry_without_optional_param = True
+                                    if (
+                                        not retried_without_tool_choice
+                                        and "tool_choice" in body
+                                        and "tool_choice" in searchable_lower
+                                    ):
+                                        self._supports_tool_choice = False
+                                        body.pop("tool_choice", None)
+                                        retried_without_tool_choice = True
+                                        retry_without_optional_param = True
+                                if not retry_without_optional_param:
                                     kind = "server" if code >= 500 else "client"
                                     yield {
                                         "type": "error",
@@ -721,7 +787,7 @@ class GatewayClient:
                     yield {"type": "error", "kind": "unreachable", "retryable": True, "message": self._scrub(f"Transport error: {exc}")}
                     return
 
-                if retry_without_stream_options:
+                if retry_without_optional_param:
                     if cancel_ev.is_set() or self._abort_epoch != start_epoch:
                         yield {"type": "error", "kind": "aborted", "retryable": False, "message": "Stream aborted"}
                         return

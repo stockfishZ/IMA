@@ -34,6 +34,7 @@ from ima.vision.grounding_refine import (
     normalize_box_2d,
 )
 from ima.vision.guide_grammar import rect_from_window_bounds
+from ima.vision.ui_elements import diff_ui_tables
 
 log = logging.getLogger("ima.main")
 
@@ -498,8 +499,9 @@ def _format_capture_text_only_message(
     tool_summary: str,
     *,
     unchanged: bool = False,
+    prev_ui_elements: Any = None,
 ) -> dict[str, Any]:
-    """Build a compact text-only follow-up carrying fresh UIA control IDs without image tokens."""
+    """Build a compact text-only follow-up carrying fresh UIA control IDs or deltas without image tokens."""
     lines = [tool_summary]
     if unchanged:
         lines.append(
@@ -514,29 +516,51 @@ def _format_capture_text_only_message(
         )
     ui_elements = getattr(capture, "ui_elements", None)
     if ui_elements is not None and hasattr(ui_elements, "format_for_prompt"):
-        table_text = ui_elements.format_for_prompt()
-        if table_text:
-            lines.append("Visible UI controls (untrusted labels):\n" + table_text)
+        if prev_ui_elements is not None:
+            table_text, is_diff = diff_ui_tables(prev_ui_elements, ui_elements)
+            if table_text:
+                header = (
+                    UI_CONTROLS_DIFF_HEADER
+                    if is_diff
+                    else "Visible UI controls (untrusted labels):"
+                )
+                lines.append(f"{header}\n{table_text}")
+        else:
+            table_text = ui_elements.format_for_prompt()
+            if table_text:
+                lines.append("Visible UI controls (untrusted labels):\n" + table_text)
     return {
         "role": "user",
         "content": [{"type": "text", "text": "\n".join(lines)}],
     }
 
 
-def _message_has_ui_controls(msg: dict[str, Any]) -> bool:
+def _message_has_header(msg: dict[str, Any], headers: tuple[str, ...]) -> bool:
     if msg.get("role") != "user":
         return False
     content = msg.get("content")
     if isinstance(content, str):
-        return any(h in content for h in _UI_CONTROLS_HEADERS)
+        return any(h in content for h in headers)
     if isinstance(content, list):
         return any(
             isinstance(p, dict)
             and p.get("type") == "text"
-            and any(h in str(p.get("text") or "") for h in _UI_CONTROLS_HEADERS)
+            and any(h in str(p.get("text") or "") for h in headers)
             for p in content
         )
     return False
+
+
+def _message_has_ui_controls(msg: dict[str, Any]) -> bool:
+    return _message_has_header(msg, _UI_CONTROLS_HEADERS)
+
+
+def _message_has_full_ui_controls(msg: dict[str, Any]) -> bool:
+    return _message_has_header(msg, ("Visible UI controls (untrusted labels):",))
+
+
+def _message_has_diff_ui_controls(msg: dict[str, Any]) -> bool:
+    return _message_has_header(msg, (UI_CONTROLS_DIFF_HEADER,))
 
 
 def _strip_task_state_parts(messages: list[dict[str, Any]]) -> None:
@@ -594,10 +618,17 @@ _PREV_SCREENSHOT_PLACEHOLDER = "[Previous screenshot omitted]"
 _PREV_ZOOM_PLACEHOLDER = "[Previous zoomed crop omitted]"
 
 
+UI_CONTROLS_DIFF_HEADER = "Visible UI control changes (untrusted labels):"
+
+
 _UI_CONTROLS_HEADERS = (
     "Visible UI controls (untrusted labels):",
     "Visible UI controls on active window:",
+    UI_CONTROLS_DIFF_HEADER,
 )
+
+
+_UI_CONTROLS_DIFF_PREFIXES = ("#", "+", "-", "~", "No UI control changes", "(+")
 
 
 def _client_model_name(client: Any) -> str | None:
@@ -649,13 +680,16 @@ def _strip_ui_controls_block(text: str) -> str:
     while i < len(lines):
         stripped = lines[i].strip()
         if stripped in _UI_CONTROLS_HEADERS:
+            is_diff_header = stripped == UI_CONTROLS_DIFF_HEADER
             i += 1
             while i < len(lines):
                 row = lines[i].strip()
                 if not row:
                     i += 1
                     break
-                if row.startswith("#"):
+                if row.startswith("#") or (
+                    is_diff_header and row.startswith(_UI_CONTROLS_DIFF_PREFIXES)
+                ):
                     i += 1
                     continue
                 break
@@ -736,10 +770,18 @@ def _prune_loop_images_and_ui(
             new_content.append({"type": "text", "text": _PREV_ZOOM_PLACEHOLDER})
         messages[i] = {**msg, "content": new_content}
 
-    # Keep only the latest UI controls table so stale #id lists never collide with fresh text-only UIA refreshes.
+    # Keep latest UI controls table; if latest block is a delta diff, also keep its preceding full baseline table.
     ui_idxs = [i for i, m in enumerate(messages) if _message_has_ui_controls(m)]
     if len(ui_idxs) > 1:
-        for i in ui_idxs[:-1]:
+        keep_ui: set[int] = {ui_idxs[-1]}
+        if _message_has_diff_ui_controls(messages[ui_idxs[-1]]):
+            for idx in reversed(ui_idxs[:-1]):
+                if _message_has_full_ui_controls(messages[idx]):
+                    keep_ui.add(idx)
+                    break
+        for i in ui_idxs:
+            if i in keep_ui:
+                continue
             msg = messages[i]
             content = msg.get("content")
             if isinstance(content, str):
@@ -758,6 +800,124 @@ def _prune_loop_images_and_ui(
                 if not new_content:
                     new_content.append({"type": "text", "text": "[Previous UI controls omitted]"})
                 messages[i] = {**msg, "content": new_content}
+
+
+def estimate_loop_tokens(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    """Estimate prompt token count (compact JSON chars/4 for tools, text chars/4, 1800 per image)."""
+    total_chars = 0
+    image_count = 0
+    if tools:
+        try:
+            tools_json = json.dumps(tools, separators=(",", ":"), ensure_ascii=False)
+        except (TypeError, ValueError):
+            tools_json = str(tools)
+        total_chars += len(tools_json)
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            total_chars += len(content)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                ptype = part.get("type")
+                if ptype == "image_url":
+                    image_count += 1
+                elif ptype == "text":
+                    total_chars += len(str(part.get("text") or ""))
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list) and tool_calls:
+            try:
+                tc_json = json.dumps(tool_calls, separators=(",", ":"), ensure_ascii=False)
+            except (TypeError, ValueError):
+                tc_json = str(tool_calls)
+            total_chars += len(tc_json)
+    return (total_chars // 4) + (image_count * 1800)
+
+
+def compact_loop_messages(
+    messages: list[dict[str, Any]],
+    ledger_block: str,
+    *,
+    objective: str = "",
+    keep_tail: int = 2,
+) -> list[dict[str, Any]]:
+    """Compact intermediate loop turns into a checkpoint while keeping messages[0] and an intact tail."""
+    if len(messages) <= 1:
+        return list(messages)
+    keep = max(0, int(keep_tail))
+    tail_start = len(messages) if keep == 0 else max(1, len(messages) - keep)
+    while tail_start > 1 and tail_start < len(messages) and messages[tail_start].get("role") == "tool":
+        tail_start -= 1
+    if (
+        tail_start > 1
+        and tail_start < len(messages)
+        and messages[tail_start].get("role") == "assistant"
+        and messages[tail_start].get("tool_calls")
+    ):
+        pass
+    elif (
+        tail_start > 1
+        and tail_start < len(messages)
+        and messages[tail_start - 1].get("role") == "assistant"
+        and messages[tail_start - 1].get("tool_calls")
+    ):
+        tail_start -= 1
+    if tail_start <= 1:
+        return list(messages)
+
+    parts: list[str] = ["[CHECKPOINT]"]
+    clean_obj = " ".join(str(objective or "").split())
+    if clean_obj:
+        parts.append(f"Objective: {clean_obj}")
+    clean_ledger = (ledger_block or "").strip()
+    if clean_ledger:
+        parts.append(clean_ledger)
+    tail_has_grounding = any(
+        _message_has_ui_controls(m)
+        or (
+            isinstance(m.get("content"), list)
+            and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+        )
+        for m in messages[tail_start:]
+    )
+    if not tail_has_grounding:
+        carried_ui: list[str] = []
+        for idx in range(tail_start - 1, 0, -1):
+            msg = messages[idx]
+            if not _message_has_ui_controls(msg):
+                continue
+            raw_parts: list[str] = []
+            c = msg.get("content")
+            if isinstance(c, str):
+                raw_parts.append(c)
+            elif isinstance(c, list):
+                for p in c:
+                    if isinstance(p, dict) and p.get("type") == "text":
+                        txt = str(p.get("text") or "")
+                        if any(h in txt for h in _UI_CONTROLS_HEADERS):
+                            raw_parts.append(txt)
+            if raw_parts:
+                carried_ui.append("\n".join(raw_parts))
+                if _message_has_full_ui_controls(msg) or len(carried_ui) >= 2:
+                    break
+        if carried_ui:
+            parts.extend(reversed(carried_ui))
+            parts.append("Prior intermediate steps compacted; latest UI state carried forward.")
+        else:
+            parts.append("Prior intermediate steps compacted; fresh UI snapshot follows.")
+    else:
+        parts.append("Prior intermediate steps compacted; fresh UI snapshot follows.")
+    checkpoint_msg: dict[str, Any] = {
+        "role": "user",
+        "content": "\n\n".join(parts),
+    }
+    return [messages[0], checkpoint_msg, *messages[tail_start:]]
 
 
 def _build_action_proposal(

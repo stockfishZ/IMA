@@ -16,7 +16,7 @@ Annotation grammar (`ima/vision/guide_grammar.py`), screen capture, UIA/MSAA ele
 - Compatibility shim: `ima/ui/guide_grammar.py` (21 lines, pure re-export — do not add logic or new imports)
 - Screen overlay & cursor: `ima/ui/guide_overlay.py:56` (`_ClickRipple`), `:65` (`_load_cursor_svg_asset`), `:137` (`_cached_cursor_pixmaps`), `:192` (`GuideOverlay`)
 - Crop & zoom refinement: `ima/vision/grounding_refine.py:66` (`RefineOutcome`), `:129` (`compute_refine_crop`), `:662` (`refine_box`), `:766` (`refine_annotation_items`), `:902` (`refine_annotation_payload`), `:948` (`refine_gui_target`)
-- UI tree & background UIA actions: `ima/vision/ui_elements.py:175` (`UIElement`), `:185` (`UiaActionResult`), `:196` (`UIElementTable`), `:670` (`uia_press_element`), `:720` (`uia_set_value`), `:1015` (`extract_ui_elements`)
+- UI tree, delta diffs & background UIA actions: `ima/vision/ui_elements.py:175` (`UIElement`), `:185` (`UiaActionResult`), `:196` (`UIElementTable`), `diff_ui_tables`, `uia_press_element`, `uia_set_value`, `extract_ui_elements`
 - Capture, diff gate & privacy: `ima/vision/capture.py:124` (`exclude_window_from_capture`), `:325` (`get_foreground_window`), `:426` (`extract_ui_for_capture`), `:444` (`ScreenCapturer`), `ima/vision/change_gate.py:37` (`ChangeGate`), `ima/vision/privacy_guard.py:41` (`PrivacyGuard`)
 - Controller wiring: `ima/main.py:1147` (`_capture_screen_safe`), `ima/controller/grounding_mixin.py:59` (`_refine_model_call`), `:94` (`_maybe_refine_annotate_payload`), `:284` (`_maybe_refine_gui_proposal_detailed`), `:376` (`_execute_annotate_screen`), `:551` (`_execute_inspect_region`)
 

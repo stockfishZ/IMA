@@ -5,6 +5,7 @@ from __future__ import annotations
 import ntpath
 import re
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -95,18 +96,81 @@ def is_continuation_prompt(text: str) -> bool:
     return bool(_CONTINUATION_RE.match(text or ""))
 
 
+_OVERLAY_ACTIONS = frozenset({"click", "double_click", "right_click", "ui_press"})
+_OVERLAY_SUBSTRINGS = (
+    "menu",
+    "combobox",
+    "combo box",
+    "dropdown",
+    "drop-down",
+    "drop down",
+    "expand",
+    "options",
+)
+_OVERLAY_WORD_RE = re.compile(r"\b(?:tab(?:item|s)?|more)\b", re.IGNORECASE)
+
+
+def action_may_open_overlay(
+    action_name: str,
+    target_role: str = "",
+    target_name: str = "",
+) -> bool:
+    """Return True when an action is likely to open a popup, menu, dropdown, or tab overlay."""
+    action = str(action_name or "").strip().lower()
+    if action == "right_click":
+        return True
+    if action not in _OVERLAY_ACTIONS:
+        return False
+    combined = f"{str(target_role or '').strip()} {str(target_name or '').strip()}".lower()
+    if any(tok in combined for tok in _OVERLAY_SUBSTRINGS):
+        return True
+    return bool(_OVERLAY_WORD_RE.search(combined))
+
+
 def should_attach_screenshot(
     *,
     is_first_round: bool,
     window_changed: bool,
     ui_control_count: int,
     force_visual: bool = False,
+    action_may_open_popup: bool = False,
     min_uia_controls: int = DEFAULT_MIN_UIA_CONTROLS,
 ) -> bool:
-    """Names-first rule: send pixels when first round, window switched, forced, or canvas UI."""
-    if is_first_round or window_changed or force_visual:
+    """Names-first rule: send pixels when first round, window switched, popup likely, forced, or canvas UI."""
+    if is_first_round or window_changed or force_visual or action_may_open_popup:
         return True
     return int(ui_control_count) < max(1, int(min_uia_controls))
+
+
+class OscillationTracker:
+    """Detect alternating no-change 2-cycles [A, B, A, B] on the same window handle."""
+
+    def __init__(self, window_size: int = 6) -> None:
+        self.window_size = max(4, int(window_size))
+        self._history: deque[tuple[str, bool, int]] = deque(maxlen=self.window_size)
+
+    def record(self, action_sig: str, screen_changed: bool, hwnd: int) -> None:
+        """Record one executed action signature, change flag, and foreground hwnd."""
+        self._history.append((_collapse_line(action_sig, 80), bool(screen_changed), int(hwnd)))
+
+    def reset(self) -> None:
+        """Clear recorded action history."""
+        self._history.clear()
+
+    def detect_cycle(self) -> tuple[str, str] | None:
+        """Return (A, B) if the last 4 records form an alternating no-change cycle on one hwnd."""
+        if len(self._history) < 4:
+            return None
+        (a1, c1, h1), (b1, c2, h2), (a2, c3, h3), (b2, c4, h4) = list(self._history)[-4:]
+        if c1 or c2 or c3 or c4:
+            return None
+        if not (h1 == h2 == h3 == h4):
+            return None
+        if not a1 or not b1 or a1 == b1:
+            return None
+        if a1 == a2 and b1 == b2:
+            return (a1, b1)
+        return None
 
 
 def format_action_target(tool: str, args: dict[str, Any] | None = None, proposal: Any = None) -> str:

@@ -132,15 +132,8 @@ ANNOTATE_SCREEN_TOOL_SCHEMA: dict[str, Any] = {
     "function": {
         "name": "annotate_screen",
         "description": (
-            "Draw read-only visual annotations (boxes, highlights, circles, points, arrows, "
-            "numbered steps, and short labels) over the captured window to guide the user "
-            "without clicking or modifying anything. Whenever the target button, toolbar icon, "
-            "tab, menu, or control appears in 'Visible UI controls', ALWAYS pass its exact "
-            "element_id (e.g. '#24') instead of guessing coordinates. Otherwise pass tight "
-            "box_2d: [ymin, xmin, ymax, xmax] (or point_2d: [y, x]) in 0-1000 normalized coordinates. "
-            "For schematic/canvas components, box the component symbol/body (e.g. the resistor zig-zag), "
-            "NOT its reference designator or value label, unless the user explicitly asks about the label. "
-            "After inspect_region, you may set zoom_relative: true to give coordinates relative to the zoomed crop."
+            "Draw read-only guides. Prefer element_id '#N'; else 0-1000 box_2d/point_2d on "
+            "symbol body (zig-zag), not labels. Supports zoom_relative after inspect_region."
         ),
         "parameters": {
             "type": "object",
@@ -148,84 +141,33 @@ ANNOTATE_SCREEN_TOOL_SCHEMA: dict[str, Any] = {
                 "annotations": {
                     "type": "array",
                     "maxItems": MAX_ANNOTATIONS,
-                    "description": f"Up to {MAX_ANNOTATIONS} visual annotations to display on screen.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "type": {
-                                "type": "string",
-                                "enum": [k.value for k in AnnotationKind],
-                                "description": "Annotation primitive type.",
-                            },
-                            "element_id": {
-                                "type": "string",
-                                "description": (
-                                    "Exact UI control ID (e.g. '#24') from the 'Visible UI controls' list. "
-                                    "ALWAYS use element_id instead of box_2d whenever the target button, "
-                                    "toolbar icon, tab, menu, or input is in that list."
-                                ),
-                            },
+                            "type": {"type": "string", "enum": [k.value for k in AnnotationKind]},
+                            "element_id": {"type": "string"},
                             "box_2d": {
                                 "type": "array",
                                 "items": {"type": "integer"},
-                                "description": (
-                                    "Bounding box [ymin, xmin, ymax, xmax] in 0-1000 normalized coordinates "
-                                    "(0=top/left, 1000=bottom/right). Use for schematic/canvas regions not in Visible UI controls; "
-                                    "box the component symbol/body (e.g. resistor zig-zag), not its reference designator or value text."
-                                ),
+                                "description": "0-1000 [ymin,xmin,ymax,xmax] symbol body.",
                             },
                             "point_2d": {
                                 "type": "array",
                                 "items": {"type": "integer"},
-                                "description": (
-                                    "Target point [y, x] in 0-1000 normalized coordinates (0=top/left, 1000=bottom/right). "
-                                    "For schematic/canvas components, point at the symbol/body, not its text label."
-                                ),
+                                "description": "0-1000 [y,x].",
                             },
-                            "zoom_relative": {
-                                "type": "boolean",
-                                "description": (
-                                    "Set true when box_2d/point_2d/arrow coords are 0-1000 relative to the most recent "
-                                    "inspect_region zoomed crop; IMA maps them back to full-window coordinates."
-                                ),
-                            },
-                            "x1": {"type": "number", "description": "Arrow start X (0-1000 normalized)."},
-                            "y1": {"type": "number", "description": "Arrow start Y (0-1000 normalized)."},
-                            "x2": {"type": "number", "description": "Arrow end X (0-1000 normalized)."},
-                            "y2": {"type": "number", "description": "Arrow end Y (0-1000 normalized)."},
-                            "step": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "maximum": MAX_STEP,
-                                "description": "Badge number 1-99 (step).",
-                            },
-                            "label": {
-                                "type": "string",
-                                "maxLength": MAX_LABEL_LENGTH,
-                                "description": "Short text label or callout.",
-                            },
-                            "color": {
-                                "type": "string",
-                                "description": "Named palette color (cyan, purple, gold, coral, green, ...) or #RRGGBB.",
-                            },
-                            "id": {
-                                "type": "string",
-                                "description": "Optional identifier (1-24 chars) to replace or erase a specific mark.",
-                            },
-                            "width": {
-                                "type": "integer",
-                                "minimum": 1,
-                                "maximum": MAX_WIDTH,
-                                "description": "Stroke width in px (1-24).",
-                            },
-                            "keep": {
-                                "type": "boolean",
-                                "description": "Keep visible until explicitly cleared or erased.",
-                            },
-                            "straight": {
-                                "type": "boolean",
-                                "description": "Draw a straight arrow instead of a gentle curve.",
-                            },
+                            "zoom_relative": {"type": "boolean", "description": "Crop-relative."},
+                            "x1": {"type": "number"},
+                            "y1": {"type": "number"},
+                            "x2": {"type": "number"},
+                            "y2": {"type": "number"},
+                            "step": {"type": "integer", "minimum": 1, "maximum": MAX_STEP},
+                            "label": {"type": "string", "maxLength": MAX_LABEL_LENGTH},
+                            "color": {"type": "string", "description": "Name/#RRGGBB."},
+                            "id": {"type": "string"},
+                            "width": {"type": "integer", "minimum": 1, "maximum": MAX_WIDTH},
+                            "keep": {"type": "boolean"},
+                            "straight": {"type": "boolean"},
                         },
                         "required": ["type"],
                     },
@@ -240,23 +182,16 @@ INSPECT_REGION_TOOL_SCHEMA: dict[str, Any] = {
     "type": "function",
     "function": {
         "name": "inspect_region",
-        "description": (
-            "Zoom into a region of the captured window at full native resolution so you can "
-            "read small labels, schematic pins, or tiny icons accurately before calling annotate_screen "
-            "or precise GUI actions (click, double_click, right_click, move_mouse, drag) on small/dense targets."
-        ),
+        "description": "Zoom region at native res before annotating/acting on small targets.",
         "parameters": {
             "type": "object",
             "properties": {
                 "box_2d": {
                     "type": "array",
                     "items": {"type": "integer"},
-                    "description": "Region [ymin, xmin, ymax, xmax] in 0-1000 normalized coordinates to zoom into.",
+                    "description": "0-1000 [ymin,xmin,ymax,xmax].",
                 },
-                "reason": {
-                    "type": "string",
-                    "description": "Short note of what detail you are zooming in to inspect.",
-                },
+                "reason": {"type": "string"},
             },
             "required": ["box_2d"],
         },

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import os
 import re
+import threading
+import time
 import urllib.request
 from collections.abc import Iterable
 from urllib.parse import unquote, urlsplit
@@ -139,21 +141,50 @@ def configured_secrets() -> list[str]:
     return sorted((v for v in values if len(v) >= _MIN_ENV_SECRET_LEN), key=len, reverse=True)
 
 
+_PROXY_CACHE_TTL_S = 30.0
+_proxy_cache_lock = threading.Lock()
+_proxy_cache_key: tuple[tuple[str, str], ...] | None = None
+_proxy_cache_expires_at: float = 0.0
+_proxy_cache_values: tuple[str, ...] = ()
+
+
+def _reset_proxy_cache() -> None:
+    """Clear the cached proxy password list."""
+    global _proxy_cache_key, _proxy_cache_expires_at, _proxy_cache_values
+    with _proxy_cache_lock:
+        _proxy_cache_key = None
+        _proxy_cache_expires_at = 0.0
+        _proxy_cache_values = ()
+
+
 def proxy_passwords() -> list[str]:
-    """Return raw and unquoted passwords from active proxy settings."""
-    try:
-        proxies = urllib.request.getproxies()
-    except Exception:
-        return []
-    out: set[str] = set()
-    for url in proxies.values():
+    """Return raw and unquoted passwords from active proxy settings (cached by env + TTL)."""
+    global _proxy_cache_key, _proxy_cache_expires_at, _proxy_cache_values
+    env_key = tuple(sorted((k, v) for k, v in os.environ.items() if k.upper().endswith("_PROXY")))
+    now = time.monotonic()
+    with _proxy_cache_lock:
+        if _proxy_cache_key == env_key and now < _proxy_cache_expires_at:
+            return list(_proxy_cache_values)
         try:
-            password = urlsplit(url if "://" in url else f"//{url}").password
-        except ValueError:
-            continue
-        if password:
-            out |= {password, unquote(password)}
-    return sorted(out)
+            proxies = urllib.request.getproxies()
+        except Exception:
+            _proxy_cache_key = env_key
+            _proxy_cache_expires_at = now + _PROXY_CACHE_TTL_S
+            _proxy_cache_values = ()
+            return []
+        out: set[str] = set()
+        for url in proxies.values():
+            try:
+                password = urlsplit(url if "://" in url else f"//{url}").password
+            except ValueError:
+                continue
+            if password:
+                out |= {password, unquote(password)}
+        values = tuple(sorted(out))
+        _proxy_cache_key = env_key
+        _proxy_cache_expires_at = now + _PROXY_CACHE_TTL_S
+        _proxy_cache_values = values
+        return list(values)
 
 
 def _looks_random(piece: str) -> bool:

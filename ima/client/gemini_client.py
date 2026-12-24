@@ -43,6 +43,13 @@ _GEMINI_25_THINKING_BUDGETS: dict[str, int] = {
     "max": 4096,
 }
 
+_GEMINI_TOOL_CHOICE_MODES: dict[str, str] = {
+    "none": "NONE",
+    "auto": "AUTO",
+    "required": "ANY",
+    "any": "ANY",
+}
+
 
 def _thinking_config_for_model(model: str, *, thinking_level: str | None = None) -> dict[str, Any] | None:
     """Return the model-appropriate thinkingConfig payload, or None to omit it."""
@@ -54,11 +61,13 @@ def _thinking_config_for_model(model: str, *, thinking_level: str | None = None)
         return {"thinkingBudget": 0}
     if m.startswith("gemini-3.8") or m.startswith("gemini-4") or "pro" in m:
         if thinking_level is not None and thinking_level.strip():
-            return {"thinkingLevel": thinking_level.strip().lower()}
+            lvl = thinking_level.strip().lower()
+            return {"thinkingLevel": "high" if lvl == "max" else lvl}
         return {"thinkingLevel": "low"}
     if m.startswith("gemini-3"):
         if thinking_level is not None and thinking_level.strip():
-            return {"thinkingLevel": thinking_level.strip().lower()}
+            lvl = thinking_level.strip().lower()
+            return {"thinkingLevel": "high" if lvl == "max" else lvl}
         return {"thinkingLevel": "minimal"}
     return None
 
@@ -606,6 +615,7 @@ class GeminiClient:
         temperature: float | None = 0.3,
         max_tokens: int | None = 1024,
         thinking_level: str | None = None,
+        tool_choice: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream Gemini SSE chunks translated into GatewayClient-compatible dict events."""
         self._enforce_egress()
@@ -634,6 +644,10 @@ class GeminiClient:
             body["systemInstruction"] = system_instruction
         if translated_tools is not None:
             body["tools"] = translated_tools
+            if tool_choice is not None:
+                gemini_mode = _GEMINI_TOOL_CHOICE_MODES.get(tool_choice.strip().lower())
+                if gemini_mode is not None:
+                    body["toolConfig"] = {"functionCallingConfig": {"mode": gemini_mode}}
 
         url = self._endpoint_url(f"models/{effective_model}:streamGenerateContent?alt=sse")
         emitted_any = False
