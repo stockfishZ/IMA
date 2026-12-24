@@ -9,27 +9,11 @@ from PySide6.QtWidgets import QComboBox, QScrollArea, QWidget
 BACKEND_MODE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("Auto (Gemini if key set, else Colab)", "auto"),
     ("Gemini (Just paste API Key)", "gemini"),
-    ("API Key (DeepSeek / OpenAI / Groq / OpenRouter / Zen)", "openai_compatible"),
-    ("OpenCode CLI (Free, Local)", "opencode_cli"),
+    ("API Key (DeepSeek / OpenAI / Groq / OpenRouter)", "openai_compatible"),
     ("Colab GPU Tunnel (Advanced)", "colab"),
 )
 
-OPENCODE_FREE_VISION_MODELS: tuple[str, ...] = (
-    "deepseek-v4.1-flash-free",
-    "nemotron-3.5-super-vl-free",
-    "mimo-v2.6-flash-free",
-)
-
 OPENAI_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
-    {
-        "id": "opencode_zen",
-        "label": "OpenCode Zen (Free Vision)",
-        "url": "https://opencode.ai/zen/v1",
-        "models": OPENCODE_FREE_VISION_MODELS,
-        "key_label": "API Key (optional if logged into OpenCode)",
-        "key_placeholder": "Auto-loaded from OpenCode auth.json (or paste key)",
-        "hint": "",
-    },
     {
         "id": "deepseek",
         "label": "DeepSeek",
@@ -82,10 +66,10 @@ OPENAI_PROVIDER_PRESETS: tuple[dict[str, object], ...] = (
 
 
 def _detect_openai_provider_preset(raw_url: str) -> str:
-    """Return the preset id matching ``raw_url``, defaulting empty URLs to OpenCode Zen."""
+    """Return the preset id matching ``raw_url``, defaulting empty URLs to DeepSeek."""
     clean = (raw_url or "").strip().lower().rstrip("/")
     if not clean:
-        return "opencode_zen"
+        return "deepseek"
     for preset in OPENAI_PROVIDER_PRESETS:
         p_url = str(preset["url"]).strip().lower().rstrip("/")
         if not p_url:

@@ -356,28 +356,38 @@ def test_settings_dialog_voice_picker_and_tray_settings_label(qtbot) -> None:
         tray.cleanup()
 
 
-def test_settings_dialog_opencode_zen_preset_fills_endpoint_and_free_vision_model(qtbot) -> None:
+def test_settings_dialog_omits_opencode_and_supports_deepseek_and_openrouter_presets(qtbot) -> None:
+    from ima.ui.settings_presets import BACKEND_MODE_OPTIONS, OPENAI_PROVIDER_PRESETS
+
     settings = ImaSettings()
     tray = TrayController(settings=settings)
     qtbot.addWidget(tray.settings_dialog)
     try:
+        assert "opencode_cli" not in [value for _label, value in BACKEND_MODE_OPTIONS]
+        assert "opencode_zen" not in [str(p["id"]) for p in OPENAI_PROVIDER_PRESETS]
+
         dlg = tray.open_settings_dialog()
-        assert dlg.vlm_model_combo.findText("deepseek-v4.1-flash-free") >= 0
-        assert dlg.vlm_model_combo.findText("nemotron-3.5-super-vl-free") >= 0
-        assert dlg.vlm_model_combo.findText("mimo-v2.6-flash-free") >= 0
+        assert "opencode_cli" not in dlg.provider_tiles
+        assert "opencode_zen" not in dlg.preset_chips
+        assert dlg.backend_mode_combo.findData("opencode_cli") < 0
+        assert not hasattr(dlg, "opencode_preset_btn")
+        assert not hasattr(dlg, "opencode_model_combo")
 
-        qtbot.mouseClick(dlg.opencode_preset_btn, Qt.MouseButton.LeftButton)
-        assert dlg.backend_mode_combo.currentData() == "opencode_cli"
-        assert dlg.opencode_model_combo.currentText() == "opencode/deepseek-v4.1-flash-free"
-        assert dlg._opencode_group.isVisible()
-        assert not dlg._gateway_group.isVisible()
-        assert not dlg._colab_group.isVisible()
+        oc_idx = dlg.backend_mode_combo.findData("openai_compatible")
+        assert oc_idx >= 0
+        dlg.backend_mode_combo.setCurrentIndex(oc_idx)
+        assert dlg.provider_preset_combo.currentData() == "deepseek"
+        assert dlg.vlm_model_combo.currentText() == "deepseek-flash"
 
-        dlg.opencode_model_combo.setCurrentText("opencode/nemotron-3.5-super-vl-free")
+        or_idx = dlg.provider_preset_combo.findData("openrouter")
+        assert or_idx >= 0
+        dlg.provider_preset_combo.setCurrentIndex(or_idx)
+        assert dlg.url_input.text() == "https://openrouter.ai/api/v1"
+        dlg.token_input.setText("sk-or-test")
         with qtbot.waitSignal(tray.settings_updated, timeout=1000):
             qtbot.mouseClick(dlg.save_btn, Qt.MouseButton.LeftButton)
-        assert settings.backend_mode == "opencode_cli"
-        assert settings.opencode_model == "opencode/nemotron-3.5-super-vl-free"
+        assert settings.backend_mode == "openai_compatible"
+        assert settings.gateway_url == "https://openrouter.ai/api/v1"
     finally:
         tray.cleanup()
 
@@ -397,12 +407,7 @@ def test_settings_dialog_clamps_to_screen_and_auto_fixes_stale_colab_url(qtbot) 
         assert dlg.close_btn.isVisible()
         assert dlg.save_btn.isVisible()
         assert dlg.header_close_btn.isVisible()
-
-        # Selecting an OpenCode free vision model replaces stale trycloudflare URL
-        dlg.url_input.setText("https://old-tunnel.trycloudflare.com")
-        dlg.vlm_model_combo.setCurrentText("deepseek-v4.1-flash-free")
-        assert dlg.url_input.text() == "https://opencode.ai/zen/v1"
-        assert dlg.backend_mode_combo.currentData() == "openai_compatible"
+        assert dlg.provider_preset_combo.currentData() == "custom"
         assert not dlg._colab_group.isVisible()
 
         # Top-right header X button closes cleanly
@@ -417,7 +422,7 @@ def test_settings_dialog_blocks_wheel_on_dropdowns_and_prevents_clipping(qtbot) 
     from PySide6.QtGui import QWheelEvent
     from ima.ui.tray_settings import _NoWheelComboBox
 
-    settings = ImaSettings(backend_mode="openai_compatible", gateway_url="https://opencode.ai/zen/v1")
+    settings = ImaSettings(backend_mode="openai_compatible", gateway_url="https://api.deepseek.com/v1")
     tray = TrayController(settings=settings)
     qtbot.addWidget(tray.settings_dialog)
     try:
@@ -454,7 +459,7 @@ def test_settings_dialog_blocks_wheel_on_dropdowns_and_prevents_clipping(qtbot) 
 
         # Right-side controls must fit cleanly inside the scroll viewport width (no clipping)
         vp_w = dlg._scroll_area.viewport().width()
-        for btn in (dlg.opencode_preset_btn, dlg.preview_voice_btn, dlg.light_btn, dlg.token_toggle_btn):
+        for btn in (dlg.preview_voice_btn, dlg.light_btn, dlg.token_toggle_btn):
             if btn.isVisible():
                 right_edge = btn.mapTo(dlg._scroll_body, QPoint(btn.width(), 0)).x()
                 assert right_edge <= vp_w, f"{btn.text() or btn.toolTip()} clipped: {right_edge} > {vp_w}"
@@ -479,13 +484,12 @@ def test_settings_dialog_openai_provider_presets_simplify_api_key_flow(qtbot) ->
         assert dlg.provider_preset_combo.isVisible()
         assert not dlg._colab_group.isVisible()
 
-        # DeepSeek preset hides raw URL & redundant Zen button, shows text-only hint, auto-fills URL + model
+        # DeepSeek preset hides raw URL, shows text-only hint, auto-fills URL + model
         ds_idx = dlg.provider_preset_combo.findData("deepseek")
         assert ds_idx >= 0
         dlg.provider_preset_combo.setCurrentIndex(ds_idx)
         assert not dlg.url_input.isVisible()
         assert not dlg._url_caption.isVisible()
-        assert not dlg.opencode_preset_btn.isVisible()
         assert dlg._token_caption.text() == "DeepSeek API Key"
         assert dlg.token_input.placeholderText() == "sk-..."
         assert dlg.provider_hint_label.isVisible()
@@ -515,7 +519,6 @@ def test_settings_dialog_openai_provider_presets_simplify_api_key_flow(qtbot) ->
         dlg.provider_preset_combo.setCurrentIndex(custom_idx)
         assert dlg.url_input.isVisible()
         assert dlg._url_caption.isVisible()
-        assert dlg.opencode_preset_btn.isVisible()
         assert not dlg.provider_hint_label.isVisible()
         assert dlg._token_caption.text() == "API Key"
         assert dlg.height() <= 620

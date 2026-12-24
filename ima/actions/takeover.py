@@ -334,10 +334,26 @@ class TakeoverMonitor:
         *,
         detector: TakeoverDetector | None = None,
         armed: bool = True,
+        esc_window_s: float = 1.0,
+        motion_events: int = 3,
+        motion_window_s: float = 0.25,
+        motion_jitter_px: int = 3,
+        ignore_modifier_keys: bool = False,
     ) -> None:
         self._on_kill = on_kill
         self._on_takeover = on_takeover
-        self._detector = TakeoverDetector(armed=armed) if detector is None else detector
+        self._detector = (
+            TakeoverDetector(
+                esc_window_s=esc_window_s,
+                motion_events=motion_events,
+                motion_window_s=motion_window_s,
+                motion_jitter_px=motion_jitter_px,
+                ignore_modifier_keys=ignore_modifier_keys,
+                armed=armed,
+            )
+            if detector is None
+            else detector
+        )
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
         self._dispatch_thread: threading.Thread | None = None

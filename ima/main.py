@@ -45,7 +45,6 @@ from ima.audio.tts import (
 from ima.audio.wake_word import WakeWordListener
 from ima.client.gateway_client import GatewayClient
 from ima.client.gemini_client import GeminiClient
-from ima.client.opencode_client import OpenCodeClient
 from ima.client.session_monitor import SessionMonitor
 from ima.config import (
     ImaSettings,
@@ -148,7 +147,7 @@ class ImaController(
         audit: AuditLogger | None = None,
         executor: ActionExecutor | None = None,
         kill_switch: KillSwitch | None = None,
-        gateway_client: GatewayClient | GeminiClient | OpenCodeClient | None = None,
+        gateway_client: GatewayClient | GeminiClient | None = None,
         session_monitor: SessionMonitor | None = None,
         wake_word: WakeWordListener | None = None,
         recorder: AudioRecorder | None = None,
@@ -251,7 +250,7 @@ class ImaController(
         self._fallback_reason: str = ""
         self._stt_client: GeminiClient | GatewayClient | None = None
         self._stt_client_signature: tuple[Any, ...] | None = None
-        self.gateway_client: GatewayClient | GeminiClient | OpenCodeClient | None = (
+        self.gateway_client: GatewayClient | GeminiClient | None = (
             gateway_client if gateway_client is not None else self._build_backend_client()
         )
         self._active_backend_signature = self._backend_signature()
@@ -549,6 +548,11 @@ class ImaController(
                 on_kill=self._on_kill_from_thread,
                 on_takeover=self._on_takeover_from_thread,
                 armed=False,
+                esc_window_s=self.settings.takeover_esc_window_s,
+                motion_events=self.settings.takeover_motion_events,
+                motion_window_s=self.settings.takeover_motion_window_s,
+                motion_jitter_px=self.settings.takeover_motion_jitter_px,
+                ignore_modifier_keys=self.settings.takeover_ignore_modifier_keys,
             )
         if not self._takeover_monitor.running:
             started = self._takeover_monitor.start()
@@ -1206,6 +1210,7 @@ class ImaController(
         extract_ui: bool = True,
         check_change_gate: bool = True,
         max_edge: int | None = None,
+        save: bool = True,
     ) -> tuple[CaptureResult | None, bool]:
         """Capture foreground window after privacy check. Returns (capture, blocked)."""
         hidden_hwnds: list[int] = []
@@ -1247,7 +1252,7 @@ class ImaController(
                 cap_kwargs["max_edge"] = effective_max_edge
             capture = await asyncio.to_thread(
                 self.capturer.capture_foreground,
-                True,
+                save,
                 **cap_kwargs,
             )
         except PrivacyBlockedError as exc:

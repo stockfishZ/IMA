@@ -5,7 +5,7 @@
 ```text
 Windows 11 Desktop (PySide6 Orb/HUD · Guide Overlay · Privacy Shield · 3-Layer Memory)
    ├──▶ Voice In:  Sherpa-ONNX ("Hey IMA" + Whisper INT8 STT) / Alt+Space (+ Fallbacks) · Instant Local Commands
-   ├──▶ Brain:     Gemini Cloud  |  OpenCode CLI/Zen  |  OpenAI-Compatible (Groq / OpenRouter / Ollama)  |  Colab GPU
+   ├──▶ Brain:     Gemini Cloud  |  OpenAI-Compatible (DeepSeek / Groq / OpenRouter / Ollama)  |  Colab GPU
    └──▶ Voice Out: Chatterbox (Default) · Pocket TTS · Kokoro-82M (ONNX) · Edge TTS · Gemini TTS · SAPI
 ```
 
@@ -24,7 +24,7 @@ Windows 11 Desktop (PySide6 Orb/HUD · Guide Overlay · Privacy Shield · 3-Laye
   - **Windows SAPI:** Offline system fallback.
   - **Instant `<20 ms` Barge-In:** Tap the orb, press `Esc`, or speak to cut audio mid-word.
 - **Fast Local Escape Hatches & Control Commands:** Exact local control phrases (`stop`, `cancel`, `clear screen`, `mute`, `unmute`, `new chat`, `show history`, `open settings`, `privacy on`, `repeat answer`) plus direct action phrases (`copy ...`, `open <app/url>`, `list`, `read`, `find`) route through `ima/actions/instant.py` locally with zero LLM calls (`privacy_off` intentionally remains UI-only).
-- **Flexible AI Backends (Cloud, Local, or Colab GPU):** Run with a direct Gemini API key (`gemini-3.5-flash-lite`), OpenCode CLI/Zen, any OpenAI-compatible server (Groq, OpenRouter, Ollama / `llama.cpp`), or your own Google Colab `L4`/`A100` gateway (`vLLM` + `faster-whisper`).
+- **Flexible AI Backends (Cloud, Local, or Colab GPU):** Run with a direct Gemini API key (`gemini-3.5-flash-lite`), any OpenAI-compatible server (DeepSeek, Groq, OpenRouter, Ollama / `llama.cpp`), or your own Google Colab `L4`/`A100` gateway (`vLLM` + `faster-whisper`).
 - **3-Layer Local Memory (`SQLite` + `FTS5`):**
   1. **Hot Window:** Last 8 text turns + raw images for only the latest 2 screenshots.
   2. **Visual Notes:** Older captures compress into ~60-token structured summaries while raw images stay archived locally.
@@ -107,7 +107,7 @@ When no local model is present under `data/models/stt/`, IMA falls back graceful
 
 Right-click the **IMA** icon in the Windows system tray and open **Settings…**:
 
-- **AI Backend:** Choose **Auto**, **Gemini Cloud**, **OpenCode CLI**, **OpenAI-Compatible** (Groq, OpenRouter, local Ollama), or **Colab Gateway**.
+- **AI Backend:** Choose **Auto**, **Gemini Cloud**, **OpenAI-Compatible** (DeepSeek, Groq, OpenRouter, local Ollama), or **Colab Gateway**.
 - **Voice Engine:** `chatterbox` is the default `tts_provider` in `ima/config.py`. You can also switch between **Pocket TTS (CPU)**, **Kokoro (CPU)**, **Edge TTS (Free Cloud)**, **Gemini TTS**, or **Local Only**, and click **Preview** to audition voices live.
 
 ### 4. Optional: Colab Pro GPU Gateway

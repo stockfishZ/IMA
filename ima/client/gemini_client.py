@@ -33,10 +33,24 @@ _ALLOWED_SCHEMA_KEYS = frozenset(
 )
 
 
+_GEMINI_25_THINKING_BUDGETS: dict[str, int] = {
+    "off": 0,
+    "none": 0,
+    "minimal": 0,
+    "low": 512,
+    "medium": 1024,
+    "high": 2048,
+    "max": 4096,
+}
+
+
 def _thinking_config_for_model(model: str, *, thinking_level: str | None = None) -> dict[str, Any] | None:
     """Return the model-appropriate thinkingConfig payload, or None to omit it."""
     m = model.strip().lower().removeprefix("models/")
     if m.startswith("gemini-2.5-flash"):
+        if thinking_level is not None and thinking_level.strip():
+            level = thinking_level.strip().lower()
+            return {"thinkingBudget": _GEMINI_25_THINKING_BUDGETS.get(level, 0)}
         return {"thinkingBudget": 0}
     if m.startswith("gemini-3.8") or m.startswith("gemini-4") or "pro" in m:
         if thinking_level is not None and thinking_level.strip():

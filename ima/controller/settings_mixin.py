@@ -431,7 +431,7 @@ class SettingsMixin:
 
         if self.gateway_client is prev_client:
             if (
-                self.settings.effective_backend_mode() in ("gemini", "opencode_cli")
+                self.settings.effective_backend_mode() == "gemini"
                 and self.gateway_client is not None
             ):
                 if not self.orb.gpu_connected:

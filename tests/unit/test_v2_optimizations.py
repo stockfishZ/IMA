@@ -36,9 +36,8 @@ from ima.audio.stt import (
 )
 from ima.audio.tts import EdgeNeuralBackend, LocalTTS, _stream_pcm_chunks, _wrap_first_audio
 from ima.audio.wake_word import WakeWordListener, Win32HotkeyBackend, parse_hotkey
-from ima.client.gateway_client import GatewayClient, GatewayUnavailableError
+from ima.client.gateway_client import GatewayClient
 from ima.client.gemini_client import GeminiClient
-from ima.client.opencode_client import OpenCodeClient
 from ima.config import ImaSettings
 from ima.main import ImaController
 from ima.memory.store import MemoryStore
@@ -762,7 +761,7 @@ def test_edge_neural_backend_reuses_persistent_loop_and_closes(monkeypatch: pyte
     backend.close()
 
 
-# --------------------------- 6. Concurrent abort isolation & OpenCode health
+# --------------------------- 6. Concurrent abort isolation
 
 
 async def test_abort_isolation_gemini_and_gateway_clients(tmp_path: Path) -> None:
@@ -863,91 +862,6 @@ async def test_abort_isolation_gemini_and_gateway_clients(tmp_path: Path) -> Non
         assert not any(e.get("kind") == "aborted" for e in r2)
     finally:
         await gw.aclose()
-
-
-async def test_opencode_abort_isolation_and_health_verify_executable(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    fake_exe = tmp_path / "opencode.cmd"
-    fake_exe.write_text("@echo off\n", encoding="utf-8")
-
-    oc_missing = OpenCodeClient(executable=str(tmp_path / "missing_opencode.cmd"))
-    with pytest.raises(GatewayUnavailableError):
-        await oc_missing.health(verify_executable=True)
-
-    oc = OpenCodeClient(executable=str(fake_exe))
-    h = await oc.health(verify_executable=True)
-    assert h.status == "ok"
-
-    # Concurrent stream_chat abort isolation via fake async subprocesses
-    started = [asyncio.Event(), asyncio.Event()]
-    counter = 0
-
-    class _FakeStdout:
-        def __init__(self, idx: int, hold: bool, release: asyncio.Event) -> None:
-            self._idx = idx
-            self._hold = hold
-            self._release = release
-            self._sent = False
-
-        async def readline(self) -> bytes:
-            if not self._sent:
-                self._sent = True
-                if self._hold:
-                    started[self._idx].set()
-                    await self._release.wait()
-                return (json.dumps({"type": "text", "part": {"text": f"oc{self._idx}"}}) + "\n").encode("utf-8")
-            return b""
-
-    class _FakeStderr:
-        async def read(self) -> bytes:
-            return b""
-
-    class _FakeProc:
-        def __init__(self, idx: int, hold: bool) -> None:
-            self.pid = 9000 + idx
-            self.returncode: int | None = None
-            self._release = asyncio.Event()
-            self.stdout = _FakeStdout(idx, hold, self._release)
-            self.stderr = _FakeStderr()
-
-        def terminate(self) -> None:
-            self.returncode = -15
-            self._release.set()
-
-        def kill(self) -> None:
-            self.returncode = -9
-            self._release.set()
-
-        async def wait(self) -> int:
-            if self.returncode is None:
-                self.returncode = 0
-            return self.returncode
-
-    async def _fake_exec(*cmd, **kw):  # noqa: ANN002, ANN003
-        nonlocal counter
-        idx = counter
-        counter += 1
-        return _FakeProc(idx, hold=(idx < 2))
-
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _fake_exec)
-    monkeypatch.setattr(OpenCodeClient, "_terminate_proc", staticmethod(lambda p: p.terminate() if p else None))
-
-    async def _drain_oc() -> list[dict[str, Any]]:
-        return [ev async for ev in oc.stream_chat([{"role": "user", "content": "hi"}])]
-
-    t0 = asyncio.create_task(_drain_oc())
-    t1 = asyncio.create_task(_drain_oc())
-    await asyncio.wait_for(asyncio.gather(started[0].wait(), started[1].wait()), timeout=2.0)
-    oc.abort()
-    r0, r1 = await asyncio.wait_for(asyncio.gather(t0, t1), timeout=2.0)
-    assert any(e.get("kind") == "aborted" for e in r0)
-    assert any(e.get("kind") == "aborted" for e in r1)
-
-    r2 = await asyncio.wait_for(_drain_oc(), timeout=2.0)
-    assert any(e.get("type") == "delta" and e.get("content") == "oc2" for e in r2)
-    await oc.aclose()
 
 
 # -------------------------------------------- 7. capture.py & mss reuse guard

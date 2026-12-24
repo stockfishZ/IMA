@@ -831,7 +831,7 @@ async def test_controller_element_id_and_inspect_region_flow(
         await controller.aclose()
 
 
-async def test_opencode_and_deepseek_hosts_autodetect_and_stt_fallback(
+async def test_deepseek_host_autodetect_and_stt_fallback(
     qtbot,
     tmp_path: Path,
     monkeypatch,
@@ -840,7 +840,7 @@ async def test_opencode_and_deepseek_hosts_autodetect_and_stt_fallback(
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
 
     s_oc = _make_settings(tmp_path, gateway_url="https://opencode.ai/zen/v1", backend_mode="auto")
-    assert s_oc.effective_backend_mode() == "openai_compatible"
+    assert s_oc.effective_backend_mode() == "colab"
 
     s_ds = _make_settings(tmp_path, gateway_url="https://api.deepseek.com/v1", backend_mode="auto")
     assert s_ds.effective_backend_mode() == "openai_compatible"
@@ -884,9 +884,9 @@ async def test_opencode_and_deepseek_hosts_autodetect_and_stt_fallback(
         tmp_path,
         settings_overrides={
             "backend_mode": "openai_compatible",
-            "gateway_url": "https://opencode.ai/zen/v1",
-            "gateway_token": "oc-test-token",
-            "vlm_model": "deepseek-v4.1-flash-free",
+            "gateway_url": "https://api.deepseek.com/v1",
+            "gateway_token": "ds-test-token",
+            "vlm_model": "deepseek-flash",
             "gemini_api_key": FAKE_GEMINI_KEY,
             "local_only_privacy": False,
         },
@@ -950,8 +950,37 @@ def test_resolve_opencode_auth_key_and_gateway_token(tmp_path: Path, monkeypatch
     assert s_ds.resolve_gateway_token(auth_path=auth_file) == "ds-from-auth-json"
 
     s_oc = _make_settings(tmp_path, gateway_url="https://opencode.ai/zen/v1", gateway_token="")
-    assert s_oc.resolve_gateway_token(auth_path=auth_file) == "oc-from-auth-json"
+    assert s_oc.resolve_gateway_token(auth_path=auth_file) == ""
 
     # Explicit token always wins over auth.json
     s_explicit = _make_settings(tmp_path, gateway_url="https://api.deepseek.com/v1", gateway_token="explicit-tok")
     assert s_explicit.resolve_gateway_token(auth_path=auth_file) == "explicit-tok"
+
+
+def test_legacy_opencode_cli_backend_mode_coerces_to_auto_and_takeover_defaults(tmp_path: Path) -> None:
+    direct = _make_settings(
+        tmp_path,
+        backend_mode="opencode_cli",
+        opencode_model="opencode/deepseek-v4.1-flash-free",
+    )
+    assert direct.backend_mode == "auto"
+    assert not hasattr(direct, "opencode_model")
+    assert direct.takeover_esc_window_s == 1.0
+    assert direct.takeover_motion_events == 3
+    assert direct.takeover_motion_window_s == 0.25
+    assert direct.takeover_motion_jitter_px == 8
+    assert direct.takeover_ignore_modifier_keys is True
+
+    settings_file = tmp_path / "legacy_settings.json"
+    settings_file.write_text(
+        json.dumps(
+            {
+                "backend_mode": "opencode_cli",
+                "opencode_model": "opencode/nemotron-3.5-super-vl-free",
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_settings(settings_file)
+    assert loaded.backend_mode == "auto"
+    assert not hasattr(loaded, "opencode_model")

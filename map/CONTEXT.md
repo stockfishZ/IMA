@@ -11,10 +11,10 @@
 ## Known drift & traps (do not get misled)
 
 - Follow [architecture.md](architecture.md) when adding features — never add new logic to compatibility shims (`ima/ui/guide_grammar.py`, `ima/ui/tray_settings.py`) or bloat `ima/main.py` / `ima/audio/tts.py`.
-- `PSD.md` is a historical v1.0 base with partial inline v2.0/v2.1 notes; it omits `chatterbox`, `opencode`, `pocket-tts`, `edge-tts`, DeepSeek preset, and security tiers.
+- `PSD.md` is a historical v1.0 base with partial inline v2.0/v2.1 notes; it omits `chatterbox`, `pocket-tts`, `edge-tts`, DeepSeek preset, and security tiers.
 - `openwakeword` (`pyproject.toml:34`, `ima/audio/wake_word.py`) is a lazy fallback behind `sherpa_onnx` KWS despite older docstrings calling it primary.
 - `chatterbox-tts` runs in an isolated worker venv (see `ima/audio/chatterbox_worker.py`), so it is intentionally commented in `pyproject.toml:35` instead of pinned in `[voice]`.
-- `SECURITY_TIER_PRESETS["turbo"]` in `ima/config.py:77-86` matches `"balanced"`; real `turbo` behavior lives in `ima/actions/policy.py:998-1038`.
+- `SECURITY_TIER_PRESETS["turbo"]` in `ima/config.py:77-86` matches `"balanced"`; real `turbo` behavior lives in `ima/actions/policy.py` (see `_evaluate_gui` and IDE/browser terminal split).
 
 ## End-of-task sync checklist
 

@@ -7,6 +7,7 @@ import json
 import logging
 import math
 import threading
+import time
 from typing import Any
 
 from ima.actions.policy import _GUI_ACTIONS
@@ -532,6 +533,7 @@ class TurnLoopMixin:
         empty_reply = False
         hit_step_cap = False
         stop_loop_early = False
+        deferred_warned_names: set[str] = set()
 
         raw_safety_timeout = getattr(
             self,
@@ -626,7 +628,22 @@ class TurnLoopMixin:
                 if round_idx == 0:
                     clock.mark_request_sent()
 
-                async for event in self.gateway_client.stream_chat(messages, tools=round_tools):
+                stream_kwargs: dict[str, Any] = {"tools": round_tools}
+                if is_work_mode:
+                    if _accepts_kwarg(self.gateway_client.stream_chat, "temperature"):
+                        stream_kwargs["temperature"] = 0.0
+                    if _accepts_kwarg(self.gateway_client.stream_chat, "max_tokens"):
+                        stream_kwargs["max_tokens"] = 2048
+                    if _accepts_kwarg(self.gateway_client.stream_chat, "thinking_level"):
+                        stream_kwargs["thinking_level"] = "low"
+                elif (
+                    not use_agent_loop
+                    and getattr(self.gateway_client, "api_mode", None) == "colab"
+                    and _accepts_kwarg(self.gateway_client.stream_chat, "frequency_penalty")
+                ):
+                    stream_kwargs["frequency_penalty"] = 0.3
+
+                async for event in self.gateway_client.stream_chat(messages, **stream_kwargs):
                     if clock.headers_t is None:
                         clock.mark_headers_received()
                     ev_type = event.get("type")
@@ -685,6 +702,7 @@ class TurnLoopMixin:
                 auto_read_results: list[tuple[dict[str, Any], ActionProposal, str]] = []
                 open_app_planned: list[tuple[dict[str, Any], ActionProposal]] = []
                 gui_planned: list[tuple[dict[str, Any], ActionProposal]] = []
+                deferred_non_gui: list[tuple[dict[str, Any], ActionProposal]] = []
                 zoom_images: list[tuple[str, list[int]]] = []
                 followup_user_msgs: list[dict[str, Any]] = []
                 clock.mark_dispatch_start()
@@ -810,10 +828,11 @@ class TurnLoopMixin:
                         proposal = prop
                     else:
                         log.warning(
-                            "Dropping extra non-read action proposal %s (%s) in same tool round",
+                            "Deferring extra non-read action proposal %s (%s) in same tool round",
                             prop.id,
                             prop.action_type.value,
                         )
+                        deferred_non_gui.append((raw_ev, prop))
 
                 # Pass 2: run all auto-read / refine / inspect work concurrently
                 if has_inspect or has_read:
@@ -1043,6 +1062,7 @@ class TurnLoopMixin:
                         extract_ui=True,
                         check_change_gate=True,
                         max_edge=max(int(self.settings.capture_max_edge), _WORK_CAPTURE_MIN_MAX_EDGE),
+                        save=False,
                     )
                     if blocked or turn_cancel.is_set():
                         stop_loop_early = True
@@ -1392,6 +1412,7 @@ class TurnLoopMixin:
                             if (is_work_mode or use_agent_loop)
                             else None
                         ),
+                        save=False,
                     )
                     if blocked or turn_cancel.is_set():
                         stop_loop_early = True
@@ -1519,6 +1540,38 @@ class TurnLoopMixin:
                 if stop_loop_early or turn_cancel.is_set():
                     if turn_cancel.is_set():
                         return None
+                    break
+
+                repeated_deferred = False
+                queued_name = proposal.action_type.value if proposal is not None else "earlier action"
+                for raw_ev, prop in deferred_non_gui:
+                    prop_name = str(raw_ev.get("name") or prop.action_type.value)
+                    if prop_name in deferred_warned_names:
+                        repeated_deferred = True
+                    deferred_warned_names.add(prop_name)
+                    deferred_target = format_action_target(
+                        prop_name,
+                        raw_ev.get("arguments"),
+                        prop,
+                    )
+                    deferred_msg = (
+                        f"Not executed: '{queued_name}' is already queued for after this turn "
+                        f"(limit: 1 non-GUI action per turn). Do NOT retry '{prop_name}' now — "
+                        f"reply briefly to finish so '{queued_name}' can run."
+                    )
+                    auto_read_pairs.append((raw_ev, prop))
+                    auto_read_results.append((raw_ev, prop, deferred_msg))
+                    ledger.record(
+                        prop_name,
+                        deferred_target,
+                        "deferred (one per round)",
+                        _capture_window_title(active_cap),
+                    )
+                if repeated_deferred:
+                    log.info(
+                        "Stopping loop early after repeated deferred non-GUI proposal retry (queued=%s)",
+                        queued_name,
+                    )
                     break
 
                 if auto_read_results:
@@ -1661,12 +1714,25 @@ class TurnLoopMixin:
 
         # Persist Layer-2 visual note from VLM analysis when a screen capture accompanied this turn
         if effective_capture is not None and user_msg_id:
+            note_screenshot_path = effective_capture.saved_path or ""
+            if not note_screenshot_path and effective_capture.image_bytes:
+                try:
+                    self.settings.screenshots_dir.mkdir(parents=True, exist_ok=True)
+                    ext = "webp" if effective_capture.mime_type == "image/webp" else "png"
+                    final_path = (
+                        self.settings.screenshots_dir
+                        / f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}-{effective_capture.window.hwnd}.{ext}"
+                    )
+                    final_path.write_bytes(effective_capture.image_bytes)
+                    note_screenshot_path = str(final_path)
+                except OSError:
+                    log.warning("Failed to persist final Work-mode screenshot for visual note", exc_info=True)
             note = self.compressor.build_note_record(
                 message_id=user_msg_id,
                 session_id=self.session_id,
                 app_name=effective_capture.window.process_name,
                 window_title=effective_capture.window.title,
-                screenshot_path=effective_capture.saved_path or "",
+                screenshot_path=note_screenshot_path,
                 text=full_text,
                 summary=visual_summary,
                 entities=visual_entities,

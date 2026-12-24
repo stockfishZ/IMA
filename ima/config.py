@@ -53,7 +53,6 @@ def _default_privacy_keywords() -> list[str]:
 
 OPENAI_COMPATIBLE_HOSTS = frozenset(
     {
-        "opencode.ai",
         "api.deepseek.com",
         "api.groq.com",
         "openrouter.ai",
@@ -64,8 +63,8 @@ OPENAI_COMPATIBLE_HOSTS = frozenset(
     }
 )
 
-BackendMode = Literal["auto", "gemini", "opencode_cli", "openai_compatible", "colab"]
-EffectiveBackendMode = Literal["gemini", "opencode_cli", "openai_compatible", "colab"]
+BackendMode = Literal["auto", "gemini", "openai_compatible", "colab"]
+EffectiveBackendMode = Literal["gemini", "openai_compatible", "colab"]
 SecurityTier = Literal["strict", "balanced", "turbo"]
 
 SECURITY_TIER_PRESETS: dict[SecurityTier, dict[str, bool]] = {
@@ -107,7 +106,6 @@ def apply_security_tier_to_settings(settings: "ImaSettings", tier: str) -> Secur
 
 
 _OPENCODE_HOST_PROVIDER: dict[str, tuple[str, str]] = {
-    "opencode.ai": ("opencode", "OPENCODE_API_KEY"),
     "api.deepseek.com": ("deepseek", "DEEPSEEK_API_KEY"),
     "openrouter.ai": ("openrouter", "OPENROUTER_API_KEY"),
     "api.openai.com": ("openai", "OPENAI_API_KEY"),
@@ -167,7 +165,6 @@ class ImaSettings(BaseSettings):
     vlm_model: str = "Qwen/Qwen2.5-VL-7B-Instruct"
 
     backend_mode: BackendMode = "auto"
-    opencode_model: str = "opencode/deepseek-v4.1-flash-free"
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_stt_model: str = "gemini-3.5-flash-lite"
@@ -206,6 +203,11 @@ class ImaSettings(BaseSettings):
     agent_settle_ms: int = 250
     agent_cursor_enabled: bool = True
     agent_takeover_enabled: bool = True
+    takeover_esc_window_s: float = 1.0
+    takeover_motion_events: int = 3
+    takeover_motion_window_s: float = 0.25
+    takeover_motion_jitter_px: int = 8
+    takeover_ignore_modifier_keys: bool = True
 
     guide_overlay_enabled: bool = True
     guide_refine_enabled: bool = True
@@ -287,6 +289,17 @@ class ImaSettings(BaseSettings):
     def save(self, path: Path | None = None) -> Path:
         """Persist this settings object atomically to JSON."""
         return save_settings(self, path)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_backend_mode(cls, data: object) -> object:
+        if isinstance(data, dict):
+            raw_mode = data.get("backend_mode")
+            if isinstance(raw_mode, str) and raw_mode.strip().lower() == "opencode_cli":
+                updated = dict(data)
+                updated["backend_mode"] = "auto"
+                return updated
+        return data
 
     @model_validator(mode="after")
     def _sync_privacy_defaults(self) -> "ImaSettings":

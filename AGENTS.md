@@ -33,7 +33,7 @@ Windows 11 screen-aware voice AI companion (`PySide6` + `qasync`, optional FastA
 | What an edit hits & which pytest files to run | [map/effects/CONTEXT.md](map/effects/CONTEXT.md) |
 | Enums, `ImaSettings`, `SecurityTier`, API key presets | [map/objects/contracts.md](map/objects/contracts.md) |
 | TTS backends, Chatterbox, local STT (`sherpa-onnx`), wake word | [map/objects/tts-audio.md](map/objects/tts-audio.md) |
-| LLM / STT backends (`opencode_cli`, `gemini`, `gateway`) | [map/objects/backends.md](map/objects/backends.md) |
+| LLM / STT backends (`gemini`, `gateway`, OpenAI-compatible) | [map/objects/backends.md](map/objects/backends.md) |
 | Guide Mode grammar, overlays, UIA tree, 2x crop grounding | [map/objects/guide-grounding.md](map/objects/guide-grounding.md) |
 | Loop pruning, prefix stability, unchanged-skip, usage telemetry | [map/objects/token-efficiency.md](map/objects/token-efficiency.md) |
 | Main turn loop (`ima/controller/` + `ImaController`) | [map/processes/turn-loop.md](map/processes/turn-loop.md) |
@@ -41,7 +41,7 @@ Windows 11 screen-aware voice AI companion (`PySide6` + `qasync`, optional FastA
 
 ## 4. End-of-task sync (mandatory before finishing)
 
-Whenever you change code, config, tests, or file layout on `v2.1.1`:
+Whenever you change code, config, tests, or file layout on `main`:
 1. Follow [map/architecture.md](map/architecture.md) for where code belongs (do not re-bloat `ima/main.py`, `ima/audio/tts.py`, or shims).
 2. Update **only** the affected citations, line numbers, or test entries in `map/` (no prose essays).
 3. Update `verified_commit:` in each touched card (`<short-sha>` or `uncommitted`).

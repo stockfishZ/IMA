@@ -123,9 +123,9 @@ class SessionMonitor:
         if self.last_health is not None:
             return "cloud" in (self.last_health.gpu or "").lower()
         if self._client is not None:
-            if getattr(self._client, "api_mode", None) in ("openai_compatible", "opencode_cli"):
+            if getattr(self._client, "api_mode", None) == "openai_compatible":
                 return True
-            if type(self._client).__name__ in ("GeminiClient", "OpenCodeClient"):
+            if type(self._client).__name__ == "GeminiClient":
                 return True
         return False
 

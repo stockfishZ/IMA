@@ -17,6 +17,7 @@ from ctypes import wintypes
 
 from ima.actions.audit import AuditLogger
 from ima.models import PermissionTier
+from ima.rust_bridge import rust_module
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +41,10 @@ _DEFAULT_F12_CANDIDATES: tuple[tuple[int, int, str], ...] = (
 
 
 def _format_vk_label(vk: int) -> str:
+    rs = rust_module()
+    fn = getattr(rs, "format_vk_label", None) if rs is not None else None
+    if fn is not None and 0 <= vk <= 0xFFFFFFFF:
+        return str(fn(int(vk)))
     if vk == VK_F12:
         return "F12"
     if vk == VK_PAUSE:

@@ -47,7 +47,6 @@ from ima.ui.mascot_assets import (
 from ima.ui.settings_presets import (
     BACKEND_MODE_OPTIONS,
     OPENAI_PROVIDER_PRESETS,
-    OPENCODE_FREE_VISION_MODELS,
     SECURITY_TIER_HINTS,
     SECURITY_TIER_OPTIONS,
     _NoWheelComboBox,
@@ -70,7 +69,6 @@ from ima.ui.settings_widgets import (
     ICON_SHIELD,
     ICON_SLIDERS,
     ICON_SPARK,
-    ICON_TERMINAL,
     AutoHeightStackedWidget,
     NavRailButton,
     PresetChip,
@@ -108,7 +106,6 @@ _TAB_META: tuple[tuple[str, str, str], ...] = (
 _PROVIDER_TILES: tuple[tuple[str, str, str, str], ...] = (
     ("auto", "Auto", "Smart pick", ICON_AUTO),
     ("gemini", "Gemini", "API key", ICON_SPARK),
-    ("opencode_cli", "OpenCode", "Local CLI", ICON_TERMINAL),
     ("openai_compatible", "API Key", "OpenAI-compat", ICON_KEY),
     ("colab", "Colab GPU", "Remote tunnel", ICON_CLOUD),
 )
@@ -123,7 +120,6 @@ _VOICE_PILLS: tuple[tuple[str, str, str], ...] = (
 )
 
 _PRESET_CHIP_LABELS: tuple[tuple[str, str], ...] = (
-    ("opencode_zen", "OpenCode Zen"),
     ("deepseek", "DeepSeek"),
     ("openai", "OpenAI"),
     ("groq", "Groq"),
@@ -390,7 +386,7 @@ class SettingsDialog(QDialog):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(12)
 
-        # Hidden backing combo kept strictly in sync with the 5 visual tiles
+        # Hidden backing combo kept strictly in sync with the 4 visual tiles
         self.backend_mode_combo = _NoWheelComboBox(page)
         self.backend_mode_combo.setFont(ui_font(10))
         for label, value in BACKEND_MODE_OPTIONS:
@@ -414,35 +410,6 @@ class SettingsDialog(QDialog):
             self.provider_tiles[mode_id] = tile
             tile_row.addWidget(tile, 1)
         lay.addLayout(tile_row)
-
-        # OpenCode Local CLI group
-        self._opencode_group = QWidget(page)
-        oc_lay = QVBoxLayout(self._opencode_group)
-        oc_lay.setContentsMargins(0, 2, 0, 0)
-        oc_lay.setSpacing(6)
-        self._opencode_model_caption = self._make_caption("OpenCode Free Model", self._opencode_group)
-        self._opencode_model_caption.setWordWrap(True)
-        oc_lay.addWidget(self._opencode_model_caption)
-
-        self.opencode_model_combo = _NoWheelComboBox(self._opencode_group)
-        self.opencode_model_combo.setEditable(True)
-        self.opencode_model_combo.setMinimumHeight(34)
-        self.opencode_model_combo.setFont(ui_font(10))
-        for m_id in OPENCODE_FREE_VISION_MODELS:
-            self.opencode_model_combo.addItem(f"opencode/{m_id}")
-        self.opencode_model_combo.setToolTip(
-            "Uses your installed OpenCode CLI directly — zero API key required"
-        )
-        oc_lay.addWidget(self.opencode_model_combo)
-
-        self._opencode_hint = QLabel(
-            "Runs through your local OpenCode CLI session — no API key needed.",
-            self._opencode_group,
-        )
-        self._opencode_hint.setWordWrap(True)
-        self._opencode_hint.setFont(ui_font(8))
-        oc_lay.addWidget(self._opencode_hint)
-        lay.addWidget(self._opencode_group)
 
         # Gemini group
         self._gemini_group = QWidget(page)
@@ -570,23 +537,12 @@ class SettingsDialog(QDialog):
         self.vlm_model_combo.setEditable(True)
         self.vlm_model_combo.setMinimumHeight(34)
         self.vlm_model_combo.setFont(ui_font(9))
-        for m_id in (*OPENCODE_FREE_VISION_MODELS, "Qwen/Qwen2.5-VL-7B-Instruct"):
+        for m_id in ("deepseek-flash", "deepseek-v4-pro", "Qwen/Qwen2.5-VL-7B-Instruct"):
             self.vlm_model_combo.addItem(m_id)
         self.vlm_model_combo.setToolTip(
-            "Model ID for OpenCode Zen, DeepSeek, OpenAI, Groq, OpenRouter, Ollama, or Colab"
+            "Model ID for DeepSeek, OpenAI, Groq, OpenRouter, Ollama, or Colab"
         )
-        self.vlm_model_combo.currentTextChanged.connect(self._on_vlm_model_changed)
         vlm_row.addWidget(self.vlm_model_combo, 1)
-
-        self.opencode_preset_btn = QPushButton("OpenCode Zen", self._gateway_group)
-        self.opencode_preset_btn.setMinimumHeight(34)
-        self.opencode_preset_btn.setFont(ui_font(8, QFont.Weight.DemiBold))
-        self.opencode_preset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.opencode_preset_btn.setToolTip(
-            "Fill OpenCode Zen free vision endpoint (https://opencode.ai/zen/v1)"
-        )
-        self.opencode_preset_btn.clicked.connect(self._apply_opencode_zen_preset)
-        vlm_row.addWidget(self.opencode_preset_btn)
         gw_lay.addLayout(vlm_row)
 
         self.provider_hint_label = QLabel("", self._gateway_group)
@@ -1107,7 +1063,7 @@ class SettingsDialog(QDialog):
             tile.apply_palette(pal)
 
     def _sync_preset_chips_from_combo(self) -> None:
-        preset_id = str(self.provider_preset_combo.currentData() or "opencode_zen")
+        preset_id = str(self.provider_preset_combo.currentData() or "deepseek")
         pal = get_skydive_palette(self._theme)
         for pid, chip in self.preset_chips.items():
             chip.blockSignals(True)
@@ -1326,12 +1282,6 @@ class SettingsDialog(QDialog):
 
         self._sync_provider_preset_from_url(self._settings.gateway_url, preserve_model=True)
 
-        self.opencode_model_combo.blockSignals(True)
-        self.opencode_model_combo.setCurrentText(
-            (getattr(self._settings, "opencode_model", "opencode/deepseek-v4.1-flash-free") or "opencode/deepseek-v4.1-flash-free").strip()
-        )
-        self.opencode_model_combo.blockSignals(False)
-
         cur_tier = normalize_security_tier(getattr(self._settings, "security_tier", "balanced"))
         tier_idx = self.security_tier_combo.findData(cur_tier)
         self.security_tier_combo.blockSignals(True)
@@ -1351,7 +1301,7 @@ class SettingsDialog(QDialog):
         self._update_backend_field_visibility()
 
     def _current_provider_preset(self) -> dict[str, object]:
-        preset_id = str(self.provider_preset_combo.currentData() or "opencode_zen")
+        preset_id = str(self.provider_preset_combo.currentData() or "deepseek")
         return _get_openai_provider_preset(preset_id)
 
     def _populate_vlm_models_for_preset(
@@ -1362,7 +1312,7 @@ class SettingsDialog(QDialog):
         if preset["id"] == "custom":
             if not preserve_current:
                 return
-            items = (*OPENCODE_FREE_VISION_MODELS, "Qwen/Qwen2.5-VL-7B-Instruct")
+            items = models
         else:
             items = models
         self.vlm_model_combo.blockSignals(True)
@@ -1401,20 +1351,12 @@ class SettingsDialog(QDialog):
         self._sync_provider_tiles_from_combo()
         self._sync_preset_chips_from_combo()
 
-        if mode == "opencode_cli":
-            self._opencode_group.setVisible(True)
-            self._gemini_group.setVisible(False)
-            self._gateway_group.setVisible(False)
-            self._colab_group.setVisible(False)
-            self.launch_btn.setVisible(False)
-        elif mode == "gemini":
-            self._opencode_group.setVisible(False)
+        if mode == "gemini":
             self._gemini_group.setVisible(True)
             self._gateway_group.setVisible(False)
             self._colab_group.setVisible(False)
             self.launch_btn.setVisible(False)
         elif mode == "openai_compatible":
-            self._opencode_group.setVisible(False)
             self._gemini_group.setVisible(False)
             self._gateway_group.setVisible(True)
             self._colab_group.setVisible(False)
@@ -1427,7 +1369,6 @@ class SettingsDialog(QDialog):
             self.provider_preset_combo.setVisible(True)
             self._url_caption.setVisible(not is_named)
             self.url_input.setVisible(not is_named)
-            self.opencode_preset_btn.setVisible(not is_named)
 
             if is_named:
                 self._vlm_model_caption.setText("Model")
@@ -1435,14 +1376,7 @@ class SettingsDialog(QDialog):
                 hint = str(preset.get("hint") or "")
                 self.provider_hint_label.setText(hint)
                 self.provider_hint_label.setVisible(bool(hint))
-                if (
-                    preset["id"] == "opencode_zen"
-                    and not self.token_input.text().strip()
-                    and self._settings.resolve_gateway_token()
-                ):
-                    self.token_input.setPlaceholderText("Using API key from OpenCode auth.json / env")
-                else:
-                    self.token_input.setPlaceholderText(str(preset["key_placeholder"]))
+                self.token_input.setPlaceholderText(str(preset["key_placeholder"]))
             else:
                 self._url_caption.setText("API URL")
                 self.url_input.setPlaceholderText("http://localhost:11434/v1")
@@ -1455,7 +1389,6 @@ class SettingsDialog(QDialog):
             self.token_toggle_btn.setToolTip("Hide API key" if self._token_visible else "Show API key")
             self.token_toggle_btn.setAccessibleName("Toggle API key visibility")
         elif mode == "colab":
-            self._opencode_group.setVisible(False)
             self._gemini_group.setVisible(False)
             self._gateway_group.setVisible(True)
             self._colab_group.setVisible(True)
@@ -1470,13 +1403,11 @@ class SettingsDialog(QDialog):
             self.url_input.setVisible(True)
             self.url_input.setPlaceholderText("https://<tunnel>.trycloudflare.com")
             self._vlm_model_caption.setText("Model ID")
-            self.opencode_preset_btn.setVisible(True)
             self._token_caption.setText("Colab Bearer Token")
             self.token_input.setPlaceholderText("256-bit Bearer Token")
             self.token_toggle_btn.setToolTip("Hide token" if self._token_visible else "Show token")
             self.token_toggle_btn.setAccessibleName("Toggle bearer token visibility")
         else:  # auto
-            self._opencode_group.setVisible(False)
             self._gemini_group.setVisible(True)
             self._gateway_group.setVisible(True)
             self._colab_group.setVisible(True)
@@ -1491,7 +1422,6 @@ class SettingsDialog(QDialog):
             self.url_input.setVisible(True)
             self.url_input.setPlaceholderText("https://<tunnel>.trycloudflare.com")
             self._vlm_model_caption.setText("Model ID")
-            self.opencode_preset_btn.setVisible(True)
             self._token_caption.setText("API Key")
             self.token_input.setPlaceholderText("API key or Colab token")
             self.token_toggle_btn.setToolTip("Hide API key" if self._token_visible else "Show API key")
@@ -1499,6 +1429,13 @@ class SettingsDialog(QDialog):
         self._clamp_to_screen()
 
     def _on_backend_mode_changed(self, _index: int) -> None:
+        mode = str(self.backend_mode_combo.currentData() or "auto")
+        if mode == "openai_compatible" and not self.url_input.text().strip():
+            preset = self._current_provider_preset()
+            p_url = str(preset.get("url") or "").strip()
+            if p_url:
+                self.url_input.setText(p_url)
+                self._populate_vlm_models_for_preset(preset, preserve_current=False)
         self._update_backend_field_visibility()
 
     def _update_tts_field_visibility(self) -> None:
@@ -1530,30 +1467,6 @@ class SettingsDialog(QDialog):
         )
         if path:
             self.chatterbox_prompt_input.setText(path)
-
-    def _on_vlm_model_changed(self, text: str) -> None:
-        clean = (text or "").strip()
-        if clean not in OPENCODE_FREE_VISION_MODELS:
-            return
-        cur_url = self.url_input.text().strip().lower()
-        if not cur_url or "trycloudflare.com" in cur_url or "ngrok" in cur_url:
-            self.url_input.setText("https://opencode.ai/zen/v1")
-        self._sync_provider_preset_from_url(self.url_input.text(), preserve_model=True)
-        oc_idx = self.backend_mode_combo.findData("openai_compatible")
-        if oc_idx >= 0 and self.backend_mode_combo.currentData() != "openai_compatible":
-            self.backend_mode_combo.setCurrentIndex(oc_idx)
-        else:
-            self._update_backend_field_visibility()
-
-    def _apply_opencode_zen_preset(self) -> None:
-        oc_idx = self.backend_mode_combo.findData("opencode_cli")
-        if oc_idx >= 0:
-            self.backend_mode_combo.setCurrentIndex(oc_idx)
-        cur_model = self.vlm_model_combo.currentText().strip()
-        chosen = cur_model if cur_model in OPENCODE_FREE_VISION_MODELS else OPENCODE_FREE_VISION_MODELS[0]
-        self.opencode_model_combo.blockSignals(True)
-        self.opencode_model_combo.setCurrentText(f"opencode/{chosen}" if "/" not in chosen else chosen)
-        self.opencode_model_combo.blockSignals(False)
 
     def sync_from_settings(self) -> None:
         self.url_input.setText(self._settings.gateway_url)
@@ -1669,7 +1582,7 @@ class SettingsDialog(QDialog):
         url = self.url_input.text().strip()
         token = self.token_input.text().strip()
         mode = str(self.backend_mode_combo.currentData() or "auto")
-        if mode in ("auto", "gemini", "opencode_cli", "openai_compatible", "colab"):
+        if mode in ("auto", "gemini", "openai_compatible", "colab"):
             self._settings.backend_mode = mode  # type: ignore[assignment]
         if mode == "openai_compatible":
             p_url = str(self._current_provider_preset().get("url") or "").strip()
@@ -1677,9 +1590,6 @@ class SettingsDialog(QDialog):
                 url = p_url
                 self.url_input.setText(p_url)
                 self._settings.gateway_url = p_url
-        self._settings.opencode_model = (
-            self.opencode_model_combo.currentText().strip() or "opencode/deepseek-v4.1-flash-free"
-        )
         self._settings.tts_provider = str(self.tts_provider_combo.currentData() or "auto")
         self._settings.chatterbox_variant = str(self.chatterbox_variant_combo.currentData() or "turbo")
         self._settings.chatterbox_voice_prompt = self.chatterbox_prompt_input.text().strip()
@@ -1771,7 +1681,6 @@ class SettingsDialog(QDialog):
         for lbl in self._section_captions:
             lbl.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
 
-        self._opencode_hint.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
         self._auto_voice_note.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
         self.provider_hint_label.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
         self.security_tier_hint.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
@@ -1852,7 +1761,6 @@ class SettingsDialog(QDialog):
         for combo in (
             self.backend_mode_combo,
             self.provider_preset_combo,
-            self.opencode_model_combo,
             self.vlm_model_combo,
             self.tts_provider_combo,
             self.chatterbox_variant_combo,
@@ -1915,7 +1823,6 @@ class SettingsDialog(QDialog):
         self.close_btn.setStyleSheet(secondary_css)
         self.launch_btn.setStyleSheet(secondary_css)
         self.sync_now_btn.setStyleSheet(tool_btn_css)
-        self.opencode_preset_btn.setStyleSheet(tool_btn_css)
         self.chatterbox_browse_btn.setStyleSheet(tool_btn_css)
         self.header_close_btn.setStyleSheet(
             "QPushButton { background: transparent; border: none; border-radius: 8px; "

@@ -12,7 +12,6 @@ from typing import Any
 
 from ima.client.gateway_client import GatewayClient
 from ima.client.gemini_client import GeminiClient
-from ima.client.opencode_client import OpenCodeClient
 from ima.models import (
     ActionProposal,
     CaptureResult,
@@ -64,7 +63,7 @@ class GroundingMixin:
         kwargs: dict[str, Any] = {"tools": None}
         if isinstance(client, GeminiClient):
             kwargs.update({"temperature": 0.0, "max_tokens": 1024, "thinking_level": "low"})
-        elif isinstance(client, (GatewayClient, OpenCodeClient)):
+        elif isinstance(client, GatewayClient):
             kwargs.update({"temperature": 0.0, "max_tokens": 256})
         else:
             try:
@@ -119,7 +118,7 @@ class GroundingMixin:
                 self._refine_model_call,
                 timeout=self.settings.guide_refine_timeout_s,
                 context=context,
-                max_concurrency=1 if isinstance(self.gateway_client, OpenCodeClient) else 3,
+                max_concurrency=3,
             )
         except asyncio.CancelledError:
             raise

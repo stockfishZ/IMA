@@ -15,7 +15,6 @@ from ima.client.gateway_client import (
     GatewayUnavailableError,
 )
 from ima.client.gemini_client import GeminiClient
-from ima.client.opencode_client import OpenCodeClient
 from ima.config import OPENAI_COMPATIBLE_HOSTS
 from ima.security.egress import (
     EgressError,
@@ -48,7 +47,6 @@ class BackendsMixin:
             (self.settings.fallback_gateway_url or "").strip().rstrip("/"),
             (self.settings.fallback_gateway_token or "").strip(),
             (self.settings.vlm_model or "").strip(),
-            (self.settings.opencode_model or "").strip(),
             self.settings.resolve_gemini_api_key(),
             (self.settings.gemini_model or "").strip(),
             (self.settings.gemini_stt_model or "").strip(),
@@ -273,7 +271,7 @@ class BackendsMixin:
             log.warning("Fallback gateway configuration invalid or blocked: %s", self._last_backend_error)
             return None
 
-    def _build_backend_client(self) -> GatewayClient | GeminiClient | OpenCodeClient | None:
+    def _build_backend_client(self) -> GatewayClient | GeminiClient | None:
         self._last_backend_error = ""
         self._using_fallback_backend = False
         self._fallback_reason = ""
@@ -286,20 +284,6 @@ class BackendsMixin:
                 self._using_fallback_backend = True
                 self._fallback_reason = reason or f"Primary {mode} backend unavailable"
             return fb
-
-        if mode == "opencode_cli":
-            try:
-                return OpenCodeClient(
-                    model=self.settings.opencode_model,
-                    egress_policy=policy,
-                    verify_executable=True,
-                )
-            except (GatewayError, EgressError) as exc:
-                self._last_backend_error = redact_secrets(
-                    str(exc), extra_secrets=_collect_runtime_secrets(self.settings)
-                )
-                log.warning("OpenCode CLI configuration invalid or blocked: %s", self._last_backend_error)
-                return _fallback(self._last_backend_error)
 
         if mode == "gemini":
             key = self.settings.resolve_gemini_api_key()
@@ -338,5 +322,5 @@ class BackendsMixin:
             self._last_backend_error = "Gateway not configured"
         return _fallback(self._last_backend_error)
 
-    def _try_build_gateway_client(self) -> GatewayClient | GeminiClient | OpenCodeClient | None:
+    def _try_build_gateway_client(self) -> GatewayClient | GeminiClient | None:
         return self._build_backend_client()

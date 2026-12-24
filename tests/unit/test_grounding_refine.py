@@ -408,10 +408,11 @@ async def test_refine_box_both_tight_and_wide_null_keeps_original() -> None:
 # ----------------------------------------- GeminiClient per-call overrides ---
 
 
-def test_thinking_config_override_only_applies_to_gemini3_and_up() -> None:
+def test_thinking_config_override_supports_gemini25_and_gemini3() -> None:
     assert _thinking_config_for_model("gemini-3.5-flash-lite") == {"thinkingLevel": "minimal"}
     assert _thinking_config_for_model("gemini-3.5-flash-lite", thinking_level="low") == {"thinkingLevel": "low"}
-    assert _thinking_config_for_model("gemini-2.5-flash", thinking_level="low") == {"thinkingBudget": 0}
+    assert _thinking_config_for_model("gemini-2.5-flash") == {"thinkingBudget": 0}
+    assert _thinking_config_for_model("gemini-2.5-flash", thinking_level="low") == {"thinkingBudget": 512}
     assert _thinking_config_for_model("gemini-2.0-flash", thinking_level="low") is None
 
 

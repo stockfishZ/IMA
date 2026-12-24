@@ -9,7 +9,6 @@ from ima.ui.settings_dialog import (
 from ima.ui.settings_presets import (
     BACKEND_MODE_OPTIONS,
     OPENAI_PROVIDER_PRESETS,
-    OPENCODE_FREE_VISION_MODELS,
     SECURITY_TIER_HINTS,
     SECURITY_TIER_OPTIONS,
     _NoWheelComboBox,
@@ -24,7 +23,6 @@ from ima.ui.tray_controller import TrayController
 __all__ = [
     "BACKEND_MODE_OPTIONS",
     "OPENAI_PROVIDER_PRESETS",
-    "OPENCODE_FREE_VISION_MODELS",
     "SECURITY_TIER_HINTS",
     "SECURITY_TIER_OPTIONS",
     "SettingsDialog",

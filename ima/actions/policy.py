@@ -80,11 +80,40 @@ _TERMINAL_PROCESSES = {
     "putty.exe",
     "hyper.exe",
     "tabby.exe",
-    "code.exe",
-    "cursor.exe",
     "python.exe",
 }
-_TERMINAL_TITLE_KEYWORDS = ("powershell", "command prompt", "cmd.exe", "terminal", "bash", "wsl")
+_IDE_PROCESSES = frozenset({"code.exe", "cursor.exe"})
+_BROWSER_PROCESSES = frozenset(
+    {
+        "chrome.exe",
+        "msedge.exe",
+        "firefox.exe",
+        "brave.exe",
+        "arc.exe",
+        "opera.exe",
+        "vivaldi.exe",
+    }
+)
+_TERMINAL_TITLE_KEYWORDS = (
+    "powershell",
+    "pwsh",
+    "command prompt",
+    "cmd.exe",
+    "terminal",
+    "bash",
+    "wsl",
+    "console",
+    "xterm",
+    "shell",
+)
+_TERMINAL_TITLE_RE = re.compile(
+    r"(?:powershell|pwsh|command\s+prompt|cmd\.exe|terminal|bash|wsl|console|xterm|\bshell\b)",
+    re.IGNORECASE,
+)
+_BROWSER_TERMINAL_TITLE_RE = re.compile(
+    r"(?:cloud\s+shell|codespaces|jupyter(?:lab)?\s+terminal|web\s+terminal|gitpod|xterm)",
+    re.IGNORECASE,
+)
 
 # Tier-3 patterns evaluated against normalized (de-obfuscated) command text.
 _TIER3_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -373,12 +402,23 @@ def _is_sensitive_file_path(path: Path) -> str | None:
     return None
 
 
+def _proc_name(window: WindowInfo | None) -> str:
+    if window is None:
+        return ""
+    return ntpath.basename((window.process_name or "").replace("/", "\\")).lower()
+
+
+def _title_indicates_terminal(title: str) -> bool:
+    return bool(title and _TERMINAL_TITLE_RE.search(title))
+
+
 def _is_terminal_window(window: WindowInfo) -> bool:
-    proc = ntpath.basename((window.process_name or "").replace("/", "\\")).lower()
+    proc = _proc_name(window)
     if proc in _TERMINAL_PROCESSES:
         return True
-    title = (window.title or "").lower()
-    return any(kw in title for kw in _TERMINAL_TITLE_KEYWORDS)
+    if proc in _BROWSER_PROCESSES:
+        return bool(_BROWSER_TERMINAL_TITLE_RE.search(window.title or ""))
+    return _title_indicates_terminal(window.title or "")
 
 
 ADMIN_CONSOLE_EXES = frozenset(
@@ -544,11 +584,40 @@ def _is_admin_console_exe(process_name: str | None) -> bool:
     return False
 
 
+def _is_risky_control_label(text: str) -> bool:
+    if not text:
+        return False
+    rs = rust_module()
+    fn = getattr(rs, "policy_is_risky_control_label", None) if rs is not None else None
+    if fn is not None:
+        return bool(fn(text))
+    return bool(_RISKY_CONTROL_RE.search(text))
+
+
+def _is_password_field_label(text: str) -> bool:
+    if not text:
+        return False
+    rs = rust_module()
+    fn = getattr(rs, "policy_is_password_field_label", None) if rs is not None else None
+    if fn is not None:
+        return bool(fn(text))
+    return bool(_PASSWORD_FIELD_RE.search(text))
+
+
 def _is_terminal_target(window: WindowInfo | None, target_title: str = "") -> bool:
-    if window is not None and _is_terminal_window(window):
+    proc = _proc_name(window)
+    if proc in _TERMINAL_PROCESSES:
         return True
-    low = (target_title or "").lower()
-    return any(kw in low for kw in _TERMINAL_TITLE_KEYWORDS)
+    win_title = window.title if window is not None else ""
+    if proc in _BROWSER_PROCESSES:
+        if _BROWSER_TERMINAL_TITLE_RE.search(win_title or ""):
+            return True
+        if target_title and target_title != win_title and _title_indicates_terminal(target_title):
+            return True
+        return False
+    if _title_indicates_terminal(win_title or ""):
+        return True
+    return _title_indicates_terminal(target_title or "")
 
 
 def _normalize_hotkey(raw: Any) -> str:
@@ -560,6 +629,10 @@ def _normalize_hotkey(raw: Any) -> str:
         return ""
     if not parts:
         return ""
+    rs = rust_module()
+    fn = getattr(rs, "policy_normalize_hotkey_parts", None) if rs is not None else None
+    if fn is not None:
+        return str(fn(parts))
     mods: set[str] = set()
     keys: list[str] = []
     for part in parts:
@@ -615,10 +688,17 @@ class ActionPolicy:
             if not added:
                 break
 
+        rs = rust_module()
+        match_tier3 = getattr(rs, "policy_match_tier3", None) if rs is not None else None
         for variant in variants:
-            for label, pattern in _TIER3_PATTERNS:
-                if pattern.search(variant):
+            if match_tier3 is not None:
+                label = match_tier3(variant)
+                if label:
                     return f"Tier-3 hard block ({label})"
+            else:
+                for label, pattern in _TIER3_PATTERNS:
+                    if pattern.search(variant):
+                        return f"Tier-3 hard block ({label})"
             del_reason = _check_recursive_delete(variant, working_dir, self._settings.allowed_project_roots)
             if del_reason:
                 return f"Tier-3 hard block ({del_reason})"
@@ -891,7 +971,9 @@ class ActionPolicy:
                     requires_approval=False,
                     reason=privacy_reason or "Target window is privacy-blocked",
                 )
-            if _is_terminal_window(proposal.target_window):
+            paste_proc = _proc_name(proposal.target_window)
+            is_ide_paste = paste_proc in _IDE_PROCESSES
+            if _is_terminal_window(proposal.target_window) or is_ide_paste or _title_indicates_terminal(proposal.target_window.title or ""):
                 tier3_reason = self._check_shell_tier3(proposal.payload, proposal.working_dir)
                 if tier3_reason:
                     return PolicyDecision(
@@ -900,6 +982,13 @@ class ActionPolicy:
                         requires_approval=False,
                         reason=f"Terminal paste blocked: {tier3_reason}",
                     )
+            if is_ide_paste:
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=True,
+                    reason="Paste into IDE awaiting user approval (may target integrated terminal)",
+                )
             if self._security_tier == "turbo":
                 if _is_admin_console_exe(proposal.target_window.process_name):
                     return PolicyDecision(
@@ -1114,7 +1203,7 @@ class ActionPolicy:
             bool(data.get("is_password"))
             or "password" in element_role.lower()
             or any(
-                text and _PASSWORD_FIELD_RE.search(text)
+                text and _is_password_field_label(text)
                 for text in (element_name, field_label)
             )
             or any(
@@ -1130,7 +1219,8 @@ class ActionPolicy:
             )
 
         is_terminal = _is_terminal_target(target_window, target_title)
-        if is_terminal and action in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE):
+        is_ide = _proc_name(target_window) in _IDE_PROCESSES
+        if (is_terminal or is_ide) and action in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE):
             if "text" in data:
                 raw_text = str(data.get("text") or "")
             elif data:
@@ -1155,9 +1245,16 @@ class ActionPolicy:
             )
 
         if action in (ActionType.TYPE_TEXT, ActionType.UI_SET_VALUE):
+            if is_ide:
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=True,
+                    reason="Text entry inside IDE awaiting user approval (may target integrated terminal)",
+                )
             if self._security_tier == "turbo":
                 candidates = (element_name, field_label, proposal_label)
-                if not any(text and _RISKY_CONTROL_RE.search(text) for text in candidates):
+                if not any(text and _is_risky_control_label(text) for text in candidates):
                     return PolicyDecision(
                         allowed=True,
                         tier=PermissionTier.LOW_IMPACT,
@@ -1185,7 +1282,7 @@ class ActionPolicy:
                 combo in _TURBO_SAFE_EDIT_KEYS or combo in _TURBO_SAFE_DESKTOP_KEYS
             ):
                 candidates = (element_name, field_label, proposal_label)
-                if any(text and _RISKY_CONTROL_RE.search(text) for text in candidates):
+                if any(text and _is_risky_control_label(text) for text in candidates):
                     return PolicyDecision(
                         allowed=True,
                         tier=PermissionTier.STATE_CHANGING,
@@ -1211,7 +1308,7 @@ class ActionPolicy:
             candidates = (element_name, field_label, proposal_label)
             if not data and proposal.payload:
                 candidates = (*candidates, proposal.payload)
-            if any(text and _RISKY_CONTROL_RE.search(text) for text in candidates):
+            if any(text and _is_risky_control_label(text) for text in candidates):
                 return PolicyDecision(
                     allowed=True,
                     tier=PermissionTier.STATE_CHANGING,

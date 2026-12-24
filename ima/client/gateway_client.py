@@ -458,7 +458,11 @@ class GatewayClient:
             body["max_tokens"] = max_tokens
         if temperature is not None:
             body["temperature"] = temperature
-        eff_freq_penalty = 0.3 if (frequency_penalty is None and self._api_mode == "colab") else frequency_penalty
+        eff_freq_penalty = (
+            0.3
+            if (frequency_penalty is None and self._api_mode == "colab" and not tools)
+            else frequency_penalty
+        )
         if eff_freq_penalty is not None:
             body["frequency_penalty"] = eff_freq_penalty
 
