@@ -545,6 +545,7 @@ class TurnLoopMixin:
         recent_gui_clicks: list[tuple[str, int, int, int]] = []
         not_found_counts: dict[str, int] = {}
         work_notice_shown = False
+        clipboard_read_in_turn = False
         completed_with_reply = False
         empty_reply = False
         hit_step_cap = False
@@ -638,7 +639,7 @@ class TurnLoopMixin:
 
         def _emit_speech(chunks: list[str]) -> None:
             nonlocal speech_stream, streamed_any_speech
-            if not chunks or not self.tts.enabled or is_work_mode:
+            if not chunks or not self.tts.enabled or is_work_mode or clipboard_read_in_turn:
                 return
             if speech_stream is None:
                 if clock.tts_start_t is None:
@@ -920,9 +921,15 @@ class TurnLoopMixin:
                         ActionType.READ_FILE,
                         ActionType.LIST_DIRECTORY,
                         ActionType.SEARCH_FILES,
+                        ActionType.GREP_FILES,
+                        ActionType.LIST_WINDOWS,
+                        ActionType.READ_CLIPBOARD,
+                        ActionType.WAIT,
                     ):
                         decision = self.policy.evaluate(prop)
                         if decision.allowed and not decision.requires_approval:
+                            if prop.action_type == ActionType.READ_CLIPBOARD:
+                                clipboard_read_in_turn = True
                             has_read = True
                             io_labels.append(f"{prop.label}…")
                             planned.append((idx, "read", raw_ev, prop, decision))
@@ -1994,7 +2001,12 @@ class TurnLoopMixin:
         elif completed_with_reply:
             self._last_task_ledger = None
 
-        spoken_text = "" if is_work_mode else filter_for_speech(full_text)
+        if is_work_mode:
+            spoken_text = ""
+        elif clipboard_read_in_turn:
+            spoken_text = "I checked your clipboard."
+        else:
+            spoken_text = filter_for_speech(full_text)
         snippet = _extract_snippet(full_text, proposal)
         visual_entities = self.compressor.extract_entities(full_text)
         visual_summary = self.compressor.summarize(full_text) if capture is not None else None
@@ -2093,7 +2105,12 @@ class TurnLoopMixin:
             _emit_speech(speech_chunker.finish())
         if speech_stream is not None:
             speech_stream.finish()
-        elif self.tts.enabled and spoken_text and not streamed_any_speech:
+        elif (
+            self.tts.enabled
+            and spoken_text
+            and not streamed_any_speech
+            and not clipboard_read_in_turn
+        ):
             if clock.tts_start_t is None:
                 clock.mark_tts_start()
             tts_gen = self._begin_tts_gen()

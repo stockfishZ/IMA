@@ -541,6 +541,7 @@ _GUI_ACTIONS = frozenset(
         ActionType.PRESS_KEY,
         ActionType.UI_PRESS,
         ActionType.UI_SET_VALUE,
+        ActionType.FOCUS_WINDOW,
     }
 )
 
@@ -715,7 +716,7 @@ class ActionPolicy:
 
         action = proposal.action_type
 
-        if action in (ActionType.READ_FILE, ActionType.LIST_DIRECTORY, ActionType.SEARCH_FILES):
+        if action == ActionType.LIST_WINDOWS:
             if self._privacy.manual_shield:
                 return PolicyDecision(
                     allowed=False,
@@ -723,7 +724,54 @@ class ActionPolicy:
                     requires_approval=False,
                     reason="Privacy Shield is enabled",
                 )
-            raw_target = proposal.working_dir if action == ActionType.SEARCH_FILES else proposal.payload
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.READ_ONLY,
+                requires_approval=False,
+                reason="Read-only visible window list",
+            )
+
+        if action == ActionType.WAIT:
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.LOW_IMPACT,
+                requires_approval=False,
+                reason="Short bounded wait",
+            )
+
+        if action == ActionType.READ_CLIPBOARD:
+            if self._privacy.manual_shield:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason="Privacy Shield is enabled",
+                )
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.READ_ONLY,
+                requires_approval=False,
+                reason="Read-only clipboard read",
+            )
+
+        if action in (
+            ActionType.READ_FILE,
+            ActionType.LIST_DIRECTORY,
+            ActionType.SEARCH_FILES,
+            ActionType.GREP_FILES,
+        ):
+            if self._privacy.manual_shield:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason="Privacy Shield is enabled",
+                )
+            raw_target = (
+                proposal.working_dir
+                if action in (ActionType.SEARCH_FILES, ActionType.GREP_FILES)
+                else proposal.payload
+            )
             resolved = _normalize_win_path(raw_target or "")
             if resolved is None:
                 return PolicyDecision(
@@ -758,14 +806,14 @@ class ActionPolicy:
                 reason="Bounded read-only workspace inspection",
             )
 
-        if action == ActionType.WRITE_FILE:
+        if action in (ActionType.WRITE_FILE, ActionType.PATCH_FILE):
             resolved = _normalize_win_path(proposal.working_dir or "")
             if resolved is None:
                 return PolicyDecision(
                     allowed=False,
                     tier=PermissionTier.STATE_CHANGING,
                     requires_approval=False,
-                    reason="write_file requires an explicit absolute or valid file path",
+                    reason=f"{action.value} requires an explicit absolute or valid file path",
                 )
             sens = _is_sensitive_file_path(resolved)
             if sens:
@@ -1179,6 +1227,8 @@ class ActionPolicy:
                 )
 
         proc_override = str(data.get("process_name") or data.get("target_process") or "")
+        if action == ActionType.FOCUS_WINDOW and not proc_override:
+            proc_override = str(data.get("target") or "")
         if _is_admin_console_exe(proc_override):
             return PolicyDecision(
                 allowed=False,
@@ -1216,6 +1266,34 @@ class ActionPolicy:
                 tier=PermissionTier.HARD_BLOCKED,
                 requires_approval=False,
                 reason="Tier-3 hard block (password or secret input target)",
+            )
+
+        if action == ActionType.FOCUS_WINDOW:
+            raw_focus = str(data.get("target") or data.get("target_title") or "").strip()
+            base_focus = ntpath.basename(raw_focus.replace("/", "\\")).lower()
+            stem_focus = base_focus[:-4] if base_focus.endswith(".exe") else base_focus
+            focus_is_terminal = (
+                _title_indicates_terminal(raw_focus)
+                or base_focus in _TERMINAL_PROCESSES
+                or f"{stem_focus}.exe" in _TERMINAL_PROCESSES
+            )
+            if focus_is_terminal:
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=True,
+                    reason="Focus terminal window awaiting user approval",
+                )
+            focus_auto = self._security_tier != "strict" and self._agent_tier1_auto
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.LOW_IMPACT,
+                requires_approval=not focus_auto,
+                reason=(
+                    "Auto-approved Tier-1 focus window"
+                    if focus_auto
+                    else "Focus window awaiting user approval"
+                ),
             )
 
         is_terminal = _is_terminal_target(target_window, target_title)

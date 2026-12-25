@@ -296,6 +296,106 @@ def test_instant_matches_flow_through_action_policy_and_executor(workspace: Path
     assert blocked_env_dec.tier == PermissionTier.HARD_BLOCKED
 
 
+def test_phase3_instant_matchers_and_proposals(workspace: Path):
+    import json
+
+    matcher = InstantCommandMatcher(default_root=workspace)
+
+    for phrase in ("list windows", "show windows", "what windows are open", "what windows are open?"):
+        m = matcher.match(phrase)
+        assert m is not None, phrase
+        assert m.action_type == ActionType.LIST_WINDOWS
+        assert m.args == {}
+        prop = m.to_proposal()
+        assert prop.action_type == ActionType.LIST_WINDOWS
+        assert prop.payload == ""
+        assert prop.tier == PermissionTier.READ_ONLY
+
+    for phrase, expected in (
+        ("switch to notepad", "notepad"),
+        ("focus notepad", "notepad"),
+        ("go to window notepad", "notepad"),
+        ("switch to the notepad", "notepad"),
+    ):
+        m = matcher.match(phrase)
+        assert m is not None, phrase
+        assert m.action_type == ActionType.FOCUS_WINDOW
+        assert m.args == {"target": expected}
+        prop = m.to_proposal()
+        assert prop.action_type == ActionType.FOCUS_WINDOW
+        assert json.loads(prop.payload) == {"target": expected}
+        assert prop.tier == PermissionTier.LOW_IMPACT
+
+    for phrase in (
+        "read clipboard",
+        "what's in my clipboard",
+        "what is in my clipboard",
+        "show clipboard",
+    ):
+        m = matcher.match(phrase)
+        assert m is not None, phrase
+        assert m.action_type == ActionType.READ_CLIPBOARD
+        assert m.args == {}
+        prop = m.to_proposal()
+        assert prop.action_type == ActionType.READ_CLIPBOARD
+        assert prop.payload == ""
+        assert prop.tier == PermissionTier.READ_ONLY
+
+    for phrase, seconds in (
+        ("wait 2 seconds", 2.0),
+        ("pause 0.5 seconds", 0.5),
+        ("wait 10 seconds", 10.0),
+        ("wait 0.1 seconds", 0.1),
+    ):
+        m = matcher.match(phrase)
+        assert m is not None, phrase
+        assert m.action_type == ActionType.WAIT
+        assert m.args == {"seconds": seconds}
+        prop = m.to_proposal()
+        assert prop.action_type == ActionType.WAIT
+        assert json.loads(prop.payload) == {"seconds": seconds}
+        assert prop.tier == PermissionTier.READ_ONLY
+
+    m_grep = matcher.match("grep TODO in ima")
+    assert m_grep is not None
+    assert m_grep.action_type == ActionType.GREP_FILES
+    assert m_grep.args["pattern"] == "TODO"
+    assert Path(m_grep.args["root_dir"]) == (workspace / "ima")
+    prop = m_grep.to_proposal()
+    assert prop.action_type == ActionType.GREP_FILES
+    assert prop.working_dir == str(workspace / "ima")
+    assert json.loads(prop.payload) == {"pattern": "TODO"}
+    assert prop.tier == PermissionTier.READ_ONLY
+
+    m_quoted = matcher.match('grep "hello world" in ima')
+    assert m_quoted is not None
+    assert m_quoted.action_type == ActionType.GREP_FILES
+    assert m_quoted.args["pattern"] == "hello world"
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "switch to dark mode and save",
+        "focus notepad and type hello",
+        "focus on my code",
+        "wait 99 seconds",
+        "wait 0 seconds",
+        "wait 10.5 seconds",
+        "wait 2 minutes",
+        "grep foo",
+        "grep foo in my code",
+        "list windows and close them",
+        "show windows on screen",
+        "what's in my clipboard and copy it",
+        "what is in the clipboard store",
+    ],
+)
+def test_phase3_ambiguous_utterances_fall_through_to_vlm(workspace: Path, utterance: str):
+    matcher = InstantCommandMatcher(default_root=workspace)
+    assert matcher.match(utterance) is None
+
+
 def test_instant_match_latency_is_sub_millisecond(workspace: Path):
     matcher = InstantCommandMatcher(default_root=workspace)
     samples = [

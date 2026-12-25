@@ -197,8 +197,11 @@ mod platform {
 
     const CLSID_CUIAUTOMATION: GUID = GUID::from_u128(0xFF48DBA4_60EF_4201_AA87_54103EEF594E);
     const IID_IUI_AUTOMATION: GUID = GUID::from_u128(0x30CBE57D_D9D0_452A_AB13_7AC5AC4825EE);
+    // Verified against Windows SDK 10.0.26100.0 um/UIAutomationClient.h.
+    const IID_IUI_AUTOMATION2: GUID = GUID::from_u128(0x34723AFF_0C9D_49D0_9896_7AB52DF8CD8A);
 
     // Verified against Windows SDK UIAutomationClient.h (0..2 = IUnknown).
+    const VT_QUERY_INTERFACE: usize = 0;
     const VT_RELEASE: usize = 2;
     const VT_UIA_ELEMENT_FROM_HANDLE: usize = 6;
     const VT_UIA_CREATE_CACHE_REQUEST: usize = 20;
@@ -214,6 +217,7 @@ mod platform {
     const VT_ARR_GET_ELEMENT: usize = 4;
     const VT_CACHE_ADD_PROPERTY: usize = 3;
     const VT_CACHE_PUT_ELEMENT_MODE: usize = 11;
+    const VT_UIA2_PUT_TRANSACTION_TIMEOUT: usize = 63;
 
     const UIA_BOUNDING_RECTANGLE_PROPERTY_ID: i32 = 30001;
     const UIA_CONTROL_TYPE_PROPERTY_ID: i32 = 30003;
@@ -505,6 +509,23 @@ mod platform {
             return Err(format!("uia_init_failed: 0x{:08X}", hr as u32));
         }
         let uia = ComGuard(uia_raw);
+        // Best-effort per-client transaction timeout (1200 ms); ignore if IUIAutomation2 is absent.
+        unsafe {
+            let mut uia2_raw: ComPtr = std::ptr::null_mut();
+            let query_interface: unsafe extern "system" fn(
+                ComPtr,
+                *const GUID,
+                *mut ComPtr,
+            ) -> Hr = call(uia.0, VT_QUERY_INTERFACE);
+            if query_interface(uia.0, &IID_IUI_AUTOMATION2, &mut uia2_raw) == 0
+                && !uia2_raw.is_null()
+            {
+                let uia2 = ComGuard(uia2_raw);
+                let put_transaction_timeout: unsafe extern "system" fn(ComPtr, u32) -> Hr =
+                    call(uia2.0, VT_UIA2_PUT_TRANSACTION_TIMEOUT);
+                let _ = put_transaction_timeout(uia2.0, 1200);
+            }
+        }
         if deadline_exceeded(Instant::now(), deadline) {
             return Ok(Vec::new());
         }

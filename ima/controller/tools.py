@@ -241,4 +241,48 @@ IMA_TOOLS: list[dict[str, Any]] = [
         _target_props(prefix={"value": {"type": "string"}}, uia_meta=True),
         ["value"],
     ),
+    _tool(
+        ActionType.LIST_WINDOWS,
+        "List visible windows.",
+        {"max_windows": {"type": "integer"}},
+    ),
+    _tool(
+        ActionType.FOCUS_WINDOW,
+        "Focus window by hwnd/title/process.",
+        {"target": {"type": "string"}},
+        ["target"],
+    ),
+    _tool(
+        ActionType.READ_CLIPBOARD,
+        "Read clipboard text.",
+        {},
+    ),
+    _tool(
+        ActionType.WAIT,
+        "Wait 0.1-10 s.",
+        {"seconds": {"type": "number", "minimum": 0.1, "maximum": 10.0}},
+        ["seconds"],
+    ),
+    _tool(
+        ActionType.PATCH_FILE,
+        "Replace exact text in file.",
+        {
+            "path": {"type": "string"},
+            "old_text": {"type": "string"},
+            "new_text": {"type": "string"},
+            "replace_all": {"type": "boolean"},
+        },
+        ["path", "old_text", "new_text"],
+    ),
+    _tool(
+        ActionType.GREP_FILES,
+        "Regex search file contents.",
+        {
+            "root_dir": {"type": "string"},
+            "pattern": {"type": "string"},
+            "glob": {"type": "string"},
+            "case_sensitive": {"type": "boolean"},
+        },
+        ["root_dir", "pattern"],
+    ),
 ]

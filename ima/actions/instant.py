@@ -9,6 +9,11 @@ Matches obvious desktop and workspace utterances locally:
 - ``list <path>``          -> ``ActionType.LIST_DIRECTORY``
 - ``read <file>``          -> ``ActionType.READ_FILE``
 - ``find/search <pat>``    -> ``ActionType.SEARCH_FILES``
+- ``list/show windows``     -> ``ActionType.LIST_WINDOWS``
+- ``switch to/focus <win>`` -> ``ActionType.FOCUS_WINDOW``
+- ``read/show clipboard``   -> ``ActionType.READ_CLIPBOARD``
+- ``wait <N> seconds``      -> ``ActionType.WAIT``
+- ``grep <pat> in <dir>``   -> ``ActionType.GREP_FILES``
 - ``again`` / repeat       -> repeats the last instant match within 15 s
 
 Every returned ``InstantMatch`` converts to an ``ActionProposal`` that MUST still
@@ -19,6 +24,7 @@ or conversational utterances return ``None`` so they fall through to the VLM.
 
 from __future__ import annotations
 
+import json
 import re
 import time
 import uuid
@@ -237,6 +243,26 @@ _COPY_TO_CLIP_RE = re.compile(
     re.IGNORECASE,
 )
 _COPY_RE = re.compile(r"^copy\s+(.+)$", re.IGNORECASE)
+_LIST_WINDOWS_RE = re.compile(
+    r"^(?:(?:list|show)(?:\s+(?:the|all|my|open))*\s+windows|what\s+windows\s+are\s+open)\??$",
+    re.IGNORECASE,
+)
+_FOCUS_WINDOW_RE = re.compile(
+    r"^(?:switch\s+to|focus|go\s+to\s+window)\s+(.+)$",
+    re.IGNORECASE,
+)
+_READ_CLIPBOARD_RE = re.compile(
+    r"^(?:read(?:\s+(?:the|my))?\s+clipboard"
+    r"|(?:show|show\s+me)(?:\s+(?:the|my))?\s+clipboard"
+    r"|what(?:'s|\s+is)\s+(?:in|on)\s+(?:my|the)\s+clipboard)\??$",
+    re.IGNORECASE,
+)
+_WAIT_RE = re.compile(
+    r"^(?:wait|pause)(?:\s+for)?\s+(\d+(?:\.\d+)?)\s*seconds?\??$",
+    re.IGNORECASE,
+)
+_GREP_RE = re.compile(r"^grep\s+(.+?)\s+in\s+(.+?)\??$", re.IGNORECASE)
+MAX_GREP_PATTERN_CHARS = 120
 _OPEN_CMD_RE = re.compile(
     r"^(?:(?P<verb>open|launch|start)(?:\s+up)?|(?P<phrasal>pull\s+up|bring\s+up))\s+(?P<rest>.+)$",
     re.IGNORECASE,
@@ -565,6 +591,54 @@ class InstantMatch:
                 target_window=target_window,
                 requires_approval=True,
             )
+        if self.action_type == ActionType.LIST_WINDOWS:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.LIST_WINDOWS,
+                tier=PermissionTier.READ_ONLY,
+                payload="",
+                label=self.summary,
+                requires_approval=False,
+            )
+        if self.action_type == ActionType.READ_CLIPBOARD:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.READ_CLIPBOARD,
+                tier=PermissionTier.READ_ONLY,
+                payload="",
+                label=self.summary,
+                requires_approval=False,
+            )
+        if self.action_type == ActionType.FOCUS_WINDOW:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.FOCUS_WINDOW,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"target": str(self.args.get("target") or "")}),
+                label=self.summary,
+                target_window=target_window,
+                requires_approval=True,
+            )
+        if self.action_type == ActionType.WAIT:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.WAIT,
+                tier=PermissionTier.READ_ONLY,
+                payload=json.dumps({"seconds": self.args.get("seconds")}),
+                label=self.summary,
+                requires_approval=False,
+            )
+        if self.action_type == ActionType.GREP_FILES:
+            root_dir = self.args.get("root_dir")
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.GREP_FILES,
+                tier=PermissionTier.READ_ONLY,
+                payload=json.dumps({"pattern": str(self.args.get("pattern") or "")}),
+                label=self.summary,
+                working_dir=str(root_dir) if root_dir is not None else None,
+                requires_approval=False,
+            )
         raise ValueError(f"Unsupported instant action type: {self.action_type!r}")
 
 
@@ -631,7 +705,36 @@ class InstantCommandMatcher:
             matched = self._match_copy(m_copy.group(1).strip(), explicit_clipboard=False)
             return self._remember(matched) if matched is not None else None
 
-        # 4. list <path>
+        # 4. Phase-3 read-only / window / wait fast paths (must precede list/read).
+        if _LIST_WINDOWS_RE.match(cleaned):
+            return self._remember(
+                InstantMatch(
+                    action_type=ActionType.LIST_WINDOWS,
+                    args={},
+                    summary="List open windows",
+                    spoken_ack="Listing windows.",
+                )
+            )
+        if _READ_CLIPBOARD_RE.match(cleaned):
+            return self._remember(
+                InstantMatch(
+                    action_type=ActionType.READ_CLIPBOARD,
+                    args={},
+                    summary="Read clipboard",
+                    spoken_ack="Reading clipboard.",
+                )
+            )
+        if m_focus := _FOCUS_WINDOW_RE.match(cleaned):
+            matched = self._match_focus(m_focus.group(1).strip())
+            return self._remember(matched) if matched is not None else None
+        if m_wait := _WAIT_RE.match(cleaned):
+            matched = self._match_wait(m_wait.group(1))
+            return self._remember(matched) if matched is not None else None
+        if m_grep := _GREP_RE.match(cleaned):
+            matched = self._match_grep(m_grep.group(1).strip(), m_grep.group(2).strip())
+            return self._remember(matched) if matched is not None else None
+
+        # 5. list <path>
         if m_list := _LIST_RE.match(cleaned):
             matched = self._match_list(m_list.group(1).strip())
             return self._remember(matched) if matched is not None else None
@@ -824,5 +927,70 @@ class InstantCommandMatcher:
             action_type=ActionType.SEARCH_FILES,
             args={"root_dir": root_dir, "pattern": pattern},
             summary=f"Search {pattern}",
+            spoken_ack=f"Searching for {pattern}.",
+        )
+
+    def _match_focus(self, rest: str) -> InstantMatch | None:
+        if not rest:
+            return None
+        quoted = _unquote(rest)
+        target = quoted if quoted is not None else rest
+        if quoted is None:
+            if _TASKY_RE.search(target) or _OPEN_TASKY_RE.search(target):
+                return None
+            target = re.sub(r"^(?:the|my)\s+", "", target, flags=re.IGNORECASE).strip()
+            if not target or _ARTICLE_RE.match(target):
+                return None
+        target = target.rstrip(" .!?").strip()
+        if not target or len(target) > MAX_OPEN_APP_CHARS or target.lower() in _VAGUE_NOUNS:
+            return None
+        return InstantMatch(
+            action_type=ActionType.FOCUS_WINDOW,
+            args={"target": target},
+            summary=f"Focus {target}",
+            spoken_ack=f"Focusing {target}.",
+        )
+
+    def _match_wait(self, raw_seconds: str) -> InstantMatch | None:
+        try:
+            seconds = float(raw_seconds)
+        except ValueError:
+            return None
+        if not (0.1 <= seconds <= 10.0):
+            return None
+        secs_text = f"{seconds:g}"
+        return InstantMatch(
+            action_type=ActionType.WAIT,
+            args={"seconds": seconds},
+            summary=f"Wait {secs_text}s",
+            spoken_ack=f"Waiting {secs_text} seconds.",
+        )
+
+    def _match_grep(self, pattern_raw: str, dir_raw: str) -> InstantMatch | None:
+        clean_dir = _strip_quotes(dir_raw)
+        explicit_dir = _looks_like_path(dir_raw, allow_bare_dir=False)
+        bare_subdir = (
+            self._default_root is not None
+            and _looks_like_path(dir_raw, allow_bare_dir=True)
+            and (self._default_root / clean_dir).is_dir()
+        )
+        if not (explicit_dir or bare_subdir):
+            return None
+        quoted = _unquote(pattern_raw)
+        if quoted is not None:
+            pattern = quoted.strip()
+        else:
+            pattern = pattern_raw.strip()
+            if not pattern or pattern.lower() in _VAGUE_NOUNS:
+                return None
+            if _ARTICLE_RE.match(pattern) or _TASKY_RE.search(pattern):
+                return None
+        if not pattern or len(pattern) > MAX_GREP_PATTERN_CHARS:
+            return None
+        root_dir = _resolve_path_str(dir_raw, self._default_root)
+        return InstantMatch(
+            action_type=ActionType.GREP_FILES,
+            args={"root_dir": root_dir, "pattern": pattern},
+            summary=f"Grep {pattern}",
             spoken_ack=f"Searching for {pattern}.",
         )

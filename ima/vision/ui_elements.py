@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import sys
+import threading
 import time
 import unicodedata
 import uuid
@@ -24,6 +25,11 @@ _CHROMIUM_PROCESS_STEMS = frozenset(
     {"chrome", "msedge", "code", "cursor", "spotify", "discord", "electron", "brave", "arc"}
 )
 _nudge_last: dict[int, float] = {}
+_UIA_SLOW_THRESHOLD_S = 1.2
+_UIA_SLOW_BACKOFF_S = 60.0
+_UIA_SLOW_MAX_ENTRIES = 256
+_uia_slow_until: dict[int, float] = {}
+_uia_slow_lock = threading.Lock()
 
 _UIA_ROLE_NAMES: dict[int, str] = {
     50000: "Button",
@@ -460,6 +466,36 @@ def _create_uia_client() -> ctypes.c_void_p | None:
     return uia
 
 
+def probe_element_at_point(x: int, y: int, hwnd: int = 0) -> tuple[str, str, bool] | None:
+    """Probe the UIA element at screen point -> (role, name, is_password); never exposes password text."""
+    if sys.platform != "win32":
+        return None
+    import ctypes.wintypes as wt
+
+    try:
+        with _com_apartment():
+            oleaut32 = ctypes.windll.oleaut32
+            uia = _create_uia_client()
+            if uia is None:
+                return None
+            el = ctypes.c_void_p()
+            try:
+                vt = _vtable(uia)
+                elem_from_point = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, wt.POINT, ctypes.POINTER(ctypes.c_void_p)
+                )(vt[_VT_UIA_ELEMENT_FROM_POINT])
+                if elem_from_point(uia, wt.POINT(int(x), int(y)), ctypes.byref(el)) != 0 or not el.value:
+                    return None
+                is_pw, ct_val, name, _rect = _read_element_props(el, oleaut32)
+                role = _UIA_ROLE_NAMES.get(ct_val, "Control")
+                return (role, "" if is_pw else sanitize_element_name(name), bool(is_pw))
+            finally:
+                _release_com(el)
+                _release_com(uia)
+    except Exception:
+        return None
+
+
 def _read_element_props(
     item: ctypes.c_void_p,
     oleaut32,
@@ -482,7 +518,11 @@ def _read_element_props(
     )
 
     pw = ctypes.c_int()
-    is_password = get_pw(item, ctypes.byref(pw)) == 0 and pw.value != 0
+    try:
+        pw_hr = get_pw(item, ctypes.byref(pw))
+    except Exception:
+        pw_hr = -1
+    is_password = pw_hr != 0 or pw.value != 0
     if is_password:
         # Still read rect for diagnostics, never read name/value on password fields.
         rc_pw = wt.RECT()
@@ -1090,7 +1130,11 @@ def _extract_uia_elements(
                 get_rect = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wt.RECT))(ivt[43])
 
                 pw = ctypes.c_int()
-                if get_pw(item, ctypes.byref(pw)) == 0 and pw.value != 0:
+                try:
+                    pw_hr = get_pw(item, ctypes.byref(pw))
+                except Exception:
+                    pw_hr = -1
+                if pw_hr != 0 or pw.value != 0:
                     continue
 
                 off = ctypes.c_int()
@@ -1294,6 +1338,27 @@ def _maybe_nudge_accessibility(hwnd: int) -> None:
     _nudge_last[hwnd] = now if ok else now - (_NUDGE_COOLDOWN_S - _NUDGE_RETRY_S)
 
 
+def _uia_is_backed_off(hwnd: int, now: float) -> bool:
+    with _uia_slow_lock:
+        until = _uia_slow_until.get(hwnd)
+        if until is None:
+            return False
+        if now >= until:
+            _uia_slow_until.pop(hwnd, None)
+            return False
+        return True
+
+
+def _mark_uia_slow(hwnd: int, now: float) -> None:
+    with _uia_slow_lock:
+        for key in [k for k, ts in _uia_slow_until.items() if now >= ts]:
+            _uia_slow_until.pop(key, None)
+        if hwnd not in _uia_slow_until and len(_uia_slow_until) >= _UIA_SLOW_MAX_ENTRIES:
+            oldest = min(_uia_slow_until, key=lambda key: _uia_slow_until[key])
+            _uia_slow_until.pop(oldest, None)
+        _uia_slow_until[hwnd] = now + _UIA_SLOW_BACKOFF_S
+
+
 def extract_ui_elements(
     hwnd: int,
     *,
@@ -1307,16 +1372,23 @@ def extract_ui_elements(
         return UIElementTable()
 
     hwnd_int = int(hwnd)
-    _maybe_nudge_accessibility(hwnd_int)
-    rust_table = _try_extract_ui_snapshot(
-        hwnd_int,
-        window_rect=window_rect,
-        max_elements=max_elements,
-        timeout_ms=timeout_ms,
-        include_static_text=include_static_text,
-    )
-    if rust_table is not None:
-        return rust_table
+    uia_backed_off = _uia_is_backed_off(hwnd_int, time.monotonic())
+    if not uia_backed_off:
+        _maybe_nudge_accessibility(hwnd_int)
+        started = time.monotonic()
+        rust_table = _try_extract_ui_snapshot(
+            hwnd_int,
+            window_rect=window_rect,
+            max_elements=max_elements,
+            timeout_ms=timeout_ms,
+            include_static_text=include_static_text,
+        )
+        finished = time.monotonic()
+        if finished - started >= _UIA_SLOW_THRESHOLD_S:
+            _mark_uia_slow(hwnd_int, finished)
+            uia_backed_off = True
+        if rust_table is not None:
+            return rust_table
 
     deadline = time.monotonic() + max(0.01, float(timeout_ms) / 1000.0)
     raw_items: list[tuple[str, str, tuple[int, int, int, int]]] = []
@@ -1329,10 +1401,14 @@ def extract_ui_elements(
             co_inited = True
 
         _extract_msaa_elements(int(hwnd), deadline, raw_items)
-        if time.monotonic() < deadline and len(raw_items) < max_elements:
+        if not uia_backed_off and time.monotonic() < deadline and len(raw_items) < max_elements:
+            started = time.monotonic()
             _extract_uia_elements(
                 int(hwnd), deadline, raw_items, include_static_text=include_static_text
             )
+            finished = time.monotonic()
+            if finished - started >= _UIA_SLOW_THRESHOLD_S:
+                _mark_uia_slow(hwnd_int, finished)
     except Exception:
         return build_element_table(raw_items, window_rect=window_rect, max_elements=max_elements)
     finally:
@@ -1355,6 +1431,7 @@ __all__ = [
     "UiaActionResult",
     "build_element_table",
     "extract_ui_elements",
+    "probe_element_at_point",
     "sanitize_element_name",
     "uia_press_element",
     "uia_set_value",

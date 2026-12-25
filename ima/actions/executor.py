@@ -26,12 +26,30 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ima.actions.audit import AuditLogger
-from ima.actions.policy import ActionPolicy, _GUI_ACTIONS, _is_sensitive_file_path, _is_terminal_window
+from ima.actions.desktop_tools import (
+    focus_window_by_target,
+    format_click_echo,
+    grep_files_bounded,
+    list_windows_text,
+    patch_file_exact,
+    read_clipboard_text,
+    wait_seconds,
+)
+from ima.actions.policy import (
+    ActionPolicy,
+    _GUI_ACTIONS,
+    _is_admin_console_exe,
+    _is_sensitive_file_path,
+    _is_terminal_window,
+)
+from ima.actions.shell_session import PersistentPowerShellSession
 from ima.models import ActionProposal, ActionResult, ActionType, PermissionTier, WindowInfo
+from ima.security.redact import redact_secrets
 from ima.vision.capture import window_info_from_hwnd
 
 DEFAULT_SHELL_TIMEOUT_SECONDS = 15
 DEFAULT_SHELL_OUTPUT_CAP_BYTES = 8 * 1024
+_ORIGINAL_POPEN = subprocess.Popen
 DEFAULT_FILE_READ_CAP_BYTES = 16 * 1024
 _MAX_DIR_ENTRIES = 120
 _MAX_SEARCH_HITS = 60
@@ -337,6 +355,61 @@ def _parse_action_json(payload: str) -> dict[str, Any]:
         if isinstance(parsed, dict):
             return parsed
     return {}
+
+
+class _AnySetEvent:
+    """Minimal event union so waits abort on kill switch, turn cancel, or explicit abort."""
+
+    def __init__(self, *events: Any) -> None:
+        self._events = [e for e in events if e is not None]
+
+    def is_set(self) -> bool:
+        return any(bool(e.is_set()) for e in self._events)
+
+
+def _win_field(win: Any, name: str, default: Any = "") -> Any:
+    if isinstance(win, dict):
+        return win.get(name, default)
+    return getattr(win, name, default)
+
+
+def _match_window_for_target(windows: Sequence[Any], target: str | int) -> Any | None:
+    """Mirror desktop_tools.focus_window_by_target matching for pre-focus privacy checks."""
+    if isinstance(target, bool):
+        return None
+    raw = str(target).strip() if not isinstance(target, int) else str(target)
+    if not raw or (isinstance(target, int) and target <= 0):
+        return None
+
+    def _hwnd(w: Any) -> int:
+        try:
+            return int(_win_field(w, "hwnd", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    numeric: int | None = None
+    if isinstance(target, int):
+        numeric = target
+    elif raw.lstrip("-").isdigit():
+        numeric = int(raw)
+    if numeric is not None:
+        for w in windows:
+            if _hwnd(w) == numeric:
+                return w
+    needle = raw.lower()
+    for w in windows:
+        proc = str(_win_field(w, "process_name", "") or "")
+        if needle in {proc.lower(), Path(proc).stem.lower()}:
+            return w
+    for w in windows:
+        if str(_win_field(w, "title", "") or "").lower() == needle:
+            return w
+    for w in windows:
+        title = str(_win_field(w, "title", "") or "").lower()
+        proc = str(_win_field(w, "process_name", "") or "").lower()
+        if needle in title or needle in proc:
+            return w
+    return None
 
 
 class _Win32Clipboard:
@@ -907,6 +980,7 @@ class ActionExecutor:
         open_app_fn: Callable[[str], bool] | None = None,
         shell_timeout_seconds: float = DEFAULT_SHELL_TIMEOUT_SECONDS,
         shell_output_cap_bytes: int = DEFAULT_SHELL_OUTPUT_CAP_BYTES,
+        use_persistent_shell: bool = True,
     ) -> None:
         self._policy = policy
         self._audit = audit
@@ -927,18 +1001,28 @@ class ActionExecutor:
         self._open_app = open_app_fn or _default_open_app
         self.shell_timeout_seconds = shell_timeout_seconds
         self.shell_output_cap_bytes = shell_output_cap_bytes
+        self._use_persistent_shell = bool(use_persistent_shell)
         self._proc_lock = threading.Lock()
         self._clipboard_lock = threading.Lock()
         self._active_proc: subprocess.Popen[bytes] | None = None
+        self._shell_session: PersistentPowerShellSession | None = None
         self._killed_event = threading.Event()
+        self._kill_gen = 0
 
     def kill_active(self) -> None:
         """Immediately terminate any active shell child process tree (called by F12 kill switch)."""
         self._killed_event.set()
         with self._proc_lock:
+            self._kill_gen += 1
             proc = self._active_proc
+            session = self._shell_session
         if proc is not None:
             _kill_process_tree(proc)
+        if session is not None:
+            try:
+                session.kill_active()
+            except Exception:
+                pass
 
     def clear_kill(self) -> None:
         """Reset sticky kill state before starting a new turn."""
@@ -1040,6 +1124,18 @@ class ActionExecutor:
             )
         if action == ActionType.RUN_SHELL_COMMAND:
             return self._execute_shell(proposal, decision.tier, session_id)
+        if action == ActionType.LIST_WINDOWS:
+            return self._execute_list_windows(proposal, decision.tier, session_id)
+        if action == ActionType.FOCUS_WINDOW:
+            return self._execute_focus_window(proposal, decision.tier, session_id)
+        if action == ActionType.READ_CLIPBOARD:
+            return self._execute_read_clipboard(proposal, decision.tier, session_id)
+        if action == ActionType.WAIT:
+            return self._execute_wait(proposal, decision.tier, session_id, abort_event=abort_event)
+        if action == ActionType.PATCH_FILE:
+            return self._execute_patch_file(proposal, decision.tier, session_id)
+        if action == ActionType.GREP_FILES:
+            return self._execute_grep_files(proposal, decision.tier, session_id)
         if action in _GUI_ACTIONS:
             return self._execute_gui(proposal, decision.tier, session_id, abort_event=abort_event)
 
@@ -1103,6 +1199,7 @@ class ActionExecutor:
         if not element_name and not data and action == ActionType.UI_PRESS:
             element_name = (proposal.payload or "").strip()
         element_role = str(data.get("element_role") or "")
+        element_id = str(data.get("element_id") or "")
         prefer_uia = bool(data.get("prefer_uia", False))
         if "text" in data:
             text_val = str(data.get("text") or "")
@@ -1119,11 +1216,7 @@ class ActionExecutor:
                 proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="aborted"
             )
             return ActionResult(ok=False, decision="killed", error="Aborted by kill switch or user takeover")
-        if eff_abort is None:
-            self._killed_event.clear()
-            pass_abort = self._killed_event
-        else:
-            pass_abort = eff_abort
+        pass_abort = eff_abort if eff_abort is not None else self._killed_event
 
         # 2. Target window PrivacyGuard check
         active_win = self._resolve_gui_window(proposal)
@@ -1306,8 +1399,17 @@ class ActionExecutor:
                     return self._gui_invalid_payload(proposal, tier, session_id, f"{action.value} requires x and y")
                 if not cursor_emitted:
                     self._emit_cursor(x, y, True, label)
-                self._pointer.click(x, y, button=button, clicks=1 if action == ActionType.UI_PRESS else clicks)
-                output = f"Clicked ({x}, {y}) [{button} x{1 if action == ActionType.UI_PRESS else clicks}]"
+                click_count = 1 if action == ActionType.UI_PRESS else clicks
+                self._pointer.click(x, y, button=button, clicks=click_count)
+                output = self._click_echo(
+                    x,
+                    y,
+                    button=button,
+                    clicks=click_count,
+                    element_id=element_id,
+                    expected_name=element_name,
+                    hwnd=hwnd,
+                )
             elif action == ActionType.DOUBLE_CLICK:
                 if x is None or y is None:
                     return self._gui_invalid_payload(proposal, tier, session_id, "double_click requires x and y")
@@ -1380,6 +1482,58 @@ class ActionExecutor:
 
         self._audit_entry(proposal, session_id=session_id, tier=tier, decision="approved", result_status="ok")
         return ActionResult(ok=True, decision="approved", output=output)
+
+    def _click_echo(
+        self,
+        x: int,
+        y: int,
+        *,
+        button: str,
+        clicks: int,
+        element_id: str,
+        expected_name: str,
+        hwnd: int | None,
+    ) -> str:
+        actual_role = ""
+        actual_name = ""
+        probe = None
+        try:
+            from ima.vision import ui_elements
+
+            probe_fn = getattr(ui_elements, "probe_element_at_point", None)
+            if probe_fn is not None:
+                box: list[Any] = [None]
+
+                def _probe() -> None:
+                    try:
+                        box[0] = probe_fn(int(x), int(y), int(hwnd or 0))
+                    except Exception:
+                        pass
+
+                t = threading.Thread(target=_probe, daemon=True)
+                t.start()
+                t.join(0.15)  # best-effort: never stall click feedback on slow UIA
+                probe = box[0] if not t.is_alive() else None
+        except Exception:
+            probe = None
+        if isinstance(probe, (tuple, list)) and len(probe) >= 3:
+            role, name, is_pw = probe[0], probe[1], bool(probe[2])
+            if is_pw:
+                actual_role = "Password"
+                actual_name = ""
+            else:
+                actual_role = str(role or "")
+                actual_name = str(name or "")
+        return format_click_echo(
+            int(x),
+            int(y),
+            button=button,
+            clicks=clicks,
+            element_id=element_id,
+            expected_name=expected_name,
+            actual_role=actual_role,
+            actual_name=actual_name,
+        )
 
     def _gui_invalid_payload(
         self, proposal: ActionProposal, tier: PermissionTier, session_id: str, reason: str
@@ -1487,7 +1641,24 @@ class ActionExecutor:
             )
             return ActionResult(ok=False, decision="blocked_policy", error=reason)
 
-        self._killed_event.clear()
+        with self._proc_lock:
+            kill_gen = self._kill_gen
+        if self._killed_event.is_set():
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="killed"
+            )
+            return ActionResult(ok=False, decision="killed", error="Aborted by kill switch")
+        if proposal.working_dir and not Path(proposal.working_dir).is_dir():
+            err = redact_secrets(
+                f"Failed to start shell command: working directory does not exist: {proposal.working_dir}"
+            )
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="approved", result_status="spawn_failed"
+            )
+            return ActionResult(ok=False, decision="approved", error=err)
+        # Tests monkeypatch subprocess.Popen to observe the cold spawn path.
+        if self._use_persistent_shell and subprocess.Popen is _ORIGINAL_POPEN:
+            return self._execute_shell_persistent(proposal, tier, session_id)
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         cmd = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", proposal.payload]
         try:
@@ -1501,7 +1672,7 @@ class ActionExecutor:
                 creationflags=creationflags,
             )
         except OSError as exc:
-            err = f"Failed to start shell command: {exc}"
+            err = redact_secrets(f"Failed to start shell command: {exc}")
             self._audit_entry(
                 proposal, session_id=session_id, tier=tier, decision="approved", result_status="spawn_failed"
             )
@@ -1516,8 +1687,9 @@ class ActionExecutor:
 
         with self._proc_lock:
             self._active_proc = proc
-            if self._killed_event.is_set():
-                _kill_process_tree(proc)
+            killed_pending = self._killed_event.is_set() or self._kill_gen != kill_gen
+        if killed_pending:
+            _kill_process_tree(proc)
 
         try:
             try:
@@ -1529,7 +1701,7 @@ class ActionExecutor:
                 except Exception:
                     pass
                 reader.join(timeout=1.0)
-                capped = _cap_bytes(out_box[0], self.shell_output_cap_bytes)
+                capped = redact_secrets(_cap_bytes(out_box[0], self.shell_output_cap_bytes))
                 self._audit_entry(
                     proposal, session_id=session_id, tier=tier, decision="approved", result_status="timeout"
                 )
@@ -1552,8 +1724,8 @@ class ActionExecutor:
 
         raw_out = out_box[0]
 
-        capped = _cap_bytes(raw_out or b"", self.shell_output_cap_bytes)
-        if self._killed_event.is_set():
+        capped = redact_secrets(_cap_bytes(raw_out or b"", self.shell_output_cap_bytes))
+        if self._killed_event.is_set() or self._kill_gen != kill_gen:
             self._audit_entry(
                 proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="killed"
             )
@@ -1571,7 +1743,310 @@ class ActionExecutor:
             ok=ok,
             decision="approved",
             output=capped,
-            error=None if ok else f"Command exited with status {proc.returncode}",
+            error=None if ok else redact_secrets(f"Command exited with status {proc.returncode}"),
+        )
+
+    def _get_shell_session(self) -> PersistentPowerShellSession:
+        session = self._shell_session
+        if session is None:
+            with self._proc_lock:
+                if self._shell_session is None:
+                    self._shell_session = PersistentPowerShellSession(
+                        output_cap_bytes=self.shell_output_cap_bytes
+                    )
+                session = self._shell_session
+        return session
+
+    def _execute_shell_persistent(
+        self, proposal: ActionProposal, tier: PermissionTier, session_id: str
+    ) -> ActionResult:
+        with self._proc_lock:
+            kill_gen = self._kill_gen
+        if self._killed_event.is_set():
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="killed"
+            )
+            return ActionResult(ok=False, decision="killed", error="Aborted by kill switch")
+        session = self._get_shell_session()
+        try:
+            rc, out_text, err_text, timed_out = session.run(
+                proposal.payload,
+                working_dir=proposal.working_dir,
+                timeout_s=self.shell_timeout_seconds,
+            )
+        except Exception as exc:
+            err = redact_secrets(f"Failed to start shell command: {exc}")
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="approved", result_status="spawn_failed"
+            )
+            return ActionResult(ok=False, decision="approved", error=err)
+
+        combined = out_text or ""
+        if err_text:
+            combined = f"{combined}\n{err_text}" if combined else err_text
+        combined = redact_secrets(combined)
+        capped = _cap_bytes(combined.encode("utf-8"), self.shell_output_cap_bytes)
+
+        if timed_out:
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="approved", result_status="timeout"
+            )
+            return ActionResult(
+                ok=False,
+                decision="timeout",
+                output=capped,
+                error=f"Command timed out after {self.shell_timeout_seconds}s",
+            )
+        if self._killed_event.is_set() or self._kill_gen != kill_gen:
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="killed"
+            )
+            return ActionResult(
+                ok=False, decision="killed", output=capped, error="Aborted by kill switch"
+            )
+
+        ok = rc == 0
+        self._audit_entry(
+            proposal,
+            session_id=session_id,
+            tier=tier,
+            decision="approved",
+            result_status="ok" if ok else f"exit_{rc}",
+        )
+        return ActionResult(
+            ok=ok,
+            decision="approved",
+            output=capped,
+            error=None if ok else redact_secrets(f"Command exited with status {rc}"),
+        )
+
+    def _execute_list_windows(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        data = _parse_action_json(proposal.payload)
+        raw_max = data.get("max_windows")
+        if raw_max is None:
+            raw_max = (proposal.payload or "").strip()
+        max_windows = 32
+        if raw_max not in (None, ""):
+            try:
+                max_windows = int(raw_max)
+            except (TypeError, ValueError):
+                max_windows = 32
+        try:
+            output = redact_secrets(list_windows_text(max_windows=max_windows))
+        except Exception as exc:
+            err = redact_secrets(f"Failed to list windows: {exc}")
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="list_failed"
+            )
+            return ActionResult(ok=False, decision="auto_read", error=err)
+        self._audit_entry(proposal, session_id=session_id, tier=tier, decision="auto_read", result_status="ok")
+        return ActionResult(ok=True, decision="auto_read", output=output)
+
+    def _execute_focus_window(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        data = _parse_action_json(proposal.payload)
+        target: Any = ""
+        if data:
+            for key in ("target", "hwnd", "process_name", "title", "window"):
+                val = data.get(key)
+                if val not in (None, ""):
+                    target = val
+                    break
+        else:
+            target = (proposal.payload or "").strip()
+
+        pre = self._focus_precheck(target)
+        if pre is not None:
+            decision, reason = pre
+            audit_decision = "blocked_policy" if decision == "blocked_uipi" else decision
+            audit_status = "blocked_uipi" if decision == "blocked_uipi" else (reason or decision)
+            self._audit_entry(
+                proposal,
+                session_id=session_id,
+                tier=PermissionTier.HARD_BLOCKED,
+                decision=audit_decision,
+                result_status=audit_status,
+            )
+            return ActionResult(ok=False, decision=decision, error=redact_secrets(reason or decision))
+
+        try:
+            ok, output, error = focus_window_by_target(target)
+        except Exception as exc:
+            ok, output, error = False, "", f"Failed to focus window: {exc}"
+        if error:
+            error = redact_secrets(error)
+        self._audit_entry(
+            proposal,
+            session_id=session_id,
+            tier=tier,
+            decision="approved",
+            result_status="ok" if ok else "focus_failed",
+        )
+        return ActionResult(
+            ok=bool(ok), decision="approved", output=redact_secrets(output or ""), error=error
+        )
+
+    def _focus_precheck(self, target: Any) -> tuple[str, str] | None:
+        if isinstance(target, bool):
+            return None
+        if isinstance(target, int):
+            pass
+        elif not str(target).strip():
+            return None
+        try:
+            from ima.vision.capture import list_windows_zorder
+
+            windows = list(list_windows_zorder(max_windows=64) or [])
+        except Exception:
+            return None
+        match = _match_window_for_target(windows, target)
+        if match is None:
+            return None
+        blocked, reason = self._policy._privacy.check_window(match)
+        if blocked:
+            return "blocked_privacy", reason or "Target window is privacy-blocked"
+        proc = str(_win_field(match, "process_name", "") or "")
+        if _is_admin_console_exe(proc):
+            return "blocked_policy", f"Tier-3 hard block (admin console {proc!r})"
+        hwnd = _win_field(match, "hwnd", 0)
+        try:
+            hwnd_int = int(hwnd or 0)
+        except (TypeError, ValueError):
+            hwnd_int = 0
+        if hwnd_int and self._elevated_check(hwnd_int):
+            return "blocked_uipi", f"Target window hwnd={hwnd_int} is elevated / UIPI-blocked"
+        return None
+
+    def _execute_read_clipboard(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        with self._clipboard_lock:
+            ok, output, error = read_clipboard_text(self._clipboard.snapshot)
+        if error:
+            error = redact_secrets(error)
+        self._audit_entry(
+            proposal,
+            session_id=session_id,
+            tier=tier,
+            decision="auto_read",
+            result_status="ok" if ok else "clipboard_error",
+        )
+        return ActionResult(
+            ok=ok, decision="auto_read", output=redact_secrets(output or ""), error=error
+        )
+
+    def _execute_wait(
+        self,
+        proposal: ActionProposal,
+        tier: PermissionTier,
+        session_id: str,
+        *,
+        abort_event: threading.Event | None = None,
+    ) -> ActionResult:
+        data = _parse_action_json(proposal.payload)
+        raw = data.get("seconds", data.get("duration")) if data else (proposal.payload or "").strip()
+        cancel = _AnySetEvent(abort_event, self._abort_event, self._killed_event)
+        ok, output, error = wait_seconds(raw, cancel_event=cancel, sleep_fn=self._sleep)
+        if not ok:
+            if cancel.is_set():
+                self._audit_entry(
+                    proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="aborted"
+                )
+                return ActionResult(
+                    ok=False, decision="killed", error="Wait aborted by kill switch or user takeover"
+                )
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="cancelled", result_status="invalid_payload"
+            )
+            return ActionResult(ok=False, decision="invalid_payload", error=error)
+        self._audit_entry(proposal, session_id=session_id, tier=tier, decision="approved", result_status="ok")
+        return ActionResult(ok=True, decision="approved", output=output)
+
+    def _execute_patch_file(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        data = _parse_action_json(proposal.payload)
+        raw_path = proposal.working_dir or data.get("path") or ""
+        if not str(raw_path).strip():
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="cancelled", result_status="invalid_payload"
+            )
+            return ActionResult(ok=False, decision="invalid_payload", error="patch_file requires path")
+        old_text = data.get("old_text")
+        new_text = data.get("new_text", "")
+        raw_replace_all = data.get("replace_all", False)
+        replace_all = raw_replace_all is True or (
+            isinstance(raw_replace_all, str)
+            and raw_replace_all.strip().lower() in ("true", "1", "yes")
+        )
+        ok, output, error = patch_file_exact(
+            Path(str(raw_path)),
+            "" if old_text is None else str(old_text),
+            "" if new_text is None else str(new_text),
+            allowed_roots=list(self._policy._settings.allowed_project_roots),
+            replace_all=replace_all,
+        )
+        if error:
+            error = redact_secrets(error)
+        self._audit_entry(
+            proposal,
+            session_id=session_id,
+            tier=tier,
+            decision="approved",
+            result_status="ok" if ok else "patch_failed",
+        )
+        return ActionResult(
+            ok=ok, decision="approved", output=redact_secrets(output or ""), error=error
+        )
+
+    def _execute_grep_files(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:
+        data = _parse_action_json(proposal.payload)
+        if data:
+            root_raw = proposal.working_dir or data.get("root_dir") or data.get("path") or ""
+            pattern = data.get("pattern")
+            if pattern is None:
+                pattern = (proposal.payload or "").strip()
+        else:
+            root_raw = proposal.working_dir or ""
+            pattern = (proposal.payload or "").strip()
+        if not str(root_raw).strip() or not str(pattern or "").strip():
+            self._audit_entry(
+                proposal, session_id=session_id, tier=tier, decision="cancelled", result_status="invalid_payload"
+            )
+            return ActionResult(ok=False, decision="invalid_payload", error="grep_files requires root_dir and pattern")
+
+        kwargs: dict[str, Any] = {}
+        if data:
+            glob_pat = data.get("glob_pattern", data.get("glob"))
+            if glob_pat:
+                kwargs["glob_pattern"] = str(glob_pat)
+            for key in ("max_matches", "max_bytes_per_file"):
+                if data.get(key) is not None:
+                    try:
+                        kwargs[key] = int(data[key])
+                    except (TypeError, ValueError):
+                        pass
+            if "case_sensitive" in data:
+                kwargs["case_sensitive"] = bool(data.get("case_sensitive"))
+            if "literal" in data:
+                kwargs["literal"] = bool(data.get("literal"))
+        settings = self._policy._settings
+        allowed_roots = [
+            *getattr(settings, "allowed_project_roots", []),
+            *getattr(settings, "allowed_read_roots", []),
+        ]
+        ok, output, error = grep_files_bounded(
+            Path(str(root_raw)),
+            str(pattern),
+            allowed_roots=allowed_roots,
+            **kwargs,
+        )
+        if error:
+            error = redact_secrets(error)
+        self._audit_entry(
+            proposal,
+            session_id=session_id,
+            tier=tier,
+            decision="auto_read",
+            result_status="ok" if ok else "grep_failed",
+        )
+        return ActionResult(
+            ok=ok, decision="auto_read", output=redact_secrets(output or ""), error=error
         )
 
     def _execute_read_file(self, proposal: ActionProposal, tier: PermissionTier, session_id: str) -> ActionResult:

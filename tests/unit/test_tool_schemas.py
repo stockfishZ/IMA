@@ -13,7 +13,9 @@ _EXPECTED_REQUIRED: dict[str, list[str] | None] = {
     ActionType.READ_FILE.value: ["path"],
     ActionType.LIST_DIRECTORY.value: ["path"],
     ActionType.SEARCH_FILES.value: ["root_dir", "pattern"],
+    ActionType.GREP_FILES.value: ["root_dir", "pattern"],
     ActionType.WRITE_FILE.value: ["path", "content"],
+    ActionType.PATCH_FILE.value: ["path", "old_text", "new_text"],
     ActionType.OPEN_APP.value: ["app"],
     ActionType.PASTE_TO_ACTIVE_WINDOW.value: ["payload"],
     ActionType.RUN_SHELL_COMMAND.value: ["command", "working_dir"],
@@ -31,13 +33,19 @@ _EXPECTED_REQUIRED: dict[str, list[str] | None] = {
     ActionType.PRESS_KEY.value: ["keys"],
     ActionType.UI_PRESS.value: None,
     ActionType.UI_SET_VALUE.value: ["value"],
+    ActionType.LIST_WINDOWS.value: None,
+    ActionType.FOCUS_WINDOW.value: ["target"],
+    ActionType.READ_CLIPBOARD.value: None,
+    ActionType.WAIT.value: ["seconds"],
 }
 
 _EXPECTED_PROPS: dict[str, set[str]] = {
     ActionType.READ_FILE.value: {"path", "line_range"},
     ActionType.LIST_DIRECTORY.value: {"path"},
     ActionType.SEARCH_FILES.value: {"root_dir", "pattern"},
+    ActionType.GREP_FILES.value: {"root_dir", "pattern", "glob", "case_sensitive"},
     ActionType.WRITE_FILE.value: {"path", "content", "label"},
+    ActionType.PATCH_FILE.value: {"path", "old_text", "new_text", "replace_all"},
     ActionType.OPEN_APP.value: {"app", "label"},
     ActionType.PASTE_TO_ACTIVE_WINDOW.value: {"payload", "label"},
     ActionType.RUN_SHELL_COMMAND.value: {"command", "working_dir", "label"},
@@ -58,6 +66,10 @@ _EXPECTED_PROPS: dict[str, set[str]] = {
     ActionType.PRESS_KEY.value: {"keys", "label"},
     ActionType.UI_PRESS.value: {"element_id", "element_name", "element_role", "point_2d", "box_2d", "x", "y", "label"},
     ActionType.UI_SET_VALUE.value: {"value", "element_id", "element_name", "element_role", "point_2d", "box_2d", "x", "y", "label"},
+    ActionType.LIST_WINDOWS.value: {"max_windows"},
+    ActionType.FOCUS_WINDOW.value: {"target"},
+    ActionType.READ_CLIPBOARD.value: set(),
+    ActionType.WAIT.value: {"seconds"},
 }
 
 
@@ -80,12 +92,12 @@ def _iter_containers(obj: Any) -> list[Any]:
 
 def test_tool_count_names_and_compact_size() -> None:
     names = [tool["function"]["name"] for tool in IMA_TOOLS]
-    assert len(names) == 21
-    assert len(set(names)) == 21
+    assert len(names) == 27
+    assert len(set(names)) == 27
     assert set(names) == set(_EXPECTED_REQUIRED)
 
     compact_bytes = len(json.dumps(IMA_TOOLS, separators=(",", ":")))
-    assert compact_bytes <= 9500, f"IMA_TOOLS compact JSON grew to {compact_bytes} bytes"
+    assert compact_bytes <= 11500, f"IMA_TOOLS compact JSON grew to {compact_bytes} bytes"
 
 
 def test_required_fields_props_and_enums_intact() -> None:

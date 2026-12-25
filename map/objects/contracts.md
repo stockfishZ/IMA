@@ -12,7 +12,7 @@ Shared domain types (`ima/models.py`), persisted settings (`ima/config.py`), and
 
 ## Source citations
 
-- Enums & models: `ima/models.py:40` (`GlassTheme`), `:47` (`AssistantMode`), `:54` (`WindowInfo`), `:63` (`CaptureResult`), `:78` (`PermissionTier`), `:101` (v2.1 GUI `ActionType` values), `:113` (`ActionProposal`), `:126` (`PolicyDecision`), `:135` (`ActionResult`), `:180` (`AssistantReply`), `:191` (`AuditRecord`)
+- Enums & models: `ima/models.py:40` (`GlassTheme`), `:47` (`AssistantMode`), `:54` (`WindowInfo`), `:63` (`CaptureResult`), `:78` (`PermissionTier`), `ActionType` (incl. Phase 3 `list_windows`, `focus_window`, `read_clipboard`, `wait`, `patch_file`, `grep_files`), `ActionProposal`, `PolicyDecision`, `ActionResult`, `AssistantReply`, `AuditRecord`
 - Backend & security tiers: `ima/config.py:54` (`OPENAI_COMPATIBLE_HOSTS`), `:67` (`BackendMode`/`EffectiveBackendMode`, legacy `"opencode_cli"` coerced to `"auto"`), `:69` (`SecurityTier`/`SECURITY_TIER_PRESETS`), `:90` (`normalize_security_tier`), `:98` (`apply_security_tier_to_settings`), `:108` (`_OPENCODE_HOST_PROVIDER`/`resolve_opencode_auth_key`; `opencode.ai` removed)
 - Settings model: `ima/config.py` (`ImaSettings`, incl. `takeover_esc_window_s`, `takeover_motion_events`, `takeover_motion_window_s`, `takeover_motion_jitter_px`, `takeover_ignore_modifier_keys`)
 - UI presets: `ima/ui/settings_presets.py` (`BACKEND_MODE_OPTIONS`, `OPENAI_PROVIDER_PRESETS`, `SECURITY_TIER_OPTIONS`, `SECURITY_TIER_HINTS`; OpenCode removed, default preset `"deepseek"`)

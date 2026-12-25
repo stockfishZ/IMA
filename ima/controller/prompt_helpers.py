@@ -17,6 +17,7 @@ from pathlib import (
 from typing import Any
 from urllib.parse import urlparse
 
+from ima.actions.desktop_tools import resolve_row_target
 from ima.actions.policy import _GUI_ACTIONS
 from ima.audio.wake_word import parse_hotkey
 from ima.config import ImaSettings
@@ -117,6 +118,10 @@ def _coerce_int(value: Any) -> int | None:
         return int(round(float(value)))
     except (TypeError, ValueError):
         return None
+
+
+def _as_bool(value: Any) -> bool:
+    return value is True or (isinstance(value, str) and value.strip().lower() in ("true", "1", "yes"))
 
 
 def _map_norm_point(pt: Any, win_rect: tuple[int, int, int, int] | None) -> tuple[int, int] | None:
@@ -229,8 +234,24 @@ def _build_gui_payload(
 
     raw_eid = args.get("element_id")
     if raw_eid is not None and str(raw_eid).strip():
-        gui_data["element_id"] = str(raw_eid).strip()
+        eid = str(raw_eid).strip()
         el = _lookup_ui_element(capture, raw_eid)
+        if el is not None and action_type in (
+            ActionType.CLICK,
+            ActionType.DOUBLE_CLICK,
+            ActionType.UI_PRESS,
+        ):
+            ui_elements = getattr(capture, "ui_elements", None)
+            if ui_elements is not None:
+                resolved_el = resolve_row_target(ui_elements, el)
+                if resolved_el is not None and resolved_el != el:
+                    el = resolved_el
+                    resolved_id = str(getattr(el, "id", "") or "").strip()
+                    if resolved_id:
+                        eid = resolved_id
+                    element_name = str(getattr(el, "name", "") or "").strip()
+                    element_role = str(getattr(el, "role", "") or "").strip()
+        gui_data["element_id"] = eid
         if el is not None:
             el_rect = getattr(el, "rect", None)
             if isinstance(el_rect, (list, tuple)) and len(el_rect) == 4:
@@ -958,12 +979,58 @@ def _build_action_proposal(
         working_dir = str(raw_root) if raw_root is not None else None
         default_label = f"Search {payload}"
         nominal_tier = PermissionTier.READ_ONLY
+    elif action_type == ActionType.GREP_FILES:
+        pattern = str(args.get("pattern") or args.get("payload") or "")
+        payload = json.dumps(
+            {
+                "pattern": pattern,
+                "glob": str(args.get("glob") or ""),
+                "case_sensitive": bool(args.get("case_sensitive")),
+            },
+            ensure_ascii=False,
+        )
+        raw_root = args.get("root_dir") or args.get("working_dir") or args.get("path")
+        working_dir = str(raw_root) if raw_root is not None else None
+        default_label = f"Grep {pattern}"
+        nominal_tier = PermissionTier.READ_ONLY
     elif action_type == ActionType.WRITE_FILE:
         payload = str(args.get("content") or args.get("payload") or "")
         raw_path = args.get("path") or args.get("working_dir")
         working_dir = str(raw_path) if raw_path is not None else None
         default_label = f"Write {ntpath.basename(working_dir or '') or 'file'}"
         nominal_tier = PermissionTier.STATE_CHANGING
+    elif action_type == ActionType.PATCH_FILE:
+        raw_path = args.get("path") or args.get("working_dir")
+        working_dir = str(raw_path) if raw_path is not None else None
+        payload = json.dumps(
+            {
+                "old_text": str(args.get("old_text") or ""),
+                "new_text": str(args.get("new_text") or ""),
+                "replace_all": _as_bool(args.get("replace_all")),
+            },
+            ensure_ascii=False,
+        )
+        default_label = f"Patch {ntpath.basename(working_dir or '') or 'file'}"
+        nominal_tier = PermissionTier.STATE_CHANGING
+    elif action_type == ActionType.LIST_WINDOWS:
+        mw = _coerce_int(args.get("max_windows"))
+        payload = json.dumps({"max_windows": mw} if mw is not None else {}, ensure_ascii=False)
+        default_label = "List windows"
+        nominal_tier = PermissionTier.READ_ONLY
+    elif action_type == ActionType.FOCUS_WINDOW:
+        target = str(args.get("target") or args.get("payload") or "")
+        payload = json.dumps({"target": target}, ensure_ascii=False)
+        default_label = f"Focus {target or 'window'}"
+        nominal_tier = PermissionTier.LOW_IMPACT
+    elif action_type == ActionType.READ_CLIPBOARD:
+        payload = ""
+        default_label = "Read clipboard"
+        nominal_tier = PermissionTier.READ_ONLY
+    elif action_type == ActionType.WAIT:
+        seconds = args.get("seconds", args.get("payload"))
+        payload = json.dumps({"seconds": seconds}, ensure_ascii=False)
+        default_label = f"Wait {seconds}s"
+        nominal_tier = PermissionTier.LOW_IMPACT
     elif action_type == ActionType.OPEN_APP:
         payload = str(args.get("app") or args.get("payload") or "")
         default_label = f"Open {payload or 'app'}"
@@ -1011,6 +1078,10 @@ def _build_action_proposal(
         ActionType.READ_FILE,
         ActionType.LIST_DIRECTORY,
         ActionType.SEARCH_FILES,
+        ActionType.GREP_FILES,
+        ActionType.LIST_WINDOWS,
+        ActionType.READ_CLIPBOARD,
+        ActionType.WAIT,
         ActionType.ANNOTATE_SCREEN,
         ActionType.INSPECT_REGION,
     )

@@ -199,7 +199,7 @@ class ImaSettings(BaseSettings):
     assistant_mode: Literal["buddy", "work"] = "buddy"
     security_tier: SecurityTier = "balanced"
     agent_tier1_auto: bool = True
-    agent_max_steps: int = 15
+    agent_max_steps: int = 35
     agent_settle_ms: int = 250
     agent_cursor_enabled: bool = True
     agent_takeover_enabled: bool = True

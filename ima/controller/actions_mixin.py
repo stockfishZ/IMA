@@ -204,8 +204,12 @@ class ActionsMixin:
 
             if not decision.requires_approval:
                 res = await asyncio.to_thread(self.executor.execute, proposal, True, self.session_id)
-                out_text = (res.output.strip() or match.spoken_ack) if res.ok else (res.error or f"Failed: {match.summary}")
-                spoken_text = match.spoken_ack if res.ok else ""
+                if res.ok:
+                    out_text = res.output.strip() or match.spoken_ack
+                    spoken_text = self._instant_spoken_followup(match, out_text)
+                else:
+                    out_text = res.error or f"Failed: {match.summary}"
+                    spoken_text = ""
                 reply = AssistantReply(text=out_text, spoken_text=spoken_text)
                 self._last_reply = reply
                 self.store.add_message(
@@ -258,6 +262,19 @@ class ActionsMixin:
         turn_clock.finish()
         self._record_telemetry(turn_clock)
         return reply
+
+    @staticmethod
+    def _instant_spoken_followup(match: InstantMatch, out_text: str) -> str:
+        """Concise spoken follow-up for read-only instant actions (never read clipboard aloud)."""
+        if match.action_type == ActionType.READ_CLIPBOARD:
+            return "Clipboard is empty." if out_text.lower().startswith("clipboard is empty") else "Clipboard read."
+        if match.action_type == ActionType.LIST_WINDOWS:
+            return "No visible windows." if out_text.lower().startswith("no visible windows") else "Listing windows."
+        if match.action_type == ActionType.WAIT:
+            return "Done."
+        if match.action_type == ActionType.GREP_FILES:
+            return "Search complete."
+        return match.spoken_ack
 
     def _exec_proposal_sync(
         self,

@@ -38,13 +38,24 @@ def _format_target_text(tool: str, args: dict[str, Any] | None = None, proposal:
     if raw_tool == "open_app":
         app = str(data.get("app") or getattr(proposal, "payload", "") or data.get("payload") or "").strip()
         return f'"{_collapse_line(app, 40)}"' if app else ""
-    if raw_tool in ("read_file", "list_directory", "write_file"):
+    if raw_tool in ("read_file", "list_directory", "write_file", "patch_file"):
         path = str(data.get("path") or getattr(proposal, "working_dir", "") or getattr(proposal, "payload", "") or "").strip()
         name = ntpath.basename(path.rstrip("/\\")) or path
         return f'"{_collapse_line(name, 40)}"' if name else ""
-    if raw_tool == "search_files":
+    if raw_tool in ("search_files", "grep_files"):
         pat = str(data.get("pattern") or getattr(proposal, "payload", "") or "").strip()
         return f'"{_collapse_line(pat, 36)}"' if pat else ""
+    if raw_tool == "focus_window":
+        target = str(data.get("target") or getattr(proposal, "payload", "") or "").strip()
+        return f'"{_collapse_line(target, 40)}"' if target else ""
+    if raw_tool == "list_windows":
+        mw = data.get("max_windows")
+        return f"{mw} windows" if mw else "all"
+    if raw_tool == "read_clipboard":
+        return "clipboard"
+    if raw_tool == "wait":
+        sec = data.get("seconds")
+        return f"{sec}s" if sec is not None else ""
     if raw_tool == "open_url":
         url = str(data.get("url") or getattr(proposal, "payload", "") or "").strip()
         return f'"{_collapse_line(url, 40)}"' if url else ""
