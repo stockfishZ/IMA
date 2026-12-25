@@ -4,7 +4,7 @@ use ima_audio::{recorder as audio_recorder, speech_filter as audio_speech, stt a
 use ima_core::{memory_store, policy_core, privacy_guard, spring_physics, visual_notes};
 use ima_win32::{
     acting_lock as win_lock, change_gate as win_gate, input_win32 as win_input,
-    takeover as win_takeover,
+    perception as win_perception, takeover as win_takeover,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -509,6 +509,70 @@ impl PyGrayChangeGate {
     }
 }
 
+#[pyfunction]
+#[pyo3(signature = (max_windows=32))]
+fn list_windows_zorder<'py>(
+    py: Python<'py>,
+    max_windows: usize,
+) -> PyResult<Bound<'py, PyList>> {
+    let windows = py.allow_threads(|| win_perception::list_windows_zorder(max_windows));
+    let out = PyList::empty(py);
+    for w in windows {
+        let d = PyDict::new(py);
+        d.set_item("hwnd", w.hwnd)?;
+        d.set_item("title", w.title)?;
+        d.set_item("process_name", w.process_name)?;
+        d.set_item("rect", w.rect)?;
+        d.set_item("z_index", w.z_index)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (hwnd, max_visited=2000, max_items=100, timeout_ms=250.0, include_static_text=false))]
+fn extract_ui_snapshot<'py>(
+    py: Python<'py>,
+    hwnd: isize,
+    max_visited: usize,
+    max_items: usize,
+    timeout_ms: f64,
+    include_static_text: bool,
+) -> PyResult<Bound<'py, PyList>> {
+    let items = py
+        .allow_threads(|| {
+            win_perception::extract_ui_snapshot(
+                hwnd,
+                max_visited,
+                max_items,
+                timeout_ms,
+                include_static_text,
+            )
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    let out = PyList::empty(py);
+    for it in items {
+        let d = PyDict::new(py);
+        d.set_item("role", it.role)?;
+        d.set_item("name", it.name)?;
+        d.set_item("left", it.left)?;
+        d.set_item("top", it.top)?;
+        d.set_item("right", it.right)?;
+        d.set_item("bottom", it.bottom)?;
+        d.set_item("is_static", it.is_static)?;
+        d.set_item("focused", it.focused)?;
+        d.set_item("source", it.source)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (hwnd, timeout_ms=250))]
+fn nudge_accessibility(py: Python<'_>, hwnd: isize, timeout_ms: u32) -> bool {
+    py.allow_threads(|| win_perception::nudge_accessibility(hwnd, timeout_ms))
+}
+
 // ------------------------------------------------------------ ima-audio ---
 
 #[pyfunction]
@@ -608,6 +672,9 @@ fn _ima_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(utf16_key_units, m)?)?;
     m.add_function(wrap_pyfunction!(format_vk_label, m)?)?;
     m.add_function(wrap_pyfunction!(diff_score_gray, m)?)?;
+    m.add_function(wrap_pyfunction!(list_windows_zorder, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_ui_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(nudge_accessibility, m)?)?;
 
     // ima-audio
     m.add_function(wrap_pyfunction!(pcm16_to_wav, m)?)?;

@@ -1291,11 +1291,16 @@ class TurnLoopMixin:
                         auto_read_results.append((raw_ev, prop, out_txt))
                         continue
 
+                    _gs_args = raw_ev.get("arguments")
+                    _gs_eid = _gs_args.get("element_id") if isinstance(_gs_args, dict) else None
+                    _gs_ui = getattr(active_cap, "ui_elements", None)
+                    _gs_source = (
+                        (getattr(_gs_ui, "source", None) or "uia")
+                        if str(_gs_eid or "").strip() and _gs_ui is not None and _gs_ui.get(_gs_eid) is not None
+                        else None
+                    )
                     prop, refine_outcome = await self._maybe_refine_gui_proposal_detailed(
-                        raw_ev,
-                        prop,
-                        active_cap,
-                        context=text_prompt,
+                        raw_ev, prop, active_cap, context=text_prompt, grounding_source=_gs_source
                     )
                     if turn_cancel.is_set():
                         stop_loop_early = True
@@ -1645,10 +1650,18 @@ class TurnLoopMixin:
                         ) or (screen_changed is True and not ui_changed)
 
                         if screen_changed is False and has_prior_screen and not window_changed:
+                            refresh_note = out_txt
+                            if exec_prop.action_type == ActionType.UI_PRESS and not ui_changed:
+                                refresh_note = (
+                                    f"{out_txt}\n"
+                                    "NOTE: UIA Invoke reported success but nothing changed on screen. "
+                                    "Some Win32 toolbars (e.g., LTspice Run/Pause) ignore UIA Invoke — "
+                                    "retry with a physical click (x/y or point_2d) instead of ui_press."
+                                )
                             followup_user_msgs.append(
                                 _format_capture_text_only_message(
                                     new_cap,
-                                    out_txt,
+                                    refresh_note,
                                     unchanged=True,
                                     prev_ui_elements=prev_ui_for_diff,
                                 )

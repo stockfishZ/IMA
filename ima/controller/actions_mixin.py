@@ -458,9 +458,33 @@ class ActionsMixin:
 
     def _apply_action_result(self, proposal: ActionProposal, result: ActionResult) -> None:
         if result.ok:
+            in_work_pill = (
+                self.settings.assistant_mode == "work"
+                or getattr(self.hud, "_capsule_mode", None) == "working"
+            )
+            if in_work_pill and proposal.action_type not in (
+                ActionType.RUN_SHELL_COMMAND,
+                ActionType.WRITE_FILE,
+            ):
+                if self._live_mic_active:
+                    if hasattr(self.guide_overlay, "hide_cursor"):
+                        self.guide_overlay.hide_cursor()
+                    self.hud.show_listening("", anchor_center=self.orb.center_point())
+                    self.orb.set_state(ImaState.LISTENING)
+                else:
+                    if hasattr(self.hud, "show_work_step"):
+                        label = (
+                            "Opened"
+                            if proposal.action_type in (ActionType.OPEN_URL, ActionType.OPEN_APP)
+                            else "Done"
+                        )
+                        self.hud.show_work_step(label, done=True, anchor_center=self.orb.center_point())
+                        self._schedule_work_pill_hide(1600)
+                    self._set_idle_or_offline()
+                self.orb.set_expression(MascotExpression.WINK)
+                self._wink_timer.start()
+                return
             self.orb.set_state(ImaState.ANSWERING)
-            self.orb.set_expression(MascotExpression.WINK)
-            self._wink_timer.start()
             if proposal.action_type == ActionType.RUN_SHELL_COMMAND and result.output.strip():
                 shell_reply = AssistantReply(
                     text=f"```\n{result.output.strip()}\n```",
@@ -475,6 +499,10 @@ class ActionsMixin:
                 )
                 self._last_reply = done_reply
                 self.hud.show_reply(done_reply, anchor_center=self.orb.center_point())
+            elif proposal.action_type in (ActionType.OPEN_URL, ActionType.PASTE_TO_ACTIVE_WINDOW) or not result.output.strip():
+                self._set_idle_or_offline()
+            self.orb.set_expression(MascotExpression.WINK)
+            self._wink_timer.start()
         else:
             self.orb.set_state(ImaState.BLOCKED)
             err_msg = result.error or f"Action did not complete ({result.decision})."

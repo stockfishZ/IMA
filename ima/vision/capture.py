@@ -25,6 +25,7 @@ from PIL import Image
 
 from ima.config import ImaSettings
 from ima.models import CaptureResult, WindowInfo
+from ima.rust_bridge import rust_module
 from ima.vision.privacy_guard import PrivacyBlockedError, PrivacyGuard
 from ima.vision.ui_elements import extract_ui_elements
 
@@ -35,6 +36,9 @@ __all__ = [
     "exclude_window_from_capture",
     "extract_ui_for_capture",
     "get_foreground_window",
+    "list_windows_zorder",
+    "nudge_accessibility",
+    "ocr_image_bytes",
     "screenshot_path_for",
     "window_info_from_hwnd",
     "MAX_EDGE",
@@ -270,6 +274,177 @@ def _is_capturable_window_meta(
     if (right - left) < _MIN_CAPTURE_WIDTH or (bottom - top) < _MIN_CAPTURE_HEIGHT:
         return False
     return True
+
+
+def _coerce_window_info(item: Any) -> WindowInfo | None:
+    if isinstance(item, WindowInfo):
+        return item
+    if isinstance(item, dict):
+        raw_hwnd = item.get("hwnd")
+        proc = item.get("process_name") or item.get("process") or ""
+        title = item.get("title") or ""
+        rect = item.get("rect")
+        if rect is None and all(k in item for k in ("left", "top", "right", "bottom")):
+            rect = (item["left"], item["top"], item["right"], item["bottom"])
+    elif isinstance(item, (list, tuple)):
+        if len(item) == 4:
+            raw_hwnd, proc, title, rect = item
+        elif len(item) == 7:
+            raw_hwnd, proc, title, left, top, right, bottom = item
+            rect = (left, top, right, bottom)
+        else:
+            return None
+    else:
+        raw_hwnd = getattr(item, "hwnd", None)
+        proc = getattr(item, "process_name", "")
+        title = getattr(item, "title", "")
+        rect = getattr(item, "rect", None)
+    if raw_hwnd is None or rect is None:
+        return None
+    try:
+        if isinstance(rect, (list, tuple)) and len(rect) == 4:
+            rect_tuple = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        else:
+            return None
+        return WindowInfo(
+            hwnd=int(raw_hwnd),
+            process_name=str(proc or "unknown.exe"),
+            title=str(title or ""),
+            rect=rect_tuple,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def list_windows_zorder(*, max_windows: int = 32) -> list[WindowInfo]:
+    """Return visible non-cloaked top-level windows top-to-bottom, bounded by ``max_windows``."""
+    cap = max(0, int(max_windows))
+    if cap <= 0:
+        return []
+
+    rs = rust_module()
+    fn = getattr(rs, "list_windows_zorder", None) if rs is not None else None
+    if callable(fn):
+        try:
+            raw = fn(max_windows=cap)
+            if raw is not None:
+                out: list[WindowInfo] = []
+                seen: set[int] = set()
+                for item in raw:
+                    info = _coerce_window_info(item)
+                    if info is None or info.hwnd in seen:
+                        continue
+                    if info.process_name.lower() == "applicationframehost.exe":
+                        resolved = window_info_from_hwnd(info.hwnd)
+                        if resolved is None:
+                            continue
+                        info = resolved
+                    seen.add(info.hwnd)
+                    out.append(info)
+                    if len(out) >= cap:
+                        break
+                return out
+        except Exception:
+            pass
+
+    if sys.platform != "win32":
+        return []
+    import win32gui
+    import win32process
+
+    own_pid = os.getpid()
+    out = []
+    seen = set()
+    try:
+        hwnd = win32gui.GetTopWindow(0)
+    except Exception:
+        return []
+    while hwnd and hwnd not in seen and len(out) < cap:
+        seen.add(hwnd)
+        try:
+            if (
+                win32gui.IsWindowVisible(hwnd)
+                and not win32gui.IsIconic(hwnd)
+                and not _is_window_cloaked(hwnd)
+            ):
+                _, pid = win32process.GetWindowThreadProcessId(hwnd)
+                if pid and pid != own_pid:
+                    info = window_info_from_hwnd(hwnd)
+                    if info is not None and info.hwnd not in {w.hwnd for w in out}:
+                        out.append(info)
+        except Exception:
+            pass
+        try:
+            hwnd = win32gui.GetWindow(hwnd, _GW_HWNDNEXT)
+        except Exception:
+            break
+    return out
+
+
+def nudge_accessibility(hwnd: int, *, timeout_ms: int = 100) -> bool:
+    """Send WM_GETOBJECT(OBJID_CLIENT) to wake a Chromium/Electron UIA tree (bounded wait)."""
+    try:
+        target = int(hwnd)
+    except (TypeError, ValueError):
+        return False
+    if target <= 0:
+        return False
+
+    rs = rust_module()
+    fn = getattr(rs, "nudge_accessibility", None) if rs is not None else None
+    if callable(fn):
+        try:
+            return bool(fn(target, timeout_ms=int(timeout_ms)))
+        except Exception:
+            pass
+    if sys.platform != "win32":
+        return False
+    try:
+        result = ctypes.c_size_t()
+        ok = ctypes.windll.user32.SendMessageTimeoutW(
+            ctypes.c_void_p(target),
+            ctypes.c_uint(0x003D),
+            ctypes.c_void_p(0),
+            ctypes.c_ssize_t(-4),
+            ctypes.c_uint(0x0002),
+            ctypes.c_uint(max(10, int(timeout_ms))),  # 0 = wait forever
+            ctypes.byref(result),
+        )
+        return bool(ok)
+    except Exception:
+        return False
+
+
+def ocr_image_bytes(image_bytes: bytes) -> str:
+    """Optional native OCR over encoded screenshot bytes.
+
+    Delegates to the Rust ``ocr_image_bgra`` hook, which is an optional future
+    WinRT OCR binding and is not exported yet, so this currently returns ``""``
+    when the symbol is missing or raises.
+    """
+    if not image_bytes:
+        return ""
+    rs = rust_module()
+    fn = getattr(rs, "ocr_image_bgra", None) if rs is not None else None
+    if not callable(fn):
+        return ""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            rgba = img.convert("RGBA")
+            width, height = int(rgba.width), int(rgba.height)
+            bgra = rgba.tobytes("raw", "BGRA")
+        try:
+            text = fn(bgra, width, height)
+        except TypeError:
+            try:
+                text = fn(bgra, width=width, height=height)
+            except TypeError:
+                text = fn(bgra)
+        return str(text or "")
+    except Exception:
+        return ""
 
 
 def _desktop_fallback_window() -> WindowInfo | None:

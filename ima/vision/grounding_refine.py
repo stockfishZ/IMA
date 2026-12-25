@@ -388,6 +388,7 @@ async def _refine_box_status(
     context: str = "",
     max_edge: int = DEFAULT_MAX_EDGE,
     deadline: float | None = None,
+    allow_wide: bool = True,
     allow_full_window: bool = False,
     full_window_max_edge: int = DEFAULT_FULL_WINDOW_MAX_EDGE,
 ) -> _RefineBoxResult:
@@ -442,6 +443,15 @@ async def _refine_box_status(
                 crop_rect,
             )
             return _RefineBoxResult(None, False, crop_rect, False, False, "tight")
+
+        if not allow_wide:
+            log.info(
+                "Grounding refine null (wide retry disabled): target=%r orig=%s crop=%s",
+                target,
+                _fmt_box(box),
+                crop_rect,
+            )
+            return _RefineBoxResult(None, False, crop_rect, True, False, "tight")
 
         if _is_full_image_crop(crop_rect, size):
             log.info(
@@ -643,6 +653,8 @@ async def _refine_box_detailed(
     context: str = "",
     max_edge: int = DEFAULT_MAX_EDGE,
     deadline: float | None = None,
+    allow_wide: bool = True,
+    allow_full_window: bool = False,
 ) -> tuple[Box2D | None, bool, PixelRect | None]:
     """Refine one box with a single wide-crop retry on explicit ``{"box_2d": null}``."""
     res = await _refine_box_status(
@@ -654,7 +666,8 @@ async def _refine_box_detailed(
         context=context,
         max_edge=max_edge,
         deadline=deadline,
-        allow_full_window=False,
+        allow_wide=allow_wide,
+        allow_full_window=allow_full_window,
     )
     return res.refined, res.retried_wide, res.crop_rect
 
@@ -956,6 +969,7 @@ async def refine_gui_target(
     seed_box_override: Box2D | None = None,
     max_edge: int = DEFAULT_MAX_EDGE,
     full_window_max_edge: int = DEFAULT_FULL_WINDOW_MAX_EDGE,
+    tight_only: bool = False,
 ) -> tuple[dict[str, Any], RefineOutcome | None]:
     """Refine a single non-``element_id`` GUI action target using native-resolution crops.
 
@@ -999,9 +1013,12 @@ async def refine_gui_target(
         context=context,
         max_edge=max_edge,
         deadline=deadline,
-        allow_full_window=True,
+        allow_wide=not tight_only,
+        allow_full_window=not tight_only,
         full_window_max_edge=full_window_max_edge,
     )
+    if tight_only and res.refined is None:
+        return args, None
     if res.refined is None and res.explicit_null:
         return args, RefineOutcome(
             index=0,
@@ -1054,6 +1071,8 @@ async def refine_gui_target(
                         context=context,
                         max_edge=max_edge,
                         deadline=deadline,
+                        allow_wide=not tight_only,
+                        allow_full_window=not tight_only,
                     )
                     if end_refined is not None:
                         ey0, ex0, ey1, ex1 = end_refined

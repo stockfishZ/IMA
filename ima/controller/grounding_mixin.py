@@ -287,8 +287,12 @@ class GroundingMixin:
         cap: CaptureResult | None,
         *,
         context: str = "",
+        grounding_source: str | None = None,
     ) -> tuple[ActionProposal, RefineOutcome | None]:
         """Refine non-element_id GUI targets and return ``(proposal, outcome)``."""
+        source = str(grounding_source or "").strip().lower()
+        if source in ("uia", "rust_uia", "ocr"):
+            return prop, None
         if (
             not self.settings.guide_refine_enabled
             or self.gateway_client is None
@@ -328,6 +332,9 @@ class GroundingMixin:
                     [round(v) for v in seed_override],
                 )
         try:
+            refine_kwargs: dict[str, Any] = {}
+            if source == "pixel":
+                refine_kwargs["tight_only"] = True
             updated_args, outcome = await refine_gui_target(
                 prop.action_type.value,
                 raw_args,
@@ -336,6 +343,7 @@ class GroundingMixin:
                 timeout=self.settings.guide_refine_timeout_s,
                 context=context,
                 seed_box_override=seed_override,
+                **refine_kwargs,
             )
         except asyncio.CancelledError:
             raise

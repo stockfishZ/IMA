@@ -12,10 +12,18 @@ import uuid
 from dataclasses import dataclass
 from typing import Iterable, Iterator
 
+from ima.rust_bridge import rust_module
+
 MAX_UI_ELEMENTS = 100
 MAX_PROMPT_ELEMENTS = 80
 MAX_ELEMENT_NAME_LEN = 80
 DEFAULT_EXTRACT_TIMEOUT_MS = 250.0
+_NUDGE_COOLDOWN_S = 60.0
+_NUDGE_RETRY_S = 5.0
+_CHROMIUM_PROCESS_STEMS = frozenset(
+    {"chrome", "msedge", "code", "cursor", "spotify", "discord", "electron", "brave", "arc"}
+)
+_nudge_last: dict[int, float] = {}
 
 _UIA_ROLE_NAMES: dict[int, str] = {
     50000: "Button",
@@ -179,6 +187,10 @@ class UIElement:
     role: str
     name: str
     rect: tuple[int, int, int, int]
+    is_static: bool = False
+    focused: bool = False
+    compact_rect: tuple[int, int, int, int] | None = None
+    source: str = "uia"
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,8 +208,9 @@ class UiaActionResult:
 class UIElementTable:
     """Indexed collection of numbered UI elements (#1..#N) extracted from a window."""
 
-    def __init__(self, elements: Iterable[UIElement] = ()) -> None:
+    def __init__(self, elements: Iterable[UIElement] = (), *, source: str = "uia") -> None:
         self.elements: tuple[UIElement, ...] = tuple(elements)
+        self.source: str = source
         self._by_id: dict[str, UIElement] = {_normalize_element_id(el.id): el for el in self.elements}
 
     def __len__(self) -> int:
@@ -227,7 +240,12 @@ class UIElementTable:
                 return el
         return None
 
-    def format_for_prompt(self, max_items: int = MAX_PROMPT_ELEMENTS) -> str:
+    def format_for_prompt(
+        self,
+        max_items: int = MAX_PROMPT_ELEMENTS,
+        *,
+        include_state: bool = False,
+    ) -> str:
         """Render a compact, sanitized '#id [Role] Name' table for the VLM prompt."""
         limit = max(1, int(max_items))
         lines: list[str] = []
@@ -236,7 +254,16 @@ class UIElementTable:
             safe_role = sanitize_element_name(el.role) or "Control"
             if not safe_name:
                 continue
-            lines.append(f"{el.id} [{safe_role}] {safe_name}")
+            line = f"{el.id} [{safe_role}] {safe_name}"
+            if include_state:
+                if el.focused:
+                    line += " [focused]"
+                if el.is_static:
+                    line += " [text]"
+                if el.compact_rect is not None:
+                    cr = el.compact_rect
+                    line += f" @({int(cr[0])},{int(cr[1])},{int(cr[2])},{int(cr[3])})"
+            lines.append(line)
         return "\n".join(lines)
 
 
@@ -1003,6 +1030,8 @@ def _extract_uia_elements(
     hwnd: int,
     deadline: float,
     out: list[tuple[str, str, tuple[int, int, int, int]]],
+    *,
+    include_static_text: bool = False,
 ) -> None:
     import ctypes.wintypes as wt
 
@@ -1069,7 +1098,13 @@ def _extract_uia_elements(
                     continue
 
                 ct = ctypes.c_int()
-                if get_ct(item, ctypes.byref(ct)) != 0 or ct.value not in _UIA_INTERACTIVE_ROLES:
+                if get_ct(item, ctypes.byref(ct)) != 0:
+                    continue
+                ct_val = int(ct.value)
+                is_static_text = ct_val == 50020
+                if ct_val not in _UIA_INTERACTIVE_ROLES and not (
+                    include_static_text and is_static_text
+                ):
                     continue
 
                 bstr = ctypes.c_void_p()
@@ -1079,6 +1114,8 @@ def _extract_uia_elements(
                     name = ctypes.wstring_at(bstr.value)
                 finally:
                     oleaut32.SysFreeString(bstr)
+                if is_static_text:
+                    name = name[:MAX_ELEMENT_NAME_LEN]
 
                 rc = wt.RECT()
                 if get_rect(item, ctypes.byref(rc)) != 0:
@@ -1086,7 +1123,7 @@ def _extract_uia_elements(
                 w = int(rc.right) - int(rc.left)
                 h = int(rc.bottom) - int(rc.top)
                 if w > 0 and h > 0:
-                    out.append((_UIA_ROLE_NAMES.get(ct.value, "Control"), name, (int(rc.left), int(rc.top), w, h)))
+                    out.append((_UIA_ROLE_NAMES.get(ct_val, "Control"), name, (int(rc.left), int(rc.top), w, h)))
             finally:
                 _release_com(item)
     finally:
@@ -1096,16 +1133,190 @@ def _extract_uia_elements(
         _release_com(uia)
 
 
+def _row_snapshot_fields(row: object) -> tuple[str, str, int, int, int, int, bool, bool, str] | None:
+    if isinstance(row, dict):
+        role = row.get("role", "")
+        name = row.get("name", "")
+        if "rect" in row and row.get("rect") is not None:
+            r = row.get("rect")
+            if not isinstance(r, (list, tuple)) or len(r) != 4:
+                return None
+            left, top, width, height = r
+            right = int(left) + int(width)
+            bottom = int(top) + int(height)
+        else:
+            if not all(k in row for k in ("left", "top", "right", "bottom")):
+                return None
+            left, top, right, bottom = row.get("left"), row.get("top"), row.get("right"), row.get("bottom")
+        is_static = bool(row.get("is_static", False))
+        focused = bool(row.get("focused", False))
+        source = str(row.get("source") or "rust_uia")
+    elif isinstance(row, (list, tuple)):
+        if len(row) < 6:
+            return None
+        role, name, left, top, right, bottom = row[:6]
+        is_static = bool(row[6]) if len(row) > 6 else False
+        focused = bool(row[7]) if len(row) > 7 else False
+        source = str(row[8]) if len(row) > 8 and row[8] else "rust_uia"
+    else:
+        return None
+    try:
+        return (
+            str(role or ""),
+            str(name or ""),
+            int(left),
+            int(top),
+            int(right),
+            int(bottom),
+            is_static,
+            focused,
+            source,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _build_rust_table(
+    rows: object,
+    *,
+    window_rect: tuple[int, int, int, int] | None,
+    max_elements: int,
+) -> UIElementTable:
+    seen: set[tuple[str, int, int]] = set()
+    elements: list[UIElement] = []
+    cap = max(1, int(max_elements))
+    for row in rows:  # type: ignore[union-attr]
+        fields = _row_snapshot_fields(row)
+        if fields is None:
+            continue
+        role, name, left, top, right, bottom, is_static, focused, source = fields
+        clean_name = sanitize_element_name(name)
+        if not clean_name:
+            continue
+        clean_role = sanitize_element_name(role) or "Control"
+        width, height = right - left, bottom - top
+        if width <= 0 or height <= 0:
+            continue
+        if window_rect is not None and not _rects_overlap((left, top, width, height), window_rect):
+            continue
+        dedup_key = (clean_name.lower(), round(left / 4), round(top / 4))
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        idx = len(elements) + 1
+        elements.append(
+            UIElement(
+                id=f"#{idx}",
+                role=clean_role,
+                name=clean_name,
+                rect=(left, top, width, height),
+                is_static=is_static,
+                focused=focused,
+                source=source,
+            )
+        )
+        if len(elements) >= cap:
+            break
+    return UIElementTable(elements, source="rust_uia")
+
+
+def _try_extract_ui_snapshot(
+    hwnd: int,
+    *,
+    window_rect: tuple[int, int, int, int] | None,
+    max_elements: int,
+    timeout_ms: float,
+    include_static_text: bool,
+) -> UIElementTable | None:
+    rs = rust_module()
+    fn = getattr(rs, "extract_ui_snapshot", None) if rs is not None else None
+    if not callable(fn):
+        return None
+    try:
+        fetch_items = min(max(int(max_elements) * 2, int(max_elements) + 32), 2000)
+        rows = fn(
+            int(hwnd),
+            max_visited=2000,
+            max_items=fetch_items,
+            timeout_ms=float(timeout_ms),
+            include_static_text=bool(include_static_text),
+        )
+        if not rows:
+            return None
+        return _build_rust_table(rows, window_rect=window_rect, max_elements=max_elements)
+    except Exception:
+        return None
+
+
+def _is_chromium_or_electron_window(hwnd: int) -> bool:
+    try:
+        from ima.vision import capture as capture_mod
+
+        info = capture_mod.window_info_from_hwnd(int(hwnd))
+        if info is not None:
+            proc = str(info.process_name or "").replace("/", "\\").rsplit("\\", 1)[-1].lower()
+            stem = proc[:-4] if proc.endswith(".exe") else proc
+            if stem in _CHROMIUM_PROCESS_STEMS:
+                return True
+    except Exception:
+        pass
+    try:
+        user32 = ctypes.windll.user32
+        buf = ctypes.create_unicode_buffer(256)
+        if user32.GetClassNameW(ctypes.c_void_p(int(hwnd)), buf, 256):
+            if buf.value.lower().startswith("chrome_widgetwin"):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _maybe_nudge_accessibility(hwnd: int) -> None:
+    if not _is_chromium_or_electron_window(hwnd):
+        return
+    now = time.monotonic()
+    for key in [k for k, ts in _nudge_last.items() if now - ts >= _NUDGE_COOLDOWN_S]:
+        _nudge_last.pop(key, None)
+    last = _nudge_last.get(hwnd)
+    if last is not None and (now - last) < _NUDGE_COOLDOWN_S:
+        return
+    ok = False
+    try:
+        from ima.vision.capture import nudge_accessibility
+
+        ok = bool(nudge_accessibility(int(hwnd)))
+    except Exception:
+        ok = False
+    if len(_nudge_last) >= 256:
+        oldest = min(_nudge_last, key=lambda key: _nudge_last[key])
+        _nudge_last.pop(oldest, None)
+    # Full 60s cooldown on success; failed nudge stores an older stamp for a 5s retry backoff.
+    _nudge_last[hwnd] = now if ok else now - (_NUDGE_COOLDOWN_S - _NUDGE_RETRY_S)
+
+
 def extract_ui_elements(
     hwnd: int,
     *,
     window_rect: tuple[int, int, int, int] | None = None,
     max_elements: int = MAX_UI_ELEMENTS,
     timeout_ms: float = DEFAULT_EXTRACT_TIMEOUT_MS,
+    include_static_text: bool = False,
 ) -> UIElementTable:
     """Best-effort extract visible interactive UI controls (MSAA + UIA) for a Win32 hwnd."""
     if sys.platform != "win32" or not hwnd or int(hwnd) <= 0:
         return UIElementTable()
+
+    hwnd_int = int(hwnd)
+    _maybe_nudge_accessibility(hwnd_int)
+    rust_table = _try_extract_ui_snapshot(
+        hwnd_int,
+        window_rect=window_rect,
+        max_elements=max_elements,
+        timeout_ms=timeout_ms,
+        include_static_text=include_static_text,
+    )
+    if rust_table is not None:
+        return rust_table
 
     deadline = time.monotonic() + max(0.01, float(timeout_ms) / 1000.0)
     raw_items: list[tuple[str, str, tuple[int, int, int, int]]] = []
@@ -1119,7 +1330,9 @@ def extract_ui_elements(
 
         _extract_msaa_elements(int(hwnd), deadline, raw_items)
         if time.monotonic() < deadline and len(raw_items) < max_elements:
-            _extract_uia_elements(int(hwnd), deadline, raw_items)
+            _extract_uia_elements(
+                int(hwnd), deadline, raw_items, include_static_text=include_static_text
+            )
     except Exception:
         return build_element_table(raw_items, window_rect=window_rect, max_elements=max_elements)
     finally:

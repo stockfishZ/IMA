@@ -6,4 +6,5 @@
 pub mod acting_lock;
 pub mod change_gate;
 pub mod input_win32;
+pub mod perception;
 pub mod takeover;
