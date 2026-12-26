@@ -1168,3 +1168,157 @@ async def test_live_steer_im_done_stops_active_task_and_continuous_listening(
     finally:
         await ctrl.aclose()
 
+
+async def test_wait_tool_is_interrupted_immediately_by_live_steering(
+    qtbot, tmp_path: Path
+) -> None:
+    """A long wait(5) tool call in Pass 2 must wake immediately (<0.5s) when live steering arrives."""
+    scripts = [
+        [
+            {"type": "tool_call", "id": "tc_wait", "name": "wait", "arguments": {"seconds": 5}},
+            {"type": "done"},
+        ],
+        [
+            {"type": "delta", "content": "Switched to the second email."},
+            {"type": "done"},
+        ],
+    ]
+    client = _ScriptedSteerClient(scripts)
+    ctrl, _, _, _, _, _ = _make_controller(qtbot, tmp_path, client)
+    try:
+        t0 = time.monotonic()
+        task = asyncio.create_task(ctrl.submit_prompt("Monitor the inbox status", capture_screen=True))
+        ctrl._active_turn_task = task
+        deadline = time.monotonic() + 2.0
+        while ctrl._active_steering_mailbox is None and time.monotonic() < deadline:
+            await asyncio.sleep(0.02)
+        await asyncio.sleep(0.10)
+        assert ctrl.steer_active_turn("hey wrong email, open the second one") is True
+        reply = await asyncio.wait_for(task, timeout=2.5)
+        elapsed = time.monotonic() - t0
+        assert reply is not None
+        assert elapsed < 2.0, f"wait(5) blocked live steering for {elapsed:.2f}s"
+        assert len(client.calls) >= 2
+        assert any(
+            "LIVE USER STEERING" in str(m.get("content", ""))
+            for m in client.calls[-1]
+        )
+    finally:
+        await ctrl.aclose()
+
+
+async def test_voice_hold_pauses_takeover_and_switches_orb_to_listening(
+    qtbot, tmp_path: Path
+) -> None:
+    """When voice hold fires mid-task, TakeoverMonitor disarms temporarily (so pointing the mouse
+    while speaking doesn't kill the run) and the Orb switches to LISTENING, then restores on release."""
+    from ima.models import ImaState
+
+    class _FakeMonitor:
+        def __init__(self) -> None:
+            self.armed_history: list[bool] = []
+            self.running = True
+
+        def set_armed(self, armed: bool) -> None:
+            self.armed_history.append(bool(armed))
+
+        def stop(self) -> None:
+            self.running = False
+
+    mon = _FakeMonitor()
+    stream_gate = asyncio.Event()
+    client = _ScriptedSteerClient(
+        [[{"type": "delta", "content": "Working…"}, {"type": "__wait_gate__"}], [{"type": "done"}]],
+        wait_on_round={0: stream_gate},
+    )
+    ctrl, _, _, _, _, _ = _make_controller(qtbot, tmp_path, client)
+    ctrl._takeover_monitor = mon
+    ctrl._takeover_monitor_injected = True
+    try:
+        task = asyncio.create_task(ctrl.submit_prompt("Check Gmail", capture_screen=True))
+        ctrl._active_turn_task = task
+        await asyncio.wait_for(stream_gate.wait(), timeout=2.0)
+        ctrl._active_turn_state.takeover_armed = True
+
+        ctrl.on_steer_voice_hold()
+        qtbot.waitUntil(lambda: ctrl.orb.state == ImaState.LISTENING, timeout=1000)
+        assert mon.armed_history[-1] is False
+
+        ctrl.on_steer_voice_release()
+        qtbot.waitUntil(lambda: ctrl.orb.state == ImaState.THINKING, timeout=1000)
+        assert mon.armed_history[-1] is True
+
+        ctrl.steer_active_turn("stop")
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        await ctrl.aclose()
+
+
+def test_steer_listener_smart_endpoint_extends_incomplete_clause_and_tolerates_loud_onset() -> None:
+    """Trailing incomplete clause ('Yeah, and then I want you to') must not cut off at 850ms,
+    and a loud opening syllable must not drop normal-volume speech right after it."""
+    import numpy as np
+    from ima.audio.mic_hub import MicHub
+    from ima.audio.steer_listener import SteerListener
+
+    sr = 16000
+    frame_samples = 512  # 32 ms
+    hub = MicHub(sample_rate=sr, blocksize=frame_samples)
+
+    def _tone(amp: int, n_frames: int) -> list[bytes]:
+        t = np.arange(frame_samples, dtype=np.float32) / sr
+        wave = (np.sin(2 * np.pi * 300.0 * t) * amp).astype("<i2").tobytes()
+        return [wave] * n_frames
+
+    class _PartialSTT:
+        def __init__(self) -> None:
+            self.finished = False
+
+        def transcribe_pcm16(self, samples, sample_rate=16000) -> str:
+            if not self.finished:
+                return "Yeah, and then I want you to"
+            return "Yeah, and then I want you to open Gmail"
+
+    stt = _PartialSTT()
+    holds: list[bool] = []
+    steers: list[str] = []
+    listener = SteerListener(
+        hub,
+        stt,
+        on_voice_hold=lambda: holds.append(True),
+        on_voice_release=lambda: holds.append(False),
+        on_partial=lambda _t: None,
+        on_steer_text=steers.append,
+        min_speech_ms=160,
+        silence_ms=850,
+        loopback_guard=False,
+        async_transcribe=False,
+    )
+    listener.start()
+    try:
+        # Quiet room baseline (320ms)
+        for f in _tone(40, 10):
+            hub.feed_pcm16(f)
+        # Loud opening ("HEY!", amp 12000 -> RMS ~0.26) for 224ms -> confirms hold
+        for f in _tone(12000, 7):
+            hub.feed_pcm16(f)
+        assert holds == [True]
+        # Normal-volume continuation (amp 1000 -> RMS ~0.022) for 480ms -> triggers partial "Yeah, and then I want you to"
+        for f in _tone(1000, 15):
+            hub.feed_pcm16(f)
+        assert not steers, "Loud opening must not cause normal speech to be treated as silence"
+        # 1.0s thinking pause (31 frames = 992ms > 850ms base, < 1650ms unfinished extension!)
+        for f in _tone(40, 31):
+            hub.feed_pcm16(f)
+        assert not steers, "Incomplete clause 'want you to' should wait past 850ms instead of cutting off"
+        # Finish sentence + trailing silence (1.75s)
+        stt.finished = True
+        for f in _tone(1500, 8):
+            hub.feed_pcm16(f)
+        for f in _tone(40, 56):
+            hub.feed_pcm16(f)
+        assert steers == ["Yeah, and then I want you to open Gmail"]
+    finally:
+        listener.stop()
+
+

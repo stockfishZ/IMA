@@ -775,6 +775,34 @@ class ToolDispatchMixin:
                     spec_entry = speculative_tasks.pop(tc_id, None) if (speculative_tasks and tc_id) else None
                     if spec_entry is not None:
                         coros.append(spec_entry[1])
+                    elif prop.action_type == ActionType.WAIT:
+                        async def _run_interruptible_wait(wait_prop: ActionProposal = prop) -> ActionResult:
+                            try:
+                                wait_data = _parse_gui_action_json(wait_prop)
+                                secs = float(wait_data.get("seconds", 1.0))
+                            except (TypeError, ValueError):
+                                secs = 1.0
+                            secs = max(0.05, min(30.0, secs))
+                            w_res = await state.steering.wait_settle(secs, state.turn_cancel)
+                            if w_res == "cancelled":
+                                return ActionResult(
+                                    ok=False,
+                                    decision="killed",
+                                    error="Wait aborted by user.",
+                                )
+                            if w_res == "steer":
+                                return ActionResult(
+                                    ok=True,
+                                    decision="approved",
+                                    output="Wait interrupted by live user steering.",
+                                )
+                            return ActionResult(
+                                ok=True,
+                                decision="approved",
+                                output=f"Waited {secs:.1f}s.",
+                            )
+
+                        coros.append(_run_interruptible_wait())
                     else:
                         coros.append(asyncio.to_thread(self.executor.execute, prop, True, self.session_id))
                 else:
@@ -796,6 +824,22 @@ class ToolDispatchMixin:
                 deferred_non_gui.append((raw_ev, prop))
 
         # Pass 2: run Tier-0 read / refine / inspect / search_memory work concurrently (return_exceptions=True)
+        if not await state.steering.wait_if_voice_held(state.turn_cancel):
+            await self._cancel_speculative_tasks(speculative_tasks)
+            for c in coros:
+                if asyncio.iscoroutine(c):
+                    c.close()
+            state.stop_loop_early = True
+            clock.mark_dispatch_done()
+            return auto_read_pairs, auto_read_results, zoom_images, followup_user_msgs, False
+        if state.steering.has_pending_steer():
+            await self._cancel_speculative_tasks(speculative_tasks)
+            for c in coros:
+                if asyncio.iscoroutine(c):
+                    c.close()
+            clock.mark_dispatch_done()
+            return auto_read_pairs, auto_read_results, zoom_images, followup_user_msgs, False
+
         if has_inspect or has_read:
             status_text = io_labels[0] if len(io_labels) == 1 else f"Running {len(io_labels)} read tools…"
             self.orb.set_state(ImaState.THINKING)

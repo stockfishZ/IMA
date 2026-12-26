@@ -21,7 +21,7 @@ import numpy as np
 
 from ima.audio.mic_hub import MicHub
 from ima.audio.recorder import normalize_pcm16, pcm16_to_wav
-from ima.audio.speech_endpoint import RoomEar
+from ima.audio.speech_endpoint import RoomEar, incomplete_pause_seconds
 from ima.audio.stt import clean_whisper_text
 
 log = logging.getLogger(__name__)
@@ -87,7 +87,9 @@ class _LoopbackRmsMonitor:
             meter = iface.QueryInterface(meter_cls)
             while not self._stop.is_set():
                 try:
-                    peak = float(meter.GetPeakValue())
+                    # GetPeakValue() returns peak [0, 1] (~3-4x higher than speech RMS);
+                    # scale to approximate RMS so normal desktop video doesn't deafen steering.
+                    peak = float(meter.GetPeakValue()) * 0.25
                     # Smooth fast attack / gentle release so threshold tracks playback energy.
                     if peak >= self._rms:
                         self._rms = max(0.0, min(1.0, peak))
@@ -134,11 +136,11 @@ class SteerListener:
         on_partial: Callable[[str], None] | None = None,
         on_steer_text: Callable[[str], None] | None = None,
         min_speech_ms: int = 200,
-        silence_ms: int = 500,
+        silence_ms: int = 850,
         loopback_guard: bool = True,
         language: str = "en",
         min_start_thresh: float = 0.008,
-        partial_interval_ms: int = 350,
+        partial_interval_ms: int = 400,
         pre_roll_ms: int = 240,
         max_utterance_s: float = 15.0,
         loopback_gain: float = 0.65,
@@ -392,8 +394,8 @@ class SteerListener:
                 if self._candidate_frames:
                     sustain_thresh = max(
                         self._ear.min_sustain_thresh,
-                        self._speech_floor * 1.8,
-                        self._ear.loudest * 0.10,
+                        self._speech_floor * 1.6,
+                        min(self._ear.loudest * 0.06, 0.015),
                     )
                     is_loud = level >= sustain_thresh
                 else:
@@ -442,8 +444,8 @@ class SteerListener:
                 # Holding / capturing active steering utterance.
                 sustain_thresh = max(
                     self._ear.min_sustain_thresh,
-                    self._speech_floor * 1.8,
-                    self._ear.loudest * 0.10,
+                    self._speech_floor * 1.6,
+                    min(self._ear.loudest * 0.06, 0.015),
                 )
                 self._ear.feed(level, chunk_s)
                 self._utterance_frames.append(pcm16_bytes)
@@ -454,8 +456,20 @@ class SteerListener:
                 else:
                     self._trailing_silence_ms += chunk_ms
 
+                effective_silence_ms = float(self.silence_ms)
+                if self._last_partial_emitted and effective_silence_ms >= 500.0:
+                    base_s = effective_silence_ms / 1000.0
+                    smart_s = incomplete_pause_seconds(
+                        self._last_partial_emitted,
+                        base_silence_s=base_s,
+                        unfinished_silence_s=max(base_s, 1.65),
+                        object_silence_s=base_s,
+                        short_app_silence_s=base_s,
+                    )
+                    effective_silence_ms = max(effective_silence_ms, smart_s * 1000.0)
+
                 endpoint_reached = (
-                    self._trailing_silence_ms >= float(self.silence_ms) - 1e-6
+                    self._trailing_silence_ms >= effective_silence_ms - 1e-6
                     or self._utterance_ms >= self._max_utterance_ms
                 )
                 if endpoint_reached:
@@ -473,6 +487,7 @@ class SteerListener:
                     self._on_partial is not None
                     and self._supports_partial_stt()
                     and not self._partial_in_flight
+                    and self._trailing_silence_ms <= chunk_ms
                     and (self._utterance_ms - self._last_partial_ms) >= float(self._partial_interval_ms) - 1e-6
                 ):
                     self._partial_in_flight = True
@@ -480,6 +495,7 @@ class SteerListener:
                     partial_job = (self._gen, b"".join(self._utterance_frames))
 
         if fire_hold:
+            log.info("SteerListener: voice onset detected — pausing next action")
             self._safe_call(self._on_voice_hold)
 
         if partial_job is not None:
@@ -589,7 +605,10 @@ class SteerListener:
                     should_emit = True
 
         if should_emit:
+            log.info("SteerListener: live steering utterance captured (%d chars): %r", len(cleaned), cleaned[:80])
             self._safe_call(self._on_steer_text, cleaned)
+        elif should_release:
+            log.info("SteerListener: voice hold released (no usable speech)")
         if should_release:
             self._safe_call(self._on_voice_release)
 
