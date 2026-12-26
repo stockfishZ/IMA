@@ -445,6 +445,12 @@ _RISKY_CONTROL_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Benign read-only search/navigation labels that happen to start with "submit"/"apply"/"confirm".
+_BENIGN_SEARCH_LABEL_RE = re.compile(
+    r"^\s*(?:submit|confirm|apply|send)\s+(?:the\s+)?(?:(?:google|web|youtube|browser|page)\s+)?(?:search|query|url|address|location|filter|lookup)(?:\s+(?:bar|box|query|field|input))?\s*$",
+    re.IGNORECASE,
+)
+
 _PASSWORD_FIELD_RE = re.compile(
     r"\b(?:password|passcode|passphrase|pin\s+code|one[- ]time\s+code|2fa|otp|cvv|secret\s+key)\b",
     re.IGNORECASE,
@@ -636,6 +642,8 @@ def _is_admin_console_exe(process_name: str | None) -> bool:
 
 def _is_risky_control_label(text: str) -> bool:
     if not text:
+        return False
+    if _BENIGN_SEARCH_LABEL_RE.match(text):
         return False
     rs = rust_module()
     fn = getattr(rs, "policy_is_risky_control_label", None) if rs is not None else None

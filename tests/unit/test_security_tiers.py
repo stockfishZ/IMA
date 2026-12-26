@@ -398,6 +398,61 @@ def test_turbo_still_gates_risky_control_labels(tmp_path: Path, risky_label: str
     assert key_d.allowed is True and key_d.requires_approval is True
 
 
+@pytest.mark.parametrize(
+    "benign_label",
+    [
+        "Submit search",
+        "Submit Google search",
+        "Submit query",
+        "Submit URL",
+        "Apply filter",
+        "Confirm search",
+    ],
+)
+def test_turbo_auto_approves_benign_search_labels(tmp_path: Path, benign_label: str) -> None:
+    from ima.actions import policy as policy_mod
+
+    assert policy_mod._is_risky_control_label(benign_label) is False  # noqa: SLF001
+
+    settings = _make_settings(tmp_path)
+    win = _ltspice_win()
+    policy = ActionPolicy(settings, security_tier="turbo")
+
+    key_d = policy.evaluate(
+        _prop(ActionType.PRESS_KEY, {"keys": "Enter", "label": benign_label}, label=benign_label, window=win)
+    )
+    assert key_d.allowed is True and key_d.requires_approval is False
+
+    click_d = policy.evaluate(
+        _prop(ActionType.CLICK, {"x": 20, "y": 20, "element_name": benign_label}, label=benign_label, window=win)
+    )
+    assert click_d.allowed is True and click_d.requires_approval is False
+
+
+@pytest.mark.parametrize(
+    "risky_submit_label",
+    ["Submit", "Submit order", "Submit payment", "Submit form", "Send email", "Delete", "Buy"],
+)
+def test_turbo_still_gates_risky_submit_variants(tmp_path: Path, risky_submit_label: str) -> None:
+    from ima.actions import policy as policy_mod
+
+    assert policy_mod._is_risky_control_label(risky_submit_label) is True  # noqa: SLF001
+
+    settings = _make_settings(tmp_path)
+    win = _ltspice_win()
+    policy = ActionPolicy(settings, security_tier="turbo")
+
+    key_d = policy.evaluate(
+        _prop(ActionType.PRESS_KEY, {"keys": "Enter", "label": risky_submit_label}, label=risky_submit_label, window=win)
+    )
+    assert key_d.allowed is True and key_d.requires_approval is True
+
+    click_d = policy.evaluate(
+        _prop(ActionType.CLICK, {"x": 20, "y": 20, "element_name": risky_submit_label}, label=risky_submit_label, window=win)
+    )
+    assert click_d.allowed is True and click_d.requires_approval is True
+
+
 def test_turbo_still_gates_terminal_gui_and_auto_approves_everyday_actions(tmp_path: Path) -> None:
     settings = _make_settings(tmp_path)
     term = _terminal_win()

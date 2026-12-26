@@ -104,6 +104,16 @@ fn risky_control_re() -> &'static Regex {
     })
 }
 
+fn benign_search_label_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^\s*(?:submit|confirm|apply|send)\s+(?:the\s+)?(?:(?:google|web|youtube|browser|page)\s+)?(?:search|query|url|address|location|filter|lookup)(?:\s+(?:bar|box|query|field|input))?\s*$",
+        )
+        .expect("valid benign search re")
+    })
+}
+
 fn password_field_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -224,6 +234,9 @@ pub fn is_admin_console_exe(process_name: &str) -> bool {
 }
 
 pub fn is_risky_control_label(text: &str) -> bool {
+    if benign_search_label_re().is_match(text) {
+        return false;
+    }
     risky_control_re().is_match(text)
 }
 
