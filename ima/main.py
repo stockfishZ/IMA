@@ -104,6 +104,8 @@ from ima.controller.prompt_helpers import (
     _should_attach_screen,
     _strip_ui_controls_block,
 )
+from ima.controller.steering import SteeringMailbox
+from ima.controller.task_state import TaskStateLedger
 from ima.controller.tools import (
     IMA_TOOLS,
     _WORK_CAPTURE_MIN_MAX_EDGE,
@@ -131,6 +133,8 @@ class ImaController(
     _tts_speaking_signal = Signal(bool)
     _cursor_signal = Signal(int, int, bool, str)
     _takeover_signal = Signal(str)
+    _steer_hud_signal = Signal(bool, str, bool)
+    _steer_text_signal = Signal(str)
     audio_rms_changed = Signal(float)
 
     def __init__(
@@ -165,6 +169,8 @@ class ImaController(
         change_gate: ChangeGate | None = None,
         acting_lock: ActingLock | None = None,
         takeover_monitor: TakeoverMonitor | None = None,
+        mic_hub: Any = None,
+        steer_listener: Any = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -230,6 +236,7 @@ class ImaController(
             cursor_callback=self._on_cursor_action_from_thread,
             abort_event=self._turn_cancel_event,
         )
+        self._bind_turn_cancel(self._turn_cancel_event)
         self._has_real_pointer = (
             executor is None
             or isinstance(getattr(self.executor, "_pointer", None), _DefaultPointerBackend)
@@ -237,6 +244,10 @@ class ImaController(
         self._acting_lock = acting_lock or ActingLock(self.settings.data_dir / "acting.lock")
         self._takeover_monitor: TakeoverMonitor | None = takeover_monitor
         self._takeover_monitor_injected = takeover_monitor is not None
+        if self._takeover_monitor is not None:
+            own_checker_setter = getattr(self._takeover_monitor, "set_own_window_checker", None)
+            if callable(own_checker_setter):
+                own_checker_setter(input_win32.is_own_window)
         default_root = (
             self.settings.allowed_project_roots[0]
             if self.settings.allowed_project_roots
@@ -358,6 +369,15 @@ class ImaController(
         self._record_cancel_event = threading.Event()
         self._active_turn_task: asyncio.Task[Any] | None = None
         self._active_turn_clock: TurnClock | None = None
+        self._active_steering_mailbox: SteeringMailbox | None = None
+        self._active_turn_state: Any = None
+        self._last_task_ledger: TaskStateLedger | None = None
+        self._last_task_ledger_at: float | None = None
+        self._mic_hub: Any = mic_hub
+        self._mic_hub_injected: bool = mic_hub is not None
+        self._steer_listener: Any = steer_listener
+        self._steer_listener_injected: bool = steer_listener is not None
+        self._steer_voice_capture_active: bool = False
         self._tts_task: asyncio.Task[Any] | None = None
         self._tts_gen = 0
         self._tts_speaking_allowed = False
@@ -409,6 +429,8 @@ class ImaController(
         self._tts_speaking_signal.connect(self._on_tts_speaking_qt)
         self._cursor_signal.connect(self._on_cursor_qt)
         self._takeover_signal.connect(self._on_takeover_qt)
+        self._steer_hud_signal.connect(self._on_steer_hud_qt)
+        self._steer_text_signal.connect(self._on_steer_text_qt)
         self.audio_rms_changed.connect(self._forward_audio_rms_to_ui)
 
         self.orb.clicked.connect(self._on_orb_clicked)
@@ -544,6 +566,193 @@ class ImaController(
         if waiter is not None and not waiter.done():
             waiter.cancel()
 
+    def _bind_turn_cancel(self, turn_cancel: threading.Event) -> None:
+        """Bind the active turn cancellation event onto controller and ActionExecutor."""
+        self._turn_cancel_event = turn_cancel
+        setter = getattr(self.executor, "set_abort_event", None)
+        if callable(setter):
+            setter(turn_cancel)
+
+    def _start_steer_listener_if_enabled(self) -> bool:
+        """Start background live-steering listener during Work Mode turns when available."""
+        if self._stopped or not bool(getattr(self.settings, "live_steering_enabled", True)):
+            return False
+        if self._steer_listener is not None:
+            try:
+                if hasattr(self._steer_listener, "set_muted"):
+                    self._steer_listener.set_muted(bool(self.tts.is_speaking))
+                self._steer_listener.start()
+                self._on_steer_hud_qt(True, "", False)
+                return True
+            except Exception as exc:
+                log.debug("SteerListener start skipped: %s", exc)
+                return False
+
+        if self.local_stt is None or not callable(getattr(self.local_stt, "available", None)):
+            return False
+        try:
+            if not self.local_stt.available():
+                return False
+        except Exception:
+            return False
+
+        try:
+            from ima.audio.mic_hub import MicHub
+            from ima.audio.steer_listener import SteerListener
+        except ImportError:
+            return False
+
+        try:
+            if self._mic_hub is None:
+                self._mic_hub = MicHub(
+                    sample_rate=16000,
+                    blocksize=512,
+                    shared_ring=getattr(self.wake_word, "shared_ring", None),
+                    device=self.settings.mic_device or None,
+                )
+            if not getattr(self._mic_hub, "is_running", False):
+                self._mic_hub.start()
+            self._steer_listener = SteerListener(
+                self._mic_hub,
+                self.local_stt,
+                on_voice_hold=self.on_steer_voice_hold,
+                on_voice_release=self.on_steer_voice_release,
+                on_partial=self._on_steer_partial_from_thread,
+                on_steer_text=self._on_steer_text_from_thread,
+            )
+            if hasattr(self._steer_listener, "set_muted"):
+                self._steer_listener.set_muted(bool(self.tts.is_speaking))
+            self._steer_listener.start()
+            self._on_steer_hud_qt(True, "", False)
+            return True
+        except Exception as exc:
+            log.debug("Live steering listener unavailable: %s", exc)
+            return False
+
+    def _stop_steer_listener(self) -> None:
+        """Stop background live-steering listener cleanly."""
+        listener = self._steer_listener
+        if listener is not None:
+            try:
+                listener.stop()
+            except Exception as exc:
+                log.debug("SteerListener stop skipped: %s", exc)
+            if not self._steer_listener_injected:
+                self._steer_listener = None
+        self._on_steer_hud_qt(False, "", False)
+
+    def _is_active_work_or_tool_loop(self) -> bool:
+        """Return True when an active Work or tool-loop turn can accept live steering."""
+        if self._active_steering_mailbox is None or self._turn_cancel_event.is_set():
+            return False
+        task = self._active_turn_task
+        if task is None or task.done():
+            return False
+        state = self._active_turn_state
+        if state is not None and (getattr(state, "is_work_mode", False) or getattr(state, "use_agent_loop", False)):
+            return True
+        return self.assistant_mode == AssistantMode.WORK
+
+    def steer_active_turn(self, text: str) -> bool:
+        """Inject live steering text into the active turn without cancelling the turn task."""
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return False
+        mailbox = self._active_steering_mailbox
+        if mailbox is None or self._turn_cancel_event.is_set():
+            return False
+        if not mailbox.enqueue_steer(clean):
+            return False
+        if self.gateway_client is not None:
+            self.gateway_client.abort()
+        set_steer = getattr(self.hud, "set_steer_listening", None)
+        if callable(set_steer):
+            set_steer(True, clean, False)
+        if hasattr(self.hud, "show_work_step") and (
+            self.assistant_mode == AssistantMode.WORK
+            or bool(getattr(self._active_turn_state, "use_agent_loop", False))
+        ):
+            self.hud.show_work_step("Adjusting plan…", anchor_center=self.orb.center_point())
+        return True
+
+    def on_steer_voice_hold(self) -> None:
+        """Thread-safe voice onset hook pausing the next Win32 click (<50 ms)."""
+        mailbox = self._active_steering_mailbox
+        if mailbox is not None:
+            mailbox.set_voice_hold(True)
+        self._steer_hud_signal.emit(True, "", True)
+
+    def on_steer_voice_release(self) -> None:
+        """Thread-safe voice hold release hook resuming seamlessly if no steer arrived."""
+        mailbox = self._active_steering_mailbox
+        if mailbox is not None:
+            mailbox.set_voice_hold(False)
+        self._steer_hud_signal.emit(True, "", False)
+
+    def _on_steer_partial_from_thread(self, text: str) -> None:
+        clean = " ".join(str(text or "").split())
+        self._steer_hud_signal.emit(True, clean, True)
+
+    def _on_steer_text_from_thread(self, text: str) -> None:
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            self.on_steer_voice_release()
+            return
+        mailbox = self._active_steering_mailbox
+        if mailbox is not None and not self._turn_cancel_event.is_set():
+            mailbox.enqueue_steer(clean)
+        self._steer_text_signal.emit(clean)
+
+    def _on_steer_hud_qt(self, active: bool, partial: str, holding: bool) -> None:
+        set_steer = getattr(self.hud, "set_steer_listening", None)
+        if callable(set_steer):
+            set_steer(bool(active), str(partial or ""), bool(holding))
+
+    def _on_steer_text_qt(self, text: str) -> None:
+        clean = " ".join(str(text or "").split())
+        if not clean:
+            return
+        mailbox = self._active_steering_mailbox
+        if mailbox is not None and not self._turn_cancel_event.is_set():
+            if not mailbox.has_pending_steer():
+                mailbox.enqueue_steer(clean)
+            if self.gateway_client is not None:
+                self.gateway_client.abort()
+            self._on_steer_hud_qt(True, clean, False)
+            if hasattr(self.hud, "show_work_step"):
+                self.hud.show_work_step("Adjusting plan…", anchor_center=self.orb.center_point())
+
+    async def _capture_steering_voice_for_active_turn(self, source: str = "wake_word") -> None:
+        """Capture a short steering utterance while holding an active Work/tool turn."""
+        if self._steer_voice_capture_active:
+            return
+        self._steer_voice_capture_active = True
+        self.wake_word.pause()
+        self._on_steer_hud_qt(True, "Listening…", True)
+        try:
+            max_s = min(12.0, float(getattr(self.settings, "vad_max_record_seconds", 40.0) or 12.0))
+            wav_bytes = await asyncio.to_thread(
+                self.recorder.record_until_silence, max_s, self._turn_cancel_event
+            )
+            if not wav_bytes or self._turn_cancel_event.is_set() or self._active_steering_mailbox is None:
+                self.on_steer_voice_release()
+                return
+            transcript = await self._transcribe_voice(wav_bytes, skip_local=False)
+            clean = str(transcript or "").strip()
+            if clean:
+                self.steer_active_turn(clean)
+            else:
+                self.on_steer_voice_release()
+        except asyncio.CancelledError:
+            self.on_steer_voice_release()
+            raise
+        except Exception as exc:
+            log.debug("Voice steer capture (%s) skipped: %s", source, exc)
+            self.on_steer_voice_release()
+        finally:
+            self._steer_voice_capture_active = False
+            self.wake_word.resume()
+
     def _ensure_takeover_armed(self) -> None:
         if not self.settings.agent_takeover_enabled:
             return
@@ -560,6 +769,9 @@ class ImaController(
                 motion_jitter_px=self.settings.takeover_motion_jitter_px,
                 ignore_modifier_keys=self.settings.takeover_ignore_modifier_keys,
             )
+            own_checker_setter = getattr(self._takeover_monitor, "set_own_window_checker", None)
+            if callable(own_checker_setter):
+                own_checker_setter(input_win32.is_own_window)
         if not self._takeover_monitor.running:
             started = self._takeover_monitor.start()
             if not started:
@@ -616,6 +828,14 @@ class ImaController(
         close_tts = getattr(self.tts, "close", None)
         if callable(close_tts):
             close_tts()
+        self._stop_steer_listener()
+        if self._mic_hub is not None:
+            try:
+                self._mic_hub.stop()
+            except Exception:
+                pass
+            if not self._mic_hub_injected:
+                self._mic_hub = None
         self._stop_takeover_monitor()
         self._acting_lock.release()
         self.executor.kill_active()
@@ -646,6 +866,12 @@ class ImaController(
         self._turn_cancel_event.set()
         self._reset_audio_level()
         self._stop_tts()
+        self._stop_steer_listener()
+        if self._mic_hub is not None:
+            try:
+                self._mic_hub.stop()
+            except Exception:
+                pass
         self._stop_takeover_monitor()
         self._acting_lock.release()
         self.executor.kill_active()
@@ -726,12 +952,22 @@ class ImaController(
         self._tts_gen += 1
         self._tts_speaking_allowed = False
         self.tts.stop()
+        if self._steer_listener is not None and hasattr(self._steer_listener, "set_muted"):
+            try:
+                self._steer_listener.set_muted(False)
+            except Exception:
+                pass
         self._tts_speaking_signal.emit(False)
 
     def _on_tts_speaking_qt(self, speaking: bool) -> None:
         want = bool(speaking)
         if want and (not self.tts.enabled or not self._tts_speaking_allowed):
             return
+        if self._steer_listener is not None and hasattr(self._steer_listener, "set_muted"):
+            try:
+                self._steer_listener.set_muted(want)
+            except Exception:
+                pass
         if hasattr(self.hud, "set_speaking"):
             self.hud.set_speaking(want)
 
@@ -818,6 +1054,14 @@ class ImaController(
     def _on_takeover_qt(self, reason: str) -> None:
         """Cancel active agent turn safely when the human takes control of mouse/keyboard."""
         log.info("Human takeover detected (%s); pausing agent turn", reason)
+        active_state = self._active_turn_state
+        active_ledger = getattr(active_state, "ledger", None) if active_state is not None else None
+        if isinstance(active_ledger, TaskStateLedger):
+            active_ledger.paused_reason = f"Paused — you took control ({reason or 'human_takeover'})"
+            active_ledger.updated_at = time.monotonic()
+            self._last_task_ledger = active_ledger
+            self._last_task_ledger_at = time.monotonic()
+        self._stop_steer_listener()
         if hasattr(self, "aura_overlay") and self.aura_overlay is not None:
             self.aura_overlay.set_mode("paused")
         self._work_pill_hide_timer.stop()
@@ -1149,6 +1393,13 @@ class ImaController(
         self.open_chat_hud()
 
     def _on_wake_qt(self, source: str) -> None:
+        # Hold active Work/tool loop and capture steering voice instead of wiping context
+        if self._is_active_work_or_tool_loop() and bool(getattr(self.settings, "live_steering_enabled", True)):
+            self._work_pill_hide_timer.stop()
+            self._stop_tts()
+            self.on_steer_voice_hold()
+            self._schedule_coro(self._capture_steering_voice_for_active_turn(source=source))
+            return
         # Instant barge-in on wake word / Alt+Space / orb click
         self._work_pill_hide_timer.stop()
         self._maybe_prewarm_client()
@@ -1167,6 +1418,8 @@ class ImaController(
     def _on_hud_prompt_submitted(self, prompt: str) -> None:
         clean = (prompt or "").strip()
         if not clean:
+            return
+        if self._is_active_work_or_tool_loop() and self.steer_active_turn(clean):
             return
         self._work_pill_hide_timer.stop()
         self._stop_tts()

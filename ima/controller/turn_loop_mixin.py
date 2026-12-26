@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import threading
+import time
 from typing import Any
 
 from ima.actions.browser_cdp import is_cdp_available
@@ -24,17 +25,25 @@ from ima.controller.prompt_helpers import (
     _append_task_state_block,
     _client_model_name,
     _explicit_screen_look_request,
+    _format_capture_user_message,
     _prune_loop_images_and_ui,
     _should_attach_screen,
     _should_extract_ui,
     compact_loop_messages,
     estimate_loop_tokens,
 )
+from ima.controller.steering import (
+    SteeringMailbox,
+    format_live_steering_message,
+    get_cursor_pos_safe,
+    should_refresh_voice_capture,
+)
 from ima.controller.task_state import (
     DEFAULT_LEDGER_TTL_S,
     OscillationTracker,
     TaskStateLedger,
     is_continuation_prompt,
+    should_rehydrate_interrupted_ledger,
 )
 from ima.controller.tool_dispatch import (
     ToolDispatchMixin,
@@ -45,7 +54,7 @@ from ima.controller.tool_dispatch import (
     salvage_leaked_tool_calls,
     strip_leaked_tool_markup,
 )
-from ima.controller.tools import MAX_TOOL_ROUNDS, get_tools_for_mode
+from ima.controller.tools import MAX_TOOL_ROUNDS, _WORK_CAPTURE_MIN_MAX_EDGE, get_tools_for_mode
 from ima.memory.context_builder import is_poisoned_tool_markup
 from ima.models import ActionProposal, AssistantMode, AssistantReply, CaptureResult, ImaState
 from ima.telemetry.clock import TurnClock
@@ -203,13 +212,18 @@ class TurnLoopMixin(ToolDispatchMixin):
         turn_clock = TurnClock(session_id=self.session_id)
         turn_cancel = threading.Event()
         self._record_cancel_event = turn_cancel
-        self._turn_cancel_event = turn_cancel
+        if hasattr(self, "_bind_turn_cancel"):
+            self._bind_turn_cancel(turn_cancel)
+        else:
+            self._turn_cancel_event = turn_cancel
         self.orb.set_state(ImaState.LISTENING)
         need_ui = self.assistant_mode == AssistantMode.WORK
         save_cap = not need_ui
 
         capture: CaptureResult | None = None
         self._last_foreground_window = None
+        capture_start_mono = time.monotonic()
+        initial_cursor_pos = get_cursor_pos_safe()
         pre_checked = False
         if hasattr(self.capturer, "get_foreground_window"):
             try:
@@ -245,6 +259,7 @@ class TurnLoopMixin(ToolDispatchMixin):
 
         capture_task: asyncio.Task[tuple[CaptureResult | None, bool]] | None = None
         if capture is None:
+            capture_start_mono = time.monotonic()
             capture_task = asyncio.create_task(
                 self._capture_screen_safe(
                     turn_clock=turn_clock, extract_ui=need_ui, check_change_gate=False, save=save_cap
@@ -315,6 +330,56 @@ class TurnLoopMixin(ToolDispatchMixin):
             self.hud.hide_animated()
             self._set_idle_or_offline()
             return None
+
+        # Phase 2B: End-of-speech capture freshness check (>1.5s elapsed, HWND changed, or cursor moved >80px)
+        ref_cap = capture
+        if ref_cap is None and capture_task is not None and capture_task.done() and not capture_task.cancelled():
+            try:
+                done_cap, _done_blk = capture_task.result()
+                ref_cap = done_cap
+            except Exception:
+                ref_cap = None
+        ref_mono = getattr(ref_cap, "captured_at_monotonic", None)
+        elapsed_since_cap = max(
+            0.0,
+            time.monotonic() - (float(ref_mono) if isinstance(ref_mono, (int, float)) else capture_start_mono),
+        )
+        ref_hwnd = (
+            getattr(getattr(ref_cap, "window", None), "hwnd", None)
+            or getattr(self._last_foreground_window, "hwnd", None)
+        )
+        ref_cursor = getattr(ref_cap, "cursor_pos", None) or initial_cursor_pos
+        curr_hwnd: int | None = None
+        if hasattr(self.capturer, "get_foreground_window"):
+            try:
+                curr_win = await asyncio.to_thread(self.capturer.get_foreground_window)
+                curr_hwnd = getattr(curr_win, "hwnd", None)
+                blocked_now, reason_now = self.privacy_guard.check_window(curr_win)
+                if blocked_now:
+                    await self._cancel_task_quietly(capture_task)
+                    self._disable_live_mic_quietly()
+                    self._handle_privacy_block(PrivacyBlockedError(reason_now or "Privacy Shield blocked capture", curr_win))
+                    return None
+                self._last_foreground_window = curr_win
+            except CaptureError as exc:
+                log.debug("Post-speech foreground check skipped: %s", exc)
+        curr_cursor = get_cursor_pos_safe()
+        need_fresh_cap, refresh_reason = should_refresh_voice_capture(
+            elapsed_s=elapsed_since_cap,
+            initial_hwnd=ref_hwnd,
+            current_hwnd=curr_hwnd,
+            initial_cursor=ref_cursor,
+            current_cursor=curr_cursor,
+        )
+        if need_fresh_cap:
+            log.debug("Refreshing end-of-speech capture (%s)", refresh_reason)
+            await self._cancel_task_quietly(capture_task)
+            capture = None
+            capture_task = asyncio.create_task(
+                self._capture_screen_safe(
+                    turn_clock=turn_clock, extract_ui=need_ui, check_change_gate=False, save=False
+                )
+            )
 
         self.orb.set_state(ImaState.THINKING)
         self.hud.show_thinking("Transcribing…", anchor_center=self.orb.center_point())
@@ -394,6 +459,8 @@ class TurnLoopMixin(ToolDispatchMixin):
         live_thoughts_enabled: bool,
         active_cap: CaptureResult | None = None,
         speculative_tasks: dict[str, tuple[ActionProposal | None, asyncio.Task[Any]]] | None = None,
+        steering: SteeringMailbox | None = None,
+        turn_cancel: threading.Event | None = None,
     ) -> tuple[str, list[dict[str, Any]], dict[str, Any] | None]:
         """Consume ``stream_chat`` under 20 s idle / 60 s total watchdog with Tier-0 mid-stream speculation."""
         idle_s = float(getattr(self, "_stream_idle_timeout_s", _STREAM_IDLE_TIMEOUT_S))
@@ -406,16 +473,65 @@ class TurnLoopMixin(ToolDispatchMixin):
         started_stream_ui = False
         last_thought = ""
 
+        async def _watch_interrupt() -> str:
+            while True:
+                if turn_cancel is not None and turn_cancel.is_set():
+                    return "cancel"
+                if steering is not None and steering.has_pending_steer():
+                    return "steer"
+                await asyncio.sleep(0.02)
+
         agen = self.gateway_client.stream_chat(messages, **stream_kwargs).__aiter__()
+        watch_task: asyncio.Task[str] | None = (
+            asyncio.create_task(_watch_interrupt()) if (steering is not None or turn_cancel is not None) else None
+        )
         try:
             while True:
+                if turn_cancel is not None and turn_cancel.is_set():
+                    if self.gateway_client is not None:
+                        self.gateway_client.abort()
+                    await self._cancel_speculative_tasks(speculative_tasks)
+                    return round_text, [], {"type": "error", "kind": "aborted", "message": "Turn cancelled"}
+                if steering is not None and steering.has_pending_steer():
+                    if self.gateway_client is not None:
+                        self.gateway_client.abort()
+                    await self._cancel_speculative_tasks(speculative_tasks)
+                    return round_text, [], {"type": "preempted", "kind": "steer_preempt"}
+
                 remaining = total_deadline - loop.time()
                 if remaining <= 0.0:
                     raise asyncio.TimeoutError("total stream timeout")
-                try:
-                    event = await asyncio.wait_for(agen.__anext__(), timeout=min(max(0.05, idle_s), remaining))
-                except StopAsyncIteration:
-                    break
+                step_timeout = min(max(0.05, idle_s), remaining)
+                if watch_task is None:
+                    try:
+                        event = await asyncio.wait_for(agen.__anext__(), timeout=step_timeout)
+                    except StopAsyncIteration:
+                        break
+                else:
+                    next_task: asyncio.Task[Any] = asyncio.create_task(agen.__anext__())
+                    done, _pending = await asyncio.wait(
+                        {next_task, watch_task},
+                        timeout=step_timeout,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if not done:
+                        next_task.cancel()
+                        await asyncio.gather(next_task, return_exceptions=True)
+                        raise asyncio.TimeoutError("idle stream timeout")
+                    if watch_task in done and next_task not in done:
+                        next_task.cancel()
+                        await asyncio.gather(next_task, return_exceptions=True)
+                        reason = watch_task.result()
+                        if self.gateway_client is not None:
+                            self.gateway_client.abort()
+                        await self._cancel_speculative_tasks(speculative_tasks)
+                        if reason == "steer" and (turn_cancel is None or not turn_cancel.is_set()):
+                            return round_text, [], {"type": "preempted", "kind": "steer_preempt"}
+                        return round_text, [], {"type": "error", "kind": "aborted", "message": "Turn cancelled"}
+                    try:
+                        event = next_task.result()
+                    except StopAsyncIteration:
+                        break
 
                 if clock.headers_t is None:
                     clock.mark_headers_received()
@@ -451,6 +567,13 @@ class TurnLoopMixin(ToolDispatchMixin):
                     round_tool_events.append(event)
                 elif ev_type == "error":
                     await self._cancel_speculative_tasks(speculative_tasks)
+                    if (
+                        str(event.get("kind") or "") == "aborted"
+                        and steering is not None
+                        and steering.has_pending_steer()
+                        and (turn_cancel is None or not turn_cancel.is_set())
+                    ):
+                        return round_text, [], {"type": "preempted", "kind": "steer_preempt"}
                     return round_text, round_tool_events, event
                 elif ev_type == "done":
                     clock.add_usage(event.get("usage"), model=_client_model_name(self.gateway_client))
@@ -468,6 +591,10 @@ class TurnLoopMixin(ToolDispatchMixin):
             await self._cancel_speculative_tasks(speculative_tasks)
             raise
         finally:
+            if watch_task is not None:
+                if not watch_task.done():
+                    watch_task.cancel()
+                await asyncio.gather(watch_task, return_exceptions=True)
             aclose = getattr(agen, "aclose", None)
             if callable(aclose):
                 try:
@@ -475,6 +602,125 @@ class TurnLoopMixin(ToolDispatchMixin):
                 except Exception:
                     pass
         return round_text, round_tool_events, None
+
+    async def _consume_live_steering(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        state: TurnLoopState,
+        clock: TurnClock,
+        round_idx: int,
+    ) -> str:
+        """Drain pending live user steering, refresh screen, update ledger, and inject into live messages.
+
+        Returns ``'none'``, ``'stop'``, or ``'steered'``.
+        """
+        steer_text = state.steering.drain_steers()
+        if not steer_text:
+            return "none"
+
+        if self.settings.instant_commands_enabled:
+            ctrl_cmd = self.instant_matcher.match_control(steer_text)
+            if ctrl_cmd is not None and ctrl_cmd.kind in ("stop", "cancel", "mute"):
+                state.ledger.paused_reason = f"Stopped by user ({ctrl_cmd.matched_phrase or ctrl_cmd.kind})"
+                state.ledger.updated_at = time.monotonic()
+                self._last_task_ledger = state.ledger
+                self._last_task_ledger_at = time.monotonic()
+                if ctrl_cmd.kind == "mute":
+                    self.set_muted(True)
+                    state.turn_cancel.set()
+                    state.stop_loop_early = True
+                    self._set_idle_or_offline()
+                else:
+                    state.turn_cancel.set()
+                    state.stop_loop_early = True
+                    self._execute_local_control(ctrl_cmd, turn_clock=clock)
+                return "stop"
+
+        self.orb.set_state(ImaState.THINKING)
+        if hasattr(self.hud, "show_work_step") and (state.is_work_mode or state.use_agent_loop):
+            self.hud.show_work_step("Adjusting plan…", anchor_center=self.orb.center_point())
+        else:
+            self.hud.show_thinking("Adjusting plan…", detail=steer_text, anchor_center=self.orb.center_point())
+        set_steer_hud = getattr(self.hud, "set_steer_listening", None)
+        if callable(set_steer_hud):
+            set_steer_hud(True, "", False)
+
+        fresh_cap, blocked = await self._capture_screen_safe(
+            turn_clock=clock,
+            extract_ui=True,
+            check_change_gate=False,
+            max_edge=(
+                max(int(self.settings.capture_max_edge), _WORK_CAPTURE_MIN_MAX_EDGE)
+                if (state.is_work_mode or state.use_agent_loop)
+                else None
+            ),
+            save=False,
+        )
+        if blocked:
+            state.ledger.paused_reason = "Blocked by Privacy Shield during steering"
+            state.ledger.updated_at = time.monotonic()
+            self._last_task_ledger = state.ledger
+            self._last_task_ledger_at = time.monotonic()
+            state.turn_cancel.set()
+            state.stop_loop_early = True
+            return "stop"
+
+        if fresh_cap is not None:
+            if fresh_cap.ui_elements is None:
+                fresh_cap.ui_elements = await asyncio.to_thread(extract_ui_for_capture, fresh_cap)
+            await asyncio.to_thread(supplement_ocr_if_sparse, fresh_cap)
+            state.capture = fresh_cap
+            state.effective_capture = fresh_cap
+            self._last_capture = fresh_cap
+            self._last_inspect_crop = None
+            self._sync_refined_cache_window(fresh_cap)
+            state.last_ui_table = getattr(fresh_cap, "ui_elements", None)
+            win = getattr(fresh_cap, "window", None)
+            state.last_ui_hwnd = int(win.hwnd) if win is not None else None
+            win_title = _capture_window_title(fresh_cap)
+            if win_title:
+                state.ledger.active_window = win_title
+
+        state.ledger.apply_live_steer(steer_text)
+        state.osc_tracker.reset()
+        state.no_change_streak = 0
+        state.last_gui_sig = None
+        state.zero_progress_warned = False
+        state.recent_gui_clicks.clear()
+        state.not_found_counts.clear()
+        state.distress.record_progress(new_subgoal=True)
+        state.steer_count += 1
+
+        steer_block = format_live_steering_message(steer_text)
+        if messages and messages[-1].get("role") == "user":
+            messages.append({"role": "assistant", "content": "(paused for live user steering)"})
+        if fresh_cap is not None:
+            messages.append(_format_capture_user_message(fresh_cap, steer_block))
+        else:
+            messages.append({"role": "user", "content": [{"type": "text", "text": steer_block}]})
+        _prune_loop_images_and_ui(messages)
+        _append_task_state_block(messages, state.ledger.render_prompt_block())
+
+        steer_win = (
+            fresh_cap.window
+            if fresh_cap is not None
+            else (state.capture.window if state.capture is not None else None)
+        )
+        self.store.add_message(
+            self.session_id,
+            "user",
+            steer_text,
+            has_image=fresh_cap is not None,
+            screenshot_path=fresh_cap.saved_path if fresh_cap is not None else None,
+            app_name=steer_win.process_name if steer_win is not None else None,
+            window_title=steer_win.title if steer_win is not None else None,
+        )
+
+        max_round_cap = max(int(self.settings.agent_max_steps) + 12, 48)
+        if round_idx >= state.max_rounds - 3:
+            state.max_rounds = min(max_round_cap, state.max_rounds + 4)
+        return "steered"
 
     async def submit_prompt(
         self,
@@ -512,7 +758,10 @@ class TurnLoopMixin(ToolDispatchMixin):
 
         is_work_mode = self.assistant_mode == AssistantMode.WORK
         turn_cancel = threading.Event()
-        self._turn_cancel_event = turn_cancel
+        if hasattr(self, "_bind_turn_cancel"):
+            self._bind_turn_cancel(turn_cancel)
+        else:
+            self._turn_cancel_event = turn_cancel
         if hasattr(self.executor, "clear_kill"):
             self.executor.clear_kill()
 
@@ -571,9 +820,13 @@ class TurnLoopMixin(ToolDispatchMixin):
             effective_capture = None
             dedup_omitted = True
 
+        need_guide_ocr = bool(getattr(self.settings, "guide_overlay_enabled", True)) and (
+            _should_extract_ui(text_prompt)
+            or (effective_capture is not None and effective_capture.ui_elements is not None)
+        )
         if effective_capture is not None and effective_capture.ui_elements is None and (is_work_mode or _should_extract_ui(text_prompt)):
             effective_capture.ui_elements = await asyncio.to_thread(extract_ui_for_capture, effective_capture)
-        if effective_capture is not None and is_work_mode:
+        if effective_capture is not None and (is_work_mode or need_guide_ocr):
             await asyncio.to_thread(supplement_ocr_if_sparse, effective_capture)
 
         if _accepts_kwarg(self.context_builder.build_messages, "assistant_mode"):
@@ -615,12 +868,25 @@ class TurnLoopMixin(ToolDispatchMixin):
 
         initial_win_title = _capture_window_title(capture) or _capture_window_title(effective_capture)
         prev_ledger = getattr(self, "_last_task_ledger", None)
-        if (
+        prev_ledger_at = getattr(self, "_last_task_ledger_at", None)
+        if isinstance(prev_ledger, TaskStateLedger):
+            elapsed_since_ledger = (
+                max(0.0, time.monotonic() - float(prev_ledger_at))
+                if isinstance(prev_ledger_at, (int, float))
+                else max(0.0, time.monotonic() - float(prev_ledger.updated_at))
+            )
+        else:
+            elapsed_since_ledger = float("inf")
+        rehydrate_interrupted = isinstance(prev_ledger, TaskStateLedger) and should_rehydrate_interrupted_ledger(
+            prev_ledger, elapsed_since_ledger, text_prompt
+        )
+        rehydrate_continuation = (
             isinstance(prev_ledger, TaskStateLedger)
             and bool(prev_ledger.paused_reason)
             and prev_ledger.is_fresh(DEFAULT_LEDGER_TTL_S)
             and is_continuation_prompt(text_prompt)
-        ):
+        )
+        if isinstance(prev_ledger, TaskStateLedger) and (rehydrate_interrupted or rehydrate_continuation):
             ledger = TaskStateLedger(
                 goal=prev_ledger.goal or text_prompt,
                 entries=list(prev_ledger.entries),
@@ -633,12 +899,15 @@ class TurnLoopMixin(ToolDispatchMixin):
                 max_entries=prev_ledger.max_entries,
                 dropped_entries=prev_ledger.dropped_entries,
             )
+            if not is_continuation_prompt(text_prompt):
+                ledger.apply_live_steer(text_prompt)
             _append_task_state_block(messages, ledger.render_prompt_block())
         else:
             ledger = TaskStateLedger(goal=text_prompt, active_window=initial_win_title)
 
         initial_ui_win = getattr(effective_capture, "window", None) if effective_capture is not None else None
         escalation_model = str(getattr(self.settings, "escalation_model", "") or "").strip()
+        steering = SteeringMailbox()
         state = TurnLoopState(
             is_work_mode=is_work_mode,
             use_agent_loop=is_work_mode,
@@ -652,6 +921,7 @@ class TurnLoopMixin(ToolDispatchMixin):
             distress=DistressLadder(max_escalations_per_subgoal=2),
             turn_cancel=turn_cancel,
             safety_timeout_s=safety_timeout_s,
+            steering=steering,
             has_escalation_model=bool(escalation_model),
         )
 
@@ -702,12 +972,31 @@ class TurnLoopMixin(ToolDispatchMixin):
             self._stop_tts()
 
         prev_active_clock = self._active_turn_clock
+        prev_steering_mailbox = getattr(self, "_active_steering_mailbox", None)
+        prev_turn_state = getattr(self, "_active_turn_state", None)
         self._active_turn_clock = clock
+        self._active_steering_mailbox = steering
+        self._active_turn_state = state
+        steer_listener_started = False
+        if is_work_mode and hasattr(self, "_start_steer_listener_if_enabled"):
+            steer_listener_started = bool(self._start_steer_listener_if_enabled())
+        interrupted_by_cancel = False
         try:
             round_idx = 0
             while round_idx < state.max_rounds:
                 if turn_cancel.is_set():
                     return None
+                if not await state.steering.wait_if_voice_held(turn_cancel):
+                    return None
+                if state.steering.has_pending_steer():
+                    steer_outcome = await self._consume_live_steering(
+                        messages=messages,
+                        state=state,
+                        clock=clock,
+                        round_idx=round_idx,
+                    )
+                    if steer_outcome == "stop":
+                        return None
                 is_final_round = round_idx == state.max_rounds - 1
                 supports_tc = _accepts_explicit_kwarg(self.gateway_client.stream_chat, "tool_choice") and bool(
                     getattr(self.gateway_client, "_supports_tool_choice", True)
@@ -756,11 +1045,25 @@ class TurnLoopMixin(ToolDispatchMixin):
                     live_thoughts_enabled=live_thoughts_enabled,
                     active_cap=round_cap,
                     speculative_tasks=round_speculative,
+                    steering=state.steering,
+                    turn_cancel=turn_cancel,
                 )
                 if err_event is not None:
                     await self._cancel_speculative_tasks(round_speculative)
                     _abort_speech_stream()
                     kind = str(err_event.get("kind") or "")
+                    if kind == "steer_preempt" or (
+                        kind == "aborted" and state.steering.has_pending_steer() and not turn_cancel.is_set()
+                    ):
+                        steer_outcome = await self._consume_live_steering(
+                            messages=messages,
+                            state=state,
+                            clock=clock,
+                            round_idx=round_idx,
+                        )
+                        if steer_outcome == "stop":
+                            return None
+                        continue
                     if kind == "aborted":
                         turn_cancel.set()
                         return None
@@ -834,6 +1137,16 @@ class TurnLoopMixin(ToolDispatchMixin):
 
                 if not round_tool_events:
                     await self._cancel_speculative_tasks(round_speculative)
+                    if state.steering.has_pending_steer() and not turn_cancel.is_set():
+                        steer_outcome = await self._consume_live_steering(
+                            messages=messages,
+                            state=state,
+                            clock=clock,
+                            round_idx=round_idx,
+                        )
+                        if steer_outcome == "stop":
+                            return None
+                        continue
                     state.full_text = round_text
                     if not state.full_text.strip() and (is_work_mode or bool(state.ledger.entries)):
                         empty_reply = True
@@ -856,6 +1169,31 @@ class TurnLoopMixin(ToolDispatchMixin):
                     if turn_cancel.is_set():
                         return None
                     break
+                if state.steering.has_pending_steer():
+                    if results:
+                        if not is_work_mode and self.tts.enabled:
+                            _emit_speech(speech_chunker.finish())
+                        speech_chunker = IncrementalSpeechChunker()
+                        zoom_start = _append_round_tool_messages(
+                            messages,
+                            round_text=round_text,
+                            auto_read_pairs=pairs,
+                            auto_read_results=results,
+                            zoom_images=zooms,
+                            followup_user_msgs=followups,
+                        )
+                        _prune_loop_images_and_ui(messages, keep_zoom_from_idx=zoom_start)
+                    steer_outcome = await self._consume_live_steering(
+                        messages=messages,
+                        state=state,
+                        clock=clock,
+                        round_idx=round_idx,
+                    )
+                    if steer_outcome == "stop":
+                        return None
+                    if results:
+                        round_idx += 1
+                    continue
                 if repeated_deferred:
                     break
                 if results:
@@ -886,6 +1224,7 @@ class TurnLoopMixin(ToolDispatchMixin):
             if not completed_with_reply and not state.stop_loop_early and not turn_cancel.is_set() and round_idx >= state.max_rounds:
                 hit_step_cap = True
         except asyncio.CancelledError:
+            interrupted_by_cancel = True
             _abort_speech_stream()
             raise
         except GatewayError as exc:
@@ -901,7 +1240,21 @@ class TurnLoopMixin(ToolDispatchMixin):
             self._handle_turn_error(f"{exc} — still listening." if self._live_mic_active else str(exc))
             return None
         finally:
+            if steer_listener_started and hasattr(self, "_stop_steer_listener"):
+                self._stop_steer_listener()
             self._active_turn_clock = prev_active_clock
+            self._active_steering_mailbox = prev_steering_mailbox
+            self._active_turn_state = prev_turn_state
+            if not completed_with_reply:
+                if not state.ledger.paused_reason:
+                    if turn_cancel.is_set():
+                        state.ledger.paused_reason = "Interrupted by user"
+                    elif interrupted_by_cancel:
+                        state.ledger.paused_reason = "Cancelled"
+                if state.ledger.paused_reason:
+                    state.ledger.updated_at = time.monotonic()
+                    self._last_task_ledger = state.ledger
+                    self._last_task_ledger_at = time.monotonic()
             if state.takeover_armed:
                 self._set_takeover_armed(False)
             if state.holding_acting_lock:

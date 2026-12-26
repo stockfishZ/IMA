@@ -44,6 +44,7 @@ from ima.controller.task_state import (
     action_may_open_overlay,
     format_action_target,
 )
+from ima.controller.steering import SteeringMailbox
 from ima.controller.tools import (
     SEARCH_MEMORY_TOOL_NAME,
     _NOT_FOUND_ABORT_LIMIT,
@@ -83,6 +84,8 @@ _WINDOW_REFRESH_POWER_TOOLS = frozenset(
         ActionType.BROWSER_ACT,
     }
 )
+READ_SCREEN_TEXT_TOOL_NAME = "read_screen_text"
+
 _SPECULATIVE_TIER0_TOOLS = frozenset(
     {
         ActionType.READ_FILE.value,
@@ -92,6 +95,7 @@ _SPECULATIVE_TIER0_TOOLS = frozenset(
         ActionType.LIST_WINDOWS.value,
         ActionType.READ_CLIPBOARD.value,
         SEARCH_MEMORY_TOOL_NAME,
+        READ_SCREEN_TEXT_TOOL_NAME,
         ActionType.BROWSER_READ_DOM.value,
         ActionType.BROWSER_TABS.value,
     }
@@ -433,6 +437,35 @@ def execute_search_memory(store: Any, args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def execute_read_screen_text_tool(capture: CaptureResult | None, args: dict[str, Any] | None = None) -> str:
+    """Tier-0 read-only screen text extraction via lazy desktop_tools.execute_read_screen_text."""
+    if capture is None:
+        return "Screen text unavailable: no active screenshot capture."
+    raw_max = _coerce_int(args.get("max_chars")) if isinstance(args, dict) else None
+    max_chars = max(200, min(16000, raw_max if raw_max is not None else 4000))
+    try:
+        from ima.actions import desktop_tools
+
+        fn = getattr(desktop_tools, "execute_read_screen_text", None)
+    except Exception as exc:
+        return f"read_screen_text unavailable: {exc}"
+    if not callable(fn):
+        return "read_screen_text unavailable: execute_read_screen_text is not available."
+    try:
+        result = fn(capture, max_chars=max_chars)
+    except Exception as exc:
+        return f"read_screen_text failed: {exc}"
+    if isinstance(result, dict):
+        if result.get("error") and not result.get("text"):
+            return f"read_screen_text failed: {result['error']}"
+        text = str(result.get("text") or "").strip()
+        if not text:
+            return "No readable text found on the current screen."
+        return redact_secrets(text)[:max_chars]
+    text = str(result or "").strip()
+    return redact_secrets(text)[:max_chars] if text else "No readable text found on the current screen."
+
+
 def _has_explicit_target(args: Any) -> bool:
     if not isinstance(args, dict):
         return False
@@ -491,6 +524,8 @@ class TurnLoopState:
     distress: DistressLadder
     turn_cancel: threading.Event
     safety_timeout_s: float | None
+    steering: SteeringMailbox = field(default_factory=SteeringMailbox)
+    steer_count: int = 0
     proposal: ActionProposal | None = None
     holding_acting_lock: bool = False
     takeover_armed: bool = False
@@ -546,6 +581,13 @@ class ToolDispatchMixin:
                     None,
                     asyncio.create_task(asyncio.to_thread(execute_search_memory, self.store, raw_args)),
                 )
+            return
+        if resolved == READ_SCREEN_TEXT_TOOL_NAME:
+            raw_args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+            speculative_tasks[tc_id] = (
+                None,
+                asyncio.create_task(asyncio.to_thread(execute_read_screen_text_tool, active_cap, raw_args)),
+            )
             return
         prop = _build_action_proposal(tc, active_cap, inspect_crop=self._last_inspect_crop)
         if prop is None:
@@ -614,6 +656,22 @@ class ToolDispatchMixin:
                     coros.append(spec_entry[1])
                 else:
                     coros.append(asyncio.to_thread(execute_search_memory, self.store, raw_args))
+                continue
+
+            if resolved_name == READ_SCREEN_TEXT_TOOL_NAME:
+                if raw_args is not None and not isinstance(raw_args, dict):
+                    err = format_tool_validation_error(orig_name, "arguments must be a JSON object", valid_tools=valid_tool_names)
+                    planned.append((idx, "validation_error", raw_ev, None, err))
+                    continue
+                has_read = True
+                io_labels.append("Reading screen text…")
+                planned.append((idx, "read_screen_text", raw_ev, None, None))
+                coro_indices.append(idx)
+                spec_entry = speculative_tasks.pop(tc_id, None) if (speculative_tasks and tc_id) else None
+                if spec_entry is not None:
+                    coros.append(spec_entry[1])
+                else:
+                    coros.append(asyncio.to_thread(execute_read_screen_text_tool, active_cap, raw_args or {}))
                 continue
 
             prop = _build_action_proposal(
@@ -748,6 +806,10 @@ class ToolDispatchMixin:
                 state.distress.record_progress()
                 q_txt = str((raw_ev.get("arguments") or {}).get("query") or "")[:36]
                 state.ledger.record(SEARCH_MEMORY_TOOL_NAME, f'"{q_txt}"', _short_tool_outcome(out_txt), _capture_window_title(active_cap))
+            elif kind == "read_screen_text":
+                out_txt = str(result_val or "")
+                state.distress.record_progress()
+                state.ledger.record(READ_SCREEN_TEXT_TOOL_NAME, "screen", _short_tool_outcome(out_txt), _capture_window_title(active_cap))
             elif kind == "annotate":
                 out_txt = self._execute_annotate_screen(result_val, active_cap)
                 state.ledger.record(tool_name, target_desc, _short_tool_outcome(out_txt), _capture_window_title(active_cap))
@@ -795,6 +857,11 @@ class ToolDispatchMixin:
             if state.turn_cancel.is_set():
                 state.stop_loop_early = True
                 break
+            if not await state.steering.wait_if_voice_held(state.turn_cancel):
+                state.stop_loop_early = True
+                break
+            if state.steering.has_pending_steer():
+                break
             active_cap = state.effective_capture or state.capture or self._last_capture
             switched = await self._execute_inline_power_tool(
                 raw_ev=raw_ev,
@@ -808,11 +875,11 @@ class ToolDispatchMixin:
             )
             if switched:
                 power_switched_window = True
-            if state.stop_loop_early:
+            if state.stop_loop_early or state.steering.has_pending_steer():
                 break
 
         # Pass 4: sequential GUI execution with safe intra-turn micro-batching
-        if not state.stop_loop_early and gui_planned:
+        if not state.stop_loop_early and not state.steering.has_pending_steer() and gui_planned:
             await self._execute_gui_planned(
                 gui_planned=gui_planned,
                 messages=messages,
@@ -984,9 +1051,18 @@ class ToolDispatchMixin:
         if prop.action_type in _WINDOW_REFRESH_POWER_TOOLS:
             settle_s = max(0.0, float(self.settings.agent_settle_ms) / 1000.0)
             if settle_s > 0.0:
-                if await asyncio.to_thread(state.turn_cancel.wait, settle_s) or state.turn_cancel.is_set():
+                settle_res = await state.steering.wait_settle(settle_s, state.turn_cancel)
+                if settle_res == "cancelled":
                     state.stop_loop_early = True
                     return False
+                if settle_res == "steer":
+                    state.ledger.record(tool_name, target_desc, "ok (user steering)", _capture_window_title(active_cap))
+                    auto_read_results.append((raw_ev, prop, out_txt))
+                    return False
+            elif state.steering.has_pending_steer():
+                state.ledger.record(tool_name, target_desc, "ok (user steering)", _capture_window_title(active_cap))
+                auto_read_results.append((raw_ev, prop, out_txt))
+                return False
             clock.screen_changed = None
             new_cap, blocked = await self._capture_screen_safe(
                 turn_clock=clock,
@@ -1035,6 +1111,11 @@ class ToolDispatchMixin:
         for idx, (raw_ev, prop) in enumerate(gui_planned):
             if state.stop_loop_early or state.turn_cancel.is_set():
                 state.stop_loop_early = True
+                break
+            if not await state.steering.wait_if_voice_held(state.turn_cancel):
+                state.stop_loop_early = True
+                break
+            if state.steering.has_pending_steer():
                 break
             active_cap = state.effective_capture or state.capture or self._last_capture
             gui_target = format_action_target(prop.action_type.value, raw_ev.get("arguments"), prop)
@@ -1134,6 +1215,16 @@ class ToolDispatchMixin:
             if hasattr(self.hud, "show_work_step"):
                 self.hud.show_work_step(step_label, anchor_center=self.orb.center_point())
 
+            if not await state.steering.wait_if_voice_held(state.turn_cancel):
+                if auto_read_pairs and auto_read_pairs[-1][0] is raw_ev:
+                    auto_read_pairs.pop()
+                state.stop_loop_early = True
+                break
+            if state.steering.has_pending_steer():
+                if auto_read_pairs and auto_read_pairs[-1][0] is raw_ev:
+                    auto_read_pairs.pop()
+                break
+
             hid_hud_for_click = self._gui_proposal_hits_hud(exec_prop)
             if hid_hud_for_click:
                 self.hud.hide()
@@ -1184,18 +1275,30 @@ class ToolDispatchMixin:
                     prev_window_changed=False,
                 )
             if batch_continue:
-                if await asyncio.to_thread(state.turn_cancel.wait, _MICRO_BATCH_SETTLE_S) or state.turn_cancel.is_set():
+                mb_res = await state.steering.wait_settle(_MICRO_BATCH_SETTLE_S, state.turn_cancel)
+                if mb_res == "cancelled":
                     state.stop_loop_early = True
                     break
                 state.ledger.record(exec_prop.action_type.value, gui_target, "ok (batched)", _capture_window_title(active_cap))
                 auto_read_results.append((raw_ev, prop, out_txt))
+                if mb_res == "steer":
+                    break
                 continue
 
             settle_s = max(0.0, float(self.settings.agent_settle_ms) / 1000.0)
             if settle_s > 0.0:
-                if await asyncio.to_thread(state.turn_cancel.wait, settle_s) or state.turn_cancel.is_set():
+                settle_res = await state.steering.wait_settle(settle_s, state.turn_cancel)
+                if settle_res == "cancelled":
                     state.stop_loop_early = True
                     break
+                if settle_res == "steer":
+                    state.ledger.record(exec_prop.action_type.value, gui_target, "ok (user steering)", _capture_window_title(active_cap))
+                    auto_read_results.append((raw_ev, prop, out_txt))
+                    break
+            elif state.steering.has_pending_steer():
+                state.ledger.record(exec_prop.action_type.value, gui_target, "ok (user steering)", _capture_window_title(active_cap))
+                auto_read_results.append((raw_ev, prop, out_txt))
+                break
 
             clock.screen_changed = None
             new_cap, blocked = await self._capture_screen_safe(
@@ -1389,8 +1492,10 @@ class ToolDispatchMixin:
 
         if state.ledger.paused_reason:
             self._last_task_ledger = state.ledger
+            self._last_task_ledger_at = time.monotonic()
         elif completed_with_reply:
             self._last_task_ledger = None
+            self._last_task_ledger_at = None
 
         spoken_text = "" if is_work_mode else (
             "I checked your clipboard." if state.clipboard_read_in_turn else filter_for_speech(full_text)

@@ -17,10 +17,16 @@ DEFAULT_RENDER_ENTRIES = 6
 DEFAULT_MAX_PROMPT_TOKENS = 120
 DEFAULT_MIN_UIA_CONTROLS = 8
 DEFAULT_LEDGER_TTL_S = 600.0
+DEFAULT_INTERRUPTED_REHYDRATE_MAX_AGE_S = 60.0
 DEFAULT_COORD_QUANT_PX = 24
 DEFAULT_ZERO_PROGRESS_LIMIT = 3
 
 _COORD_PAIR_RE = re.compile(r"(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)")
+
+_STEER_CORRECTION_RE = re.compile(
+    r"\b(?:wrong|not\s+that|not\s+this|instead|meant|other\s+one|different|don't|dont|no\b)",
+    re.IGNORECASE,
+)
 
 _CONTINUATION_RE = re.compile(
     r"^\s*(?:please\s+)?(?:"
@@ -112,6 +118,28 @@ def _format_target_text(tool: str, args: dict[str, Any] | None = None, proposal:
 def is_continuation_prompt(text: str) -> bool:
     """Return True for short user utterances asking to resume a paused task."""
     return bool(_CONTINUATION_RE.match(text or ""))
+
+
+def should_rehydrate_interrupted_ledger(
+    ledger: Any,
+    elapsed_s: float,
+    text_prompt: str,
+    max_age_s: float = DEFAULT_INTERRUPTED_REHYDRATE_MAX_AGE_S,
+) -> bool:
+    """Return True when a follow-up prompt arrives shortly after an interrupted/taken-over turn.
+
+    Within ``max_age_s`` (default 60 s), any non-empty prompt inherits the paused ``[TASK STATE]``
+    block — not only literal ``"continue"`` / ``"resume"`` phrases — so cross-turn corrections
+    like ``"no I meant the other email"`` preserve full context.
+    """
+    if not isinstance(ledger, TaskStateLedger):
+        return False
+    if not ledger.paused_reason:
+        return False
+    if not str(text_prompt or "").strip():
+        return False
+    age = max(0.0, float(elapsed_s))
+    return age <= max(0.0, float(max_age_s))
 
 
 _OVERLAY_ACTIONS = frozenset({"click", "double_click", "right_click", "ui_press"})
@@ -364,6 +392,30 @@ class TaskStateLedger:
         self.avoid.append(clean)
         if len(self.avoid) > self.max_avoid:
             del self.avoid[: len(self.avoid) - self.max_avoid]
+        self.updated_at = time.monotonic()
+
+    def apply_live_steer(self, utterance: str) -> None:
+        """Record a live user correction into goal/facts/avoid without losing prior completed context."""
+        clean = _collapse_line(utterance, 96)
+        if not clean:
+            return
+        self.paused_reason = None
+        base_goal = self.goal.split(" -> ", 1)[0].strip() if self.goal else ""
+        if base_goal:
+            if len(base_goal) + len(clean) + 4 <= 96:
+                self.goal = f"{base_goal} -> {clean}"
+            else:
+                self.goal = f"{_collapse_line(base_goal, 44)} -> {_collapse_line(clean, 48)}"
+        else:
+            self.goal = clean
+        self.add_fact(f"Steer: {clean}")
+        if _STEER_CORRECTION_RE.search(clean):
+            if self.entries:
+                last = self.entries[-1]
+                prev_call = f"{last.tool}({last.target})" if last.target else last.tool
+                self.add_avoid(f"Wrong target: {prev_call}")
+            else:
+                self.add_avoid("Previous target rejected by user")
         self.updated_at = time.monotonic()
 
     def record(
