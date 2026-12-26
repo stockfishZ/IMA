@@ -621,7 +621,7 @@ class TurnLoopMixin(ToolDispatchMixin):
 
         if self.settings.instant_commands_enabled:
             ctrl_cmd = self.instant_matcher.match_control(steer_text)
-            if ctrl_cmd is not None and ctrl_cmd.kind in ("stop", "cancel", "mute"):
+            if ctrl_cmd is not None and ctrl_cmd.kind in ("stop", "cancel", "mute", "live_mic_off"):
                 state.ledger.paused_reason = f"Stopped by user ({ctrl_cmd.matched_phrase or ctrl_cmd.kind})"
                 state.ledger.updated_at = time.monotonic()
                 self._last_task_ledger = state.ledger

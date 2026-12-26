@@ -1488,6 +1488,15 @@ class ImaController(
         # Instant barge-in on wake word / Alt+Space / orb click
         self._work_pill_hide_timer.stop()
         self._maybe_prewarm_client()
+        if (
+            bool(getattr(self.settings, "continuous_listening", True))
+            and self.gateway_client is not None
+            and self.orb.gpu_connected
+            and not self._live_mic_active
+        ):
+            self._live_mic_active = True
+            if hasattr(self.hud, "set_live_mic_active"):
+                self.hud.set_live_mic_active(True)
         if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
             self._live_mic_wait_task.cancel()
         self._live_mic_wait_task = None
@@ -1499,6 +1508,22 @@ class ImaController(
         self._active_turn_task = self._schedule_coro(
             self.handle_voice_turn(source=source, wait_for_prev=prev_task)
         )
+
+    async def _run_hud_prompt_turn(self, prompt: str) -> Any:
+        my_seq = self._turn_seq
+        reply = await self.submit_prompt(prompt, capture_screen=True)
+        if self.orb.state == ImaState.BLOCKED and self._live_mic_active:
+            self._disable_live_mic_quietly()
+        elif (
+            self._live_mic_active
+            and not self._turn_cancel_event.is_set()
+            and not self._stopped
+            and my_seq == self._turn_seq
+            and self._pending_proposal is None
+            and self.gateway_client is not None
+        ):
+            self._schedule_live_mic_continue(my_seq, delay_s=0.20 if reply is not None else 0.35)
+        return reply
 
     def _on_hud_prompt_submitted(self, prompt: str) -> None:
         clean = (prompt or "").strip()
@@ -1514,7 +1539,7 @@ class ImaController(
             self._turn_cancel_event.set()
             prev_task.cancel()
         self._active_turn_task = self._schedule_coro(
-            self.submit_prompt(clean, capture_screen=True)
+            self._run_hud_prompt_turn(clean)
         )
 
     def _handle_privacy_block(self, exc: PrivacyBlockedError) -> None:

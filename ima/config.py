@@ -206,6 +206,7 @@ class ImaSettings(BaseSettings):
     agent_cursor_enabled: bool = True
     agent_takeover_enabled: bool = True
     live_steering_enabled: bool = True
+    continuous_listening: bool = True
     som_overlay_enabled: bool = True
     takeover_esc_window_s: float = 1.0
     takeover_motion_events: int = 3

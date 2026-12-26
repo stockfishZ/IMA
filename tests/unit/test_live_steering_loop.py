@@ -1075,3 +1075,96 @@ async def test_mic_hub_start_failure_and_idle_stop_and_kill_stops_steer_listener
         assert stop_calls["n"] >= 1
     finally:
         await ctrl2.aclose()
+
+
+async def test_continuous_listening_auto_activates_on_wake_and_stops_when_done(
+    qtbot, tmp_path: Path
+) -> None:
+    """Waking via wake_word/hotkey/orb with continuous_listening=True (default) keeps IMA
+    listening automatically after each completed task until the user says 'I'm done'."""
+    from ima.config import ImaSettings, load_settings, save_settings
+
+    # Verify config default & persistence round-trip
+    cfg_path = tmp_path / "settings.json"
+    default_s = ImaSettings()
+    assert default_s.continuous_listening is True
+    save_settings(ImaSettings(continuous_listening=False), cfg_path)
+    assert load_settings(cfg_path).continuous_listening is False
+
+    # Case 1: continuous_listening=True auto-enables _live_mic_active on wake_word & hotkey
+    client = _ScriptedSteerClient([
+        [{"type": "delta", "content": "Opened inbox."}, {"type": "done"}],
+    ])
+    ctrl, _, _, _, _, _ = _make_controller(qtbot, tmp_path / "cont_on", client)
+    try:
+        scheduled_sources: list[str] = []
+
+        async def _fake_voice_turn(*, source: str = "wake_word", wait_for_prev=None):
+            scheduled_sources.append(source)
+            return None
+
+        ctrl.handle_voice_turn = _fake_voice_turn  # type: ignore[method-assign]
+        assert ctrl._live_mic_active is False
+        ctrl._on_wake_qt("wake_word")
+        await asyncio.sleep(0.05)
+        assert ctrl._live_mic_active is True
+        assert ctrl.hud.live_mic_active is True
+        assert scheduled_sources == ["wake_word"]
+
+        # Saying "that's it" or "i'm done" disables continuous listening cleanly
+        ctrl.set_live_mic(True, start_turn=False)
+        cmd = ctrl.instant_matcher.match_control("that's it")
+        assert cmd is not None and cmd.kind == "live_mic_off"
+        await ctrl.submit_prompt("I'm done", capture_screen=False)
+        assert ctrl._live_mic_active is False
+        assert ctrl.hud.live_mic_active is False
+    finally:
+        await ctrl.aclose()
+
+    # Case 2: continuous_listening=False preserves single-shot wake behavior
+    client2 = _ScriptedSteerClient([[{"type": "done"}]])
+    ctrl2, _, _, _, _, _ = _make_controller(
+        qtbot,
+        tmp_path / "cont_off",
+        client2,
+        settings_overrides={"continuous_listening": False},
+    )
+    try:
+        async def _fake_voice_turn2(*, source: str = "wake_word", wait_for_prev=None):
+            return None
+
+        ctrl2.handle_voice_turn = _fake_voice_turn2  # type: ignore[method-assign]
+        ctrl2._on_wake_qt("hotkey")
+        await asyncio.sleep(0.05)
+        assert ctrl2._live_mic_active is False
+        assert ctrl2.hud.live_mic_active is False
+    finally:
+        await ctrl2.aclose()
+
+
+async def test_live_steer_im_done_stops_active_task_and_continuous_listening(
+    qtbot, tmp_path: Path
+) -> None:
+    """Saying 'I'm done' via live steering mid-task cleanly stops both the task and live mic."""
+    stream_gate = asyncio.Event()
+    client = _ScriptedSteerClient(
+        [[{"type": "delta", "content": "Working…"}, {"type": "__wait_gate__"}]],
+        wait_on_round={0: stream_gate},
+    )
+    ctrl, _, _, _, _, _ = _make_controller(qtbot, tmp_path, client)
+    try:
+        ctrl.set_live_mic(True, start_turn=False)
+        assert ctrl._live_mic_active is True
+
+        task = asyncio.create_task(ctrl.submit_prompt("Sort my inbox", capture_screen=True))
+        ctrl._active_turn_task = task
+        await asyncio.wait_for(stream_gate.wait(), timeout=2.0)
+
+        assert ctrl.steer_active_turn("I'm done") is True
+        await asyncio.wait_for(task, timeout=2.0)
+
+        assert ctrl._live_mic_active is False
+        assert ctrl.hud.live_mic_active is False
+    finally:
+        await ctrl.aclose()
+

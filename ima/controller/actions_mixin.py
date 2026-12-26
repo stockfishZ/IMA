@@ -689,6 +689,8 @@ class ActionsMixin:
                         self.guide_overlay.hide_cursor()
                     self.hud.show_listening("", anchor_center=self.orb.center_point())
                     self.orb.set_state(ImaState.LISTENING)
+                    if self._active_turn_task is None or self._active_turn_task.done():
+                        self._schedule_live_mic_continue(self._turn_seq, delay_s=0.25)
                 else:
                     if hasattr(self.hud, "show_work_step"):
                         label = (
@@ -721,6 +723,11 @@ class ActionsMixin:
                 self._set_idle_or_offline()
             self.orb.set_expression(MascotExpression.WINK)
             self._wink_timer.start()
+            if (
+                self._live_mic_active
+                and (self._active_turn_task is None or self._active_turn_task.done())
+            ):
+                self._schedule_live_mic_continue(self._turn_seq, delay_s=0.25)
         else:
             self.orb.set_state(ImaState.BLOCKED)
             err_msg = result.error or f"Action did not complete ({result.decision})."
@@ -772,4 +779,9 @@ class ActionsMixin:
 
         result = self.executor.execute(proposal, approved=False, session_id=self.session_id)
         self._set_idle_or_offline()
+        if (
+            self._live_mic_active
+            and (self._active_turn_task is None or self._active_turn_task.done())
+        ):
+            self._schedule_live_mic_continue(self._turn_seq, delay_s=0.25)
         return result
