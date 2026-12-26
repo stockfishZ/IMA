@@ -409,6 +409,19 @@ class _FollowupLineEdit(QLineEdit):
         super().mousePressEvent(event)
 
 
+class _SteerLineEdit(_FollowupLineEdit):
+    """Inline Work-pill steer input that closes cleanly on Escape without dismissing the pill."""
+
+    escape_pressed = Signal()
+
+    def keyPressEvent(self, event) -> None:  # noqa: ANN001
+        if event.key() == Qt.Key.Key_Escape:
+            self.escape_pressed.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class VoiceWaveButton(QPushButton):
     """Clear speaker + TTS-gated animated soundwave mute toggle in the HUD header."""
 
@@ -589,6 +602,11 @@ class HudWindow(QWidget):
         self._transcript_is_placeholder = True
         self._assistant_mode: str = "buddy"
         self._live_mic_active: bool = False
+        self._steer_listening_active: bool = False
+        self._steer_holding: bool = False
+        self._steer_partial: str = ""
+        self._saved_work_step_text: str = ""
+        self._steer_input_open: bool = False
         self._work_thought_text: str = ""
         self._work_thoughts: list[str] = []
         self._work_thought_expanded: bool = False
@@ -803,6 +821,15 @@ class HudWindow(QWidget):
         self.pill_mic_btn.clicked.connect(self.live_mic_toggled.emit)
         listen_header.addWidget(self.pill_mic_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
+        self.steer_btn = QPushButton(self._listen_page)
+        self.steer_btn.setFixedSize(28, 28)
+        self.steer_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.steer_btn.setToolTip("Steer IMA — type an instruction mid-task")
+        self.steer_btn.setAccessibleName("Type steering instruction")
+        self.steer_btn.setVisible(False)
+        self.steer_btn.clicked.connect(self._on_steer_btn_clicked)
+        listen_header.addWidget(self.steer_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.switch_to_chat_btn = QPushButton(self._listen_page)
         self.switch_to_chat_btn.setFixedSize(28, 28)
         self.switch_to_chat_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -836,6 +863,33 @@ class HudWindow(QWidget):
         self.work_thought_label.setFont(ui_font(9))
         self.work_thought_label.setVisible(False)
         listen_outer.addWidget(self.work_thought_label)
+
+        # Compact inline steering text bar inside the Work/Thinking pill
+        self.steer_container = QFrame(self._listen_page)
+        self.steer_container.setObjectName("steerBar")
+        steer_layout = QHBoxLayout(self.steer_container)
+        steer_layout.setContentsMargins(4, 2, 4, 2)
+        steer_layout.setSpacing(6)
+
+        self.steer_input = _SteerLineEdit(self.steer_container)
+        self.steer_input.setPlaceholderText("Steer IMA…")
+        self.steer_input.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.steer_input.setMinimumHeight(26)
+        self.steer_input.setFont(ui_font(10))
+        self.steer_input.returnPressed.connect(self._on_steer_submit)
+        self.steer_input.escape_pressed.connect(lambda: self._set_steer_input_open(False))
+        steer_layout.addWidget(self.steer_input, 1)
+
+        self.steer_send_btn = QPushButton(self.steer_container)
+        self.steer_send_btn.setFixedSize(28, 26)
+        self.steer_send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.steer_send_btn.setToolTip("Send steering instruction")
+        self.steer_send_btn.setAccessibleName("Send steering instruction")
+        self.steer_send_btn.clicked.connect(self._on_steer_submit)
+        steer_layout.addWidget(self.steer_send_btn)
+
+        self.steer_container.setVisible(False)
+        listen_outer.addWidget(self.steer_container)
         self._stack.addWidget(self._listen_page)
 
         self._copy_reset_timer = QTimer(self)
@@ -932,7 +986,8 @@ class HudWindow(QWidget):
         has_text = (not self.transcript_label.isHidden()) and bool(text)
         thought = self.work_thought_label.text()
         has_thought = (not self.work_thought_label.isHidden()) and bool(thought)
-        if not has_text and not has_thought:
+        has_steer = not self.steer_container.isHidden()
+        if not has_text and not has_thought and not has_steer:
             self.transcript_label.setMinimumHeight(0)
             self.transcript_label.setMaximumHeight(16777215)
             self.work_thought_label.setMinimumHeight(0)
@@ -948,7 +1003,8 @@ class HudWindow(QWidget):
         )
         margins = self._root_layout.contentsMargins()
         outer_pad = margins.left() + margins.right() + 16
-        target_w = max(296, min(480, max(ideal_text_w, ideal_thought_w) + outer_pad))
+        min_w = 332 if has_steer else 296
+        target_w = max(min_w, min(480, max(ideal_text_w, ideal_thought_w) + outer_pad))
         inner_text_w = max(220, target_w - outer_pad)
 
         wrapped_h = 0
@@ -978,8 +1034,23 @@ class HudWindow(QWidget):
             self.work_thought_label.setMaximumHeight(16777215)
 
         extra_gap = 6 if (has_text and has_thought) else 0
-        target_h = margins.top() + margins.bottom() + 4 + 28 + 6 + wrapped_h + extra_gap + thought_h + 6
-        max_pill_h = 310 if self._work_thought_expanded else 240
+        steer_h = 34 if has_steer else 0
+        steer_gap = 6 if (has_steer and (has_text or has_thought)) else 0
+        body_gap = 6 if (has_text or has_thought or has_steer) else 0
+        target_h = (
+            margins.top()
+            + margins.bottom()
+            + 4
+            + 28
+            + body_gap
+            + wrapped_h
+            + extra_gap
+            + thought_h
+            + steer_gap
+            + steer_h
+            + 6
+        )
+        max_pill_h = (352 if self._work_thought_expanded else 284) if has_steer else (310 if self._work_thought_expanded else 240)
         return (target_w, max(48, min(max_pill_h, target_h)))
 
     def _fit_and_anchor_pill(self) -> None:
@@ -1089,6 +1160,91 @@ class HudWindow(QWidget):
         return self._live_mic_active
 
     @property
+    def steer_listening_active(self) -> bool:
+        """Return whether live mid-task voice steering is currently active."""
+        return self._steer_listening_active
+
+    @property
+    def steer_holding(self) -> bool:
+        """Return whether the Work pill is currently holding for live steering speech."""
+        return self._steer_holding
+
+    def open_steer_input(self) -> None:
+        """Reveal and focus the inline steering text bar without leaving Work/Thinking mode."""
+        if self._capsule_mode not in ("working", "thinking"):
+            return
+        self._set_steer_input_open(True)
+
+    def _set_steer_input_open(self, opened: bool, *, refit: bool = True) -> None:
+        want = bool(opened) and self._capsule_mode in ("working", "thinking")
+        changed = self._steer_input_open != want or self.steer_container.isVisible() != want
+        self._steer_input_open = want
+        self.steer_container.setVisible(want)
+        if not want:
+            self.steer_input.clearFocus()
+        if changed:
+            self._refresh_styles()
+        if refit and self._stack.currentWidget() is self._listen_page and self.isVisible():
+            self._fit_and_anchor_pill()
+            self.update()
+        if want:
+            self.activateWindow()
+            self.steer_input.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+
+    def _on_steer_btn_clicked(self) -> None:
+        self._set_steer_input_open(not self._steer_input_open)
+
+    def _on_steer_submit(self) -> None:
+        text = self.steer_input.text().strip()
+        if not text:
+            return
+        self.steer_input.clear()
+        self._set_steer_input_open(False, refit=True)
+        self.prompt_submitted.emit(text)
+
+    def _apply_saved_work_step_display(self, pal) -> None:  # noqa: ANN001
+        saved = self._saved_work_step_text
+        self.transcript_label.setText(saved)
+        self.transcript_label.setToolTip("")
+        self.transcript_label.setStyleSheet(
+            f"color: {pal.ink if saved else pal.ink_2}; background: transparent;"
+        )
+        self.transcript_label.setVisible(bool(saved))
+        self.transcript_label.setWordWrap(len(saved) > 38)
+
+    def set_steer_listening(self, active: bool, partial: str = "", holding: bool = False) -> None:
+        """Update live voice-steering indicator and hold transcript on the Work/Thinking pill."""
+        was_holding = self._steer_holding
+        self._steer_listening_active = bool(active)
+        self._steer_holding = bool(active and holding)
+        self._steer_partial = " ".join((partial or "").split()) if self._steer_holding else ""
+        pal = get_palette(self._theme, self._reduce_transparency)
+        self._refresh_styles()
+
+        if self._capsule_mode in ("working", "thinking"):
+            if self._steer_holding:
+                if self._steer_partial:
+                    clipped = self._tail_clip_words(self._steer_partial, max_chars=180)
+                    self.transcript_label.setText(f"“{clipped}”")
+                    self.transcript_label.setToolTip(self._steer_partial)
+                    self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
+                else:
+                    self.transcript_label.setText("Listening…")
+                    self.transcript_label.setToolTip("")
+                    self.transcript_label.setStyleSheet(f"color: {pal.ink_3}; background: transparent;")
+                self.transcript_label.setVisible(True)
+                self.transcript_label.setWordWrap(True)
+            elif was_holding:
+                self._apply_saved_work_step_display(pal)
+
+            if self.isVisible() and self._stack.currentWidget() is self._listen_page:
+                self._fit_and_anchor_pill()
+                self._set_capsule_anim_active(True)
+                self.update()
+        elif self.isVisible():
+            self.update()
+
+    @property
     def work_thought_text(self) -> str:
         """Return currently displayed redacted live Work-mode thought text."""
         return self._work_thought_text
@@ -1165,10 +1321,12 @@ class HudWindow(QWidget):
         self._refresh_capsule_style(pal=pal)
 
         if safe_action:
-            self.transcript_label.setText(safe_action)
-            self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
-            self.transcript_label.setVisible(True)
-            self.transcript_label.setWordWrap(len(safe_action) > 38)
+            self._saved_work_step_text = safe_action
+            if not self._steer_holding:
+                self.transcript_label.setText(safe_action)
+                self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
+                self.transcript_label.setVisible(True)
+                self.transcript_label.setWordWrap(len(safe_action) > 38)
 
         if safe_thought:
             if append:
@@ -1288,6 +1446,10 @@ class HudWindow(QWidget):
     ) -> None:
         """Open HUD directly in focused text-chat mode."""
         self.clear_work_thought()
+        self._steer_holding = False
+        self._steer_partial = ""
+        self._saved_work_step_text = ""
+        self._set_steer_input_open(False, refit=False)
         self._set_capsule_anim_active(False)
         self.flush_stream()
         if anchor_center is not None:
@@ -1322,6 +1484,12 @@ class HudWindow(QWidget):
     ) -> None:
         """Display the Skydive Dynamic-Island listening pill."""
         self.clear_work_thought()
+        self._steer_holding = False
+        self._steer_partial = ""
+        self._saved_work_step_text = ""
+        if self._steer_input_open or not self.steer_container.isHidden():
+            self._steer_input_open = False
+            self.steer_container.setVisible(False)
         already_listening = (
             self.isVisible()
             and self._capsule_mode == "listening"
@@ -1381,6 +1549,7 @@ class HudWindow(QWidget):
         """Display the compact Thinking/Transcribing pill clearly distinct from Listening."""
         self.clear_work_thought()
         self._capsule_mode = "thinking"
+        self._set_steer_input_open(False, refit=False)
         pal = get_palette(self._theme, self._reduce_transparency)
         self._refresh_capsule_style(pal=pal)
         if anchor_center is not None:
@@ -1389,16 +1558,23 @@ class HudWindow(QWidget):
         clean_status = (status or "").strip()
         if clean_detail:
             trimmed = clean_detail if len(clean_detail) <= 84 else clean_detail[:81].rstrip() + "…"
-            self.transcript_label.setText(f"“{trimmed}”")
-            self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
-            self.transcript_label.setVisible(True)
+            rendered = f"“{trimmed}”"
+            self._saved_work_step_text = rendered
+            if not self._steer_holding:
+                self.transcript_label.setText(rendered)
+                self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
+                self.transcript_label.setVisible(True)
         elif clean_status and clean_status.rstrip(".…").lower() != "thinking":
-            self.transcript_label.setText(clean_status)
-            self.transcript_label.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
-            self.transcript_label.setVisible(True)
+            self._saved_work_step_text = clean_status
+            if not self._steer_holding:
+                self.transcript_label.setText(clean_status)
+                self.transcript_label.setStyleSheet(f"color: {pal.ink_2}; background: transparent;")
+                self.transcript_label.setVisible(True)
         else:
-            self.transcript_label.setText("")
-            self.transcript_label.setVisible(False)
+            self._saved_work_step_text = ""
+            if not self._steer_holding:
+                self.transcript_label.setText("")
+                self.transcript_label.setVisible(False)
         self.transcript_label.setWordWrap(len(self.transcript_label.text()) > 38)
         self._fit_and_anchor_pill()
         self._set_capsule_anim_active(True)
@@ -1415,6 +1591,10 @@ class HudWindow(QWidget):
         """Display a compact top-center Work-mode status pill without opening the Q&A card."""
         prev_mode = self._capsule_mode
         self._capsule_mode = "work_done" if done else "working"
+        if done:
+            self._steer_holding = False
+            self._steer_partial = ""
+            self._set_steer_input_open(False, refit=False)
         if done or prev_mode != "working":
             self.clear_work_thought()
         pal = get_palette(self._theme, self._reduce_transparency)
@@ -1422,12 +1602,14 @@ class HudWindow(QWidget):
         if anchor_center is not None:
             self._anchor_center = anchor_center
         clean = " ".join((step_text or "").split())
-        self.transcript_label.setText(clean)
-        self.transcript_label.setStyleSheet(
-            f"color: {pal.ink if clean else pal.ink_2}; background: transparent;"
-        )
-        self.transcript_label.setVisible(bool(clean))
-        self.transcript_label.setWordWrap(len(clean) > 38)
+        self._saved_work_step_text = "" if done else clean
+        if done or not self._steer_holding:
+            self.transcript_label.setText(clean)
+            self.transcript_label.setStyleSheet(
+                f"color: {pal.ink if clean else pal.ink_2}; background: transparent;"
+            )
+            self.transcript_label.setVisible(bool(clean))
+            self.transcript_label.setWordWrap(len(clean) > 38)
         self._fit_and_anchor_pill()
         self._set_capsule_anim_active(not done)
         self._reveal()
@@ -1440,6 +1622,10 @@ class HudWindow(QWidget):
     ) -> None:
         """Populate the frosted glass Screen Q&A card and position it."""
         self.clear_work_thought()
+        self._steer_holding = False
+        self._steer_partial = ""
+        self._saved_work_step_text = ""
+        self._set_steer_input_open(False, refit=False)
         self._set_capsule_anim_active(False)
         self._stream_flush_timer.stop()
         self._stream_dirty = False
@@ -1483,6 +1669,10 @@ class HudWindow(QWidget):
     def hide_animated(self) -> None:
         """Collapse HUD cleanly and flush any pending streamed tokens."""
         self.clear_work_thought()
+        self._steer_holding = False
+        self._steer_partial = ""
+        self._saved_work_step_text = ""
+        self._set_steer_input_open(False, refit=False)
         self._reveal_group.stop()
         self._set_capsule_anim_active(False)
         self._copy_reset_timer.stop()
@@ -1585,22 +1775,69 @@ class HudWindow(QWidget):
                 f"QPushButton {{ background: {_COBALT_HEX}; border: 1px solid {_COBALT_FOCUS_HEX}; border-radius: 15px; }}"
                 "QPushButton:hover { background: #1D4ED8; }"
             )
-            self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, "#FFFFFF", size=14)))
-            self.pill_mic_btn.setStyleSheet(
-                f"QPushButton {{ background: {_COBALT_HEX}; border: 1px solid {_COBALT_FOCUS_HEX}; border-radius: 14px; }}"
-                "QPushButton:hover { background: #1D4ED8; }"
-            )
         else:
             self.mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, pal.ink_2, size=14)))
             self.mic_btn.setStyleSheet(
                 "QPushButton { background: transparent; border: none; border-radius: 15px; }"
                 f"QPushButton:hover {{ background: {well_hover}; }}"
             )
+
+        if self._steer_holding:
+            self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, "#FFFFFF", size=14)))
+            self.pill_mic_btn.setToolTip("Listening for live steering…")
+            self.pill_mic_btn.setStyleSheet(
+                f"QPushButton {{ background: {_COBALT_HEX}; border: 1.5px solid {ELECTRIC_CYAN}; border-radius: 14px; }}"
+                "QPushButton:hover { background: #1D4ED8; }"
+            )
+        elif self._live_mic_active:
+            self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, "#FFFFFF", size=14)))
+            self.pill_mic_btn.setToolTip("Continuous mic ON — click or say 'I'm done' to stop")
+            self.pill_mic_btn.setStyleSheet(
+                f"QPushButton {{ background: {_COBALT_HEX}; border: 1px solid {_COBALT_FOCUS_HEX}; border-radius: 14px; }}"
+                "QPushButton:hover { background: #1D4ED8; }"
+            )
+        elif self._steer_listening_active:
+            ear_icon_col = "#93C5FD" if dark else _COBALT_HEX
+            ear_bg = "rgba(37, 99, 235, 0.22)" if dark else "rgba(37, 99, 235, 0.12)"
+            ear_border = "rgba(96, 165, 250, 0.52)" if dark else "rgba(37, 99, 235, 0.38)"
+            ear_hover = "rgba(37, 99, 235, 0.34)" if dark else "rgba(37, 99, 235, 0.20)"
+            self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, ear_icon_col, size=14)))
+            self.pill_mic_btn.setToolTip("Live steering mic active — speak anytime to steer")
+            self.pill_mic_btn.setStyleSheet(
+                f"QPushButton {{ background: {ear_bg}; border: 1px solid {ear_border}; border-radius: 14px; }}"
+                f"QPushButton:hover {{ background: {ear_hover}; }}"
+            )
+        else:
             self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, pal.ink_2, size=14)))
             self.pill_mic_btn.setStyleSheet(
                 "QPushButton { background: transparent; border: none; border-radius: 14px; }"
                 f"QPushButton:hover {{ background: {well_hover}; }}"
             )
+
+        if self._steer_input_open:
+            steer_icon_col = "#93C5FD" if dark else _COBALT_HEX
+            steer_bg = "rgba(37, 99, 235, 0.24)" if dark else "rgba(37, 99, 235, 0.12)"
+            steer_border = "rgba(96, 165, 250, 0.55)" if dark else "rgba(37, 99, 235, 0.40)"
+            self.steer_btn.setIcon(QIcon(render_svg_icon(_ICON_KEYBOARD, steer_icon_col, size=14)))
+            self.steer_btn.setStyleSheet(
+                f"QPushButton {{ background: {steer_bg}; border: 1px solid {steer_border}; border-radius: 14px; }}"
+                f"QPushButton:hover {{ background: {well_hover}; }}"
+            )
+        else:
+            self.steer_btn.setIcon(QIcon(render_svg_icon(_ICON_KEYBOARD, pal.ink_2, size=14)))
+            self.steer_btn.setStyleSheet(
+                "QPushButton { background: transparent; border: none; border-radius: 14px; }"
+                f"QPushButton:hover {{ background: {well_hover}; }}"
+            )
+        self.steer_container.setStyleSheet(
+            f"#steerBar {{ background: {well_bg}; border: 1px solid {well_rim}; border-radius: 14px; }}"
+        )
+        self.steer_input.setStyleSheet(
+            f"QLineEdit {{ background: transparent; border: none; color: {pal.ink}; padding: 3px 8px; font-size: 12px; }}"
+        )
+        self.steer_send_btn.setIcon(QIcon(render_svg_icon(_ICON_RETURN, "#FFFFFF", size=13)))
+        self.steer_send_btn.setStyleSheet(primary_btn_qss(pal, radius=13, padding="0px"))
+
         self.switch_to_chat_btn.setIcon(QIcon(render_svg_icon(_ICON_KEYBOARD, pal.ink_2, size=14)))
         self.switch_to_chat_btn.setStyleSheet(
             "QPushButton { background: transparent; border: none; border-radius: 14px; }"
@@ -1653,6 +1890,14 @@ class HudWindow(QWidget):
             pill_fg = green_hex
             pill_border = "rgba(52, 211, 153, 0.52)" if dark else "rgba(5, 150, 105, 0.42)"
             self.status_badge.setText("Done")
+        elif (working or thinking) and self._steer_holding:
+            self._rec_dot.set_color(ELECTRIC_CYAN)
+            self._live_waveform.set_palette_colors(_COBALT_HEX, ELECTRIC_CYAN)
+            self._live_waveform.set_mode(thinking=False)
+            pill_bg = "rgba(37, 99, 235, 0.30)" if dark else "rgba(37, 99, 235, 0.14)"
+            pill_fg = "#7DD3FC" if dark else "#1D4ED8"
+            pill_border = "rgba(56, 189, 248, 0.68)" if dark else "rgba(37, 99, 235, 0.50)"
+            self.status_badge.setText("Listening…")
         elif working:
             self._rec_dot.set_color(_COBALT_FOCUS_HEX if dark else _COBALT_HEX)
             self._live_waveform.set_palette_colors(_COBALT_HEX, _COBALT_FOCUS_HEX)
@@ -1694,8 +1939,13 @@ class HudWindow(QWidget):
             f"QPushButton {{ color: {pal.ink_3}; background: transparent; border: none; border-radius: 11px; }}"
             f"QPushButton:hover {{ color: {pal.ink}; background: {thought_bg}; }}"
         )
-        self.pill_mic_btn.setVisible(self._live_mic_active and mode == "listening")
+        mic_available = self._live_mic_active or self._steer_listening_active
+        self.pill_mic_btn.setVisible(mic_available and mode in ("listening", "working", "thinking"))
+        self.steer_btn.setVisible(mode in ("working", "thinking"))
         self.switch_to_chat_btn.setVisible(mode == "listening")
+        if mode not in ("working", "thinking"):
+            self._steer_input_open = False
+            self.steer_container.setVisible(False)
         if mode != "working":
             self.thought_expand_btn.setVisible(False)
 

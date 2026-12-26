@@ -436,6 +436,88 @@ class ActionExecutor(GuiExecutorMixin, FileAndShellExecutorMixin):
             except Exception:
                 pass
 
+    def set_abort_event(self, event: threading.Event | None) -> None:
+        """Bind or clear the active turn's abort event for subsequent tool executions."""
+        self._abort_event = event
+
+    def _active_abort_event(self, abort_event: threading.Event | None = None) -> _AnySetEvent:
+        return _AnySetEvent(abort_event, self._abort_event, self._killed_event)
+
+    def _aborted_result(
+        self,
+        proposal: ActionProposal,
+        tier: PermissionTier,
+        session_id: str,
+        *,
+        output: str = "",
+    ) -> ActionResult:
+        self._audit_entry(
+            proposal, session_id=session_id, tier=tier, decision="killed_f12", result_status="aborted"
+        )
+        return ActionResult(
+            ok=False,
+            decision="killed",
+            output=output,
+            error="Aborted by kill switch or user takeover",
+        )
+
+    def _terminate_active_shell_process(self) -> None:
+        with self._proc_lock:
+            proc = self._active_proc
+            session = self._shell_session
+        if proc is not None:
+            _kill_process_tree(proc)
+        if session is not None:
+            try:
+                session.kill_active()
+            except Exception:
+                pass
+
+    def _execute_shell_with_abort(
+        self,
+        proposal: ActionProposal,
+        tier: PermissionTier,
+        session_id: str,
+        *,
+        abort_event: threading.Event | None = None,
+    ) -> ActionResult:
+        cancel = self._active_abort_event(abort_event)
+        if cancel.is_set():
+            return self._aborted_result(proposal, tier, session_id)
+
+        watched = [ev for ev in (abort_event, self._abort_event) if ev is not None]
+        done = threading.Event()
+        aborted_mid_run = threading.Event()
+        watcher: threading.Thread | None = None
+        if watched:
+            def _watch_abort() -> None:
+                while not done.is_set():
+                    if any(bool(ev.is_set()) for ev in watched):
+                        aborted_mid_run.set()
+                        self._terminate_active_shell_process()
+                        return
+                    done.wait(0.025)
+
+            watcher = threading.Thread(
+                target=_watch_abort,
+                name="ima-shell-abort-watch",
+                daemon=True,
+            )
+            watcher.start()
+
+        try:
+            res = self._execute_shell(proposal, tier, session_id)
+        finally:
+            done.set()
+            if watcher is not None:
+                watcher.join(timeout=0.5)
+
+        if aborted_mid_run.is_set() or any(bool(ev.is_set()) for ev in watched):
+            if res.decision == "killed":
+                return res
+            return self._aborted_result(proposal, tier, session_id, output=res.output)
+        return res
+
     def clear_kill(self) -> None:
         """Reset sticky kill state before starting a new turn."""
         self._killed_event.clear()
@@ -492,6 +574,7 @@ class ActionExecutor(GuiExecutorMixin, FileAndShellExecutorMixin):
             return ActionResult(ok=False, decision="cancelled")
 
         action = proposal.action_type
+        cancel = self._active_abort_event(abort_event)
         if action == ActionType.READ_FILE:
             return self._execute_read_file(proposal, decision.tier, session_id)
         if action == ActionType.LIST_DIRECTORY:
@@ -501,6 +584,8 @@ class ActionExecutor(GuiExecutorMixin, FileAndShellExecutorMixin):
         if action == ActionType.WRITE_FILE:
             return self._execute_write_file(proposal, decision.tier, session_id)
         if action == ActionType.OPEN_APP:
+            if cancel.is_set():
+                return self._aborted_result(proposal, decision.tier, session_id)
             return self._execute_open_app(proposal, decision.tier, session_id, abort_event=abort_event)
         if action == ActionType.PASTE_TO_ACTIVE_WINDOW:
             return self._execute_paste(proposal, decision.tier, session_id)
@@ -535,7 +620,9 @@ class ActionExecutor(GuiExecutorMixin, FileAndShellExecutorMixin):
                 error=err_msg,
             )
         if action == ActionType.RUN_SHELL_COMMAND:
-            return self._execute_shell(proposal, decision.tier, session_id)
+            return self._execute_shell_with_abort(
+                proposal, decision.tier, session_id, abort_event=abort_event
+            )
         if action == ActionType.LIST_WINDOWS:
             return self._execute_list_windows(proposal, decision.tier, session_id)
         if action == ActionType.FOCUS_WINDOW:
@@ -550,16 +637,29 @@ class ActionExecutor(GuiExecutorMixin, FileAndShellExecutorMixin):
             return self._execute_grep_files(proposal, decision.tier, session_id)
         action_val = action.value if hasattr(action, "value") else str(action)
         if action_val == "window_control":
-            return self._execute_window_control(proposal, decision.tier, session_id)
-        if action_val == "browser_tabs":
-            return self._execute_browser_tabs(proposal, decision.tier, session_id)
-        if action_val == "browser_navigate":
-            return self._execute_browser_navigate(proposal, decision.tier, session_id)
-        if action_val == "browser_read_dom":
-            return self._execute_browser_read_dom(proposal, decision.tier, session_id)
-        if action_val == "browser_act":
-            return self._execute_browser_act(proposal, decision.tier, session_id)
+            if cancel.is_set():
+                return self._aborted_result(proposal, decision.tier, session_id)
+            res = self._execute_window_control(proposal, decision.tier, session_id)
+            if cancel.is_set() and res.decision != "killed":
+                return self._aborted_result(proposal, decision.tier, session_id, output=res.output)
+            return res
+        if action_val in ("browser_tabs", "browser_navigate", "browser_read_dom", "browser_act"):
+            if cancel.is_set():
+                return self._aborted_result(proposal, decision.tier, session_id)
+            if action_val == "browser_tabs":
+                res = self._execute_browser_tabs(proposal, decision.tier, session_id)
+            elif action_val == "browser_navigate":
+                res = self._execute_browser_navigate(proposal, decision.tier, session_id)
+            elif action_val == "browser_read_dom":
+                res = self._execute_browser_read_dom(proposal, decision.tier, session_id)
+            else:
+                res = self._execute_browser_act(proposal, decision.tier, session_id)
+            if cancel.is_set() and res.decision != "killed":
+                return self._aborted_result(proposal, decision.tier, session_id, output=res.output)
+            return res
         if action in _GUI_ACTIONS:
+            if cancel.is_set():
+                return self._aborted_result(proposal, decision.tier, session_id)
             return self._execute_gui(proposal, decision.tier, session_id, abort_event=abort_event)
 
         return ActionResult(ok=False, decision="blocked_policy", error=f"Unknown action: {action}")

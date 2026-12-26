@@ -23,6 +23,7 @@ from typing import Any
 from ima.rust_bridge import rust_module
 
 from ima.actions.input_win32 import (
+    GA_ROOT,
     IMA_EVENT_TAG,
     VK_CONTROL,
     VK_ESCAPE,
@@ -36,6 +37,7 @@ from ima.actions.input_win32 import (
     VK_RSHIFT,
     VK_RWIN,
     VK_SHIFT,
+    VK_SPACE,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,6 +77,49 @@ _MODIFIER_VKS = frozenset({
     VK_LMENU,
     VK_RMENU,
 })
+
+# Win32 RegisterHotKey modifier bitmask constants + LLKHF_ALTDOWN hook flag
+MOD_ALT = 0x0001
+MOD_CONTROL = 0x0002
+MOD_SHIFT = 0x0004
+MOD_WIN = 0x0008
+_ALL_MOD_BITS = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN
+LLKHF_ALTDOWN = 0x0020
+
+_MOD_VK_TO_BIT: dict[int, int] = {
+    VK_MENU: MOD_ALT,
+    VK_LMENU: MOD_ALT,
+    VK_RMENU: MOD_ALT,
+    VK_CONTROL: MOD_CONTROL,
+    VK_LCONTROL: MOD_CONTROL,
+    VK_RCONTROL: MOD_CONTROL,
+    VK_SHIFT: MOD_SHIFT,
+    VK_LSHIFT: MOD_SHIFT,
+    VK_RSHIFT: MOD_SHIFT,
+    VK_LWIN: MOD_WIN,
+    VK_RWIN: MOD_WIN,
+}
+
+DEFAULT_IGNORED_HOTKEY_VKS: frozenset[tuple[int, int]] = frozenset({(MOD_ALT, VK_SPACE)})
+
+
+def _normalize_mod_mask(raw_mod: int) -> int:
+    """Normalize either a Win32 ``MOD_*`` bitmask or a modifier VK into a ``MOD_*`` mask."""
+    val = int(raw_mod)
+    if val in _MOD_VK_TO_BIT:
+        return _MOD_VK_TO_BIT[val]
+    return val & _ALL_MOD_BITS
+
+
+def _normalize_ignored_hotkeys(
+    chords: set[tuple[int, int]] | frozenset[tuple[int, int]] | None,
+) -> frozenset[tuple[int, int]]:
+    if chords is None:
+        return DEFAULT_IGNORED_HOTKEY_VKS
+    normalized: set[tuple[int, int]] = set()
+    for mod, vk in chords:
+        normalized.add((_normalize_mod_mask(mod), int(vk)))
+    return frozenset(normalized)
 
 
 class TakeoverDetector:
@@ -310,7 +355,57 @@ def _user32() -> ctypes.WinDLL:
     lib.DispatchMessageW.restype = ctypes.c_ssize_t
     lib.PostThreadMessageW.argtypes = [wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     lib.PostThreadMessageW.restype = wintypes.BOOL
+    lib.WindowFromPoint.argtypes = [wintypes.POINT]
+    lib.WindowFromPoint.restype = wintypes.HWND
+    lib.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+    lib.GetAncestor.restype = wintypes.HWND
+    lib.GetForegroundWindow.argtypes = []
+    lib.GetForegroundWindow.restype = wintypes.HWND
+    lib.GetAsyncKeyState.argtypes = [ctypes.c_int]
+    lib.GetAsyncKeyState.restype = ctypes.c_short
     return lib
+
+
+def _default_window_root_at_point(x: int, y: int) -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        u32 = _user32()
+        hwnd = u32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+        if not hwnd:
+            return 0
+        root = u32.GetAncestor(hwnd, GA_ROOT)
+        return int(root or hwnd or 0)
+    except Exception:
+        return 0
+
+
+def _default_foreground_hwnd() -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        return int(_user32().GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def _os_modifier_mask() -> int:
+    if sys.platform != "win32":
+        return 0
+    try:
+        u32 = _user32()
+        mask = 0
+        if u32.GetAsyncKeyState(VK_MENU) & 0x8000:
+            mask |= MOD_ALT
+        if u32.GetAsyncKeyState(VK_CONTROL) & 0x8000:
+            mask |= MOD_CONTROL
+        if u32.GetAsyncKeyState(VK_SHIFT) & 0x8000:
+            mask |= MOD_SHIFT
+        if (u32.GetAsyncKeyState(VK_LWIN) & 0x8000) or (u32.GetAsyncKeyState(VK_RWIN) & 0x8000):
+            mask |= MOD_WIN
+        return mask
+    except Exception:
+        return 0
 
 
 @functools.lru_cache(maxsize=1)
@@ -339,6 +434,10 @@ class TakeoverMonitor:
         motion_window_s: float = 0.25,
         motion_jitter_px: int = 3,
         ignore_modifier_keys: bool = False,
+        is_own_window: Callable[[int], bool] | None = None,
+        ignored_hotkey_vks: set[tuple[int, int]] | None = None,
+        window_at_point_fn: Callable[[int, int], int | None] | None = None,
+        foreground_hwnd_fn: Callable[[], int] | None = None,
     ) -> None:
         self._on_kill = on_kill
         self._on_takeover = on_takeover
@@ -355,6 +454,15 @@ class TakeoverMonitor:
             else detector
         )
         self._lock = threading.Lock()
+        self._is_own_window: Callable[[int], bool] | None = is_own_window
+        self._ignored_hotkey_vks: frozenset[tuple[int, int]] = _normalize_ignored_hotkeys(ignored_hotkey_vks)
+        self._ignored_hotkey_mod_union: int = 0
+        for mod_mask, _vk in self._ignored_hotkey_vks:
+            self._ignored_hotkey_mod_union |= mod_mask
+        self._window_at_point_fn = window_at_point_fn
+        self._foreground_hwnd_fn = foreground_hwnd_fn
+        self._held_mod_vks: set[int] = set()
+        self._suppressed_keys: set[int] = set()
         self._thread: threading.Thread | None = None
         self._dispatch_thread: threading.Thread | None = None
         self._dispatch_queue: queue.SimpleQueue[tuple[str, str] | None] = queue.SimpleQueue()
@@ -381,16 +489,68 @@ class TakeoverMonitor:
         with self._lock:
             return self._last_reason
 
+    def set_own_window_checker(self, fn: Callable[[int], bool] | None) -> None:
+        """Install or clear the callback identifying IMA's own HWNDs."""
+        with self._lock:
+            self._is_own_window = fn
+
     def set_armed(self, armed: bool) -> None:
+        with self._lock:
+            self._held_mod_vks.clear()
+            self._suppressed_keys.clear()
         self._detector.set_armed(armed)
 
     def reset(self) -> None:
+        with self._lock:
+            self._held_mod_vks.clear()
+            self._suppressed_keys.clear()
         self._detector.reset()
+
+    def _check_own_window(self, hwnd: int) -> bool:
+        if not hwnd:
+            return False
+        with self._lock:
+            checker = self._is_own_window
+        if checker is None:
+            return False
+        try:
+            return bool(checker(int(hwnd)))
+        except Exception:
+            # Fail safe: treat unknown/erroring checks as non-IMA so takeover stays armed.
+            return False
+
+    def _window_root_at(self, x: int, y: int) -> int:
+        fn = self._window_at_point_fn or _default_window_root_at_point
+        try:
+            return int(fn(int(x), int(y)) or 0)
+        except Exception:
+            return 0
+
+    def _foreground_hwnd(self) -> int:
+        fn = self._foreground_hwnd_fn or _default_foreground_hwnd
+        try:
+            return int(fn() or 0)
+        except Exception:
+            return 0
+
+    def _dispatch_one(self, kind: str, reason: str) -> None:
+        try:
+            if kind == "kill":
+                if self._on_kill is not None:
+                    self._on_kill()
+            elif self._on_takeover is not None:
+                self._on_takeover(reason)
+        except Exception:
+            logger.exception("TakeoverMonitor callback failed for %s (%s)", kind, reason)
 
     def _enqueue_event(self, kind: str, reason: str) -> None:
         with self._lock:
             self._last_reason = reason
-        self._dispatch_queue.put((kind, reason))
+            dispatch_thread = self._dispatch_thread
+        if dispatch_thread is not None and dispatch_thread.is_alive():
+            self._dispatch_queue.put((kind, reason))
+        else:
+            self._dispatch_one(kind, reason)
 
     def _dispatch_loop(self) -> None:
         while True:
@@ -398,14 +558,7 @@ class TakeoverMonitor:
             if item is None:
                 return
             kind, reason = item
-            try:
-                if kind == "kill":
-                    if self._on_kill is not None:
-                        self._on_kill()
-                elif self._on_takeover is not None:
-                    self._on_takeover(reason)
-            except Exception:
-                logger.exception("TakeoverMonitor callback failed for %s (%s)", kind, reason)
+            self._dispatch_one(kind, reason)
 
     def _handle_signal(self, signal: str | None) -> None:
         if signal is None:
@@ -414,6 +567,118 @@ class TakeoverMonitor:
             self._enqueue_event("kill", signal)
         else:
             self._enqueue_event("takeover", signal)
+
+    def _process_key_event(
+        self,
+        vk: int,
+        *,
+        is_down: bool,
+        extra_info: int = 0,
+        flags: int = 0,
+        now: float | None = None,
+        query_os_mods: bool = False,
+    ) -> str | None:
+        """Filter own-window & wake-hotkey keyboard events before feeding ``TakeoverDetector``."""
+        if int(extra_info) == IMA_EVENT_TAG:
+            return None
+
+        vk_int = int(vk)
+        mod_bit = _MOD_VK_TO_BIT.get(vk_int)
+
+        with self._lock:
+            if mod_bit is not None:
+                if is_down:
+                    self._held_mod_vks.add(vk_int)
+                else:
+                    self._held_mod_vks.discard(vk_int)
+            mod_mask = 0
+            for held_vk in self._held_mod_vks:
+                mod_mask |= _MOD_VK_TO_BIT.get(held_vk, 0)
+        if int(flags) & LLKHF_ALTDOWN:
+            mod_mask |= MOD_ALT
+        if query_os_mods:
+            mod_mask |= _os_modifier_mask()
+
+        if mod_bit is not None:
+            # Exempt modifier key presses that participate in a registered wake hotkey chord
+            # (e.g. Alt before Alt+Space) so holding Alt does not prematurely trigger takeover.
+            if (mod_bit & self._ignored_hotkey_mod_union) != 0:
+                return None
+        else:
+            if (mod_mask, vk_int) in self._ignored_hotkey_vks:
+                with self._lock:
+                    if is_down:
+                        self._suppressed_keys.add(vk_int)
+                    else:
+                        self._suppressed_keys.discard(vk_int)
+                return None
+            if not is_down:
+                with self._lock:
+                    was_suppressed = vk_int in self._suppressed_keys
+                    self._suppressed_keys.discard(vk_int)
+                if was_suppressed:
+                    return None
+
+        # Exempt typing while IMA's own window holds foreground focus (keep Escx2 kill switch active).
+        if vk_int != VK_ESCAPE:
+            fg_hwnd = self._foreground_hwnd()
+            if fg_hwnd and self._check_own_window(fg_hwnd):
+                with self._lock:
+                    if is_down:
+                        self._suppressed_keys.add(vk_int)
+                    else:
+                        self._suppressed_keys.discard(vk_int)
+                return None
+
+        sig = self._detector.on_key_event(
+            vk_int,
+            is_down=is_down,
+            extra_info=int(extra_info),
+            now=now,
+        )
+        self._handle_signal(sig)
+        return sig
+
+    def _process_mouse_move(
+        self,
+        x: int,
+        y: int,
+        *,
+        extra_info: int = 0,
+        now: float | None = None,
+    ) -> str | None:
+        """Filter mouse moves over IMA's own windows before feeding ``TakeoverDetector``."""
+        if int(extra_info) == IMA_EVENT_TAG:
+            return None
+        hwnd = self._window_root_at(x, y)
+        if hwnd and self._check_own_window(hwnd):
+            return None
+        sig = self._detector.on_mouse_move(
+            int(x),
+            int(y),
+            extra_info=int(extra_info),
+            now=now,
+        )
+        self._handle_signal(sig)
+        return sig
+
+    def _process_mouse_button(
+        self,
+        x: int,
+        y: int,
+        *,
+        extra_info: int = 0,
+        now: float | None = None,
+    ) -> str | None:
+        """Filter mouse clicks on IMA's own windows before feeding ``TakeoverDetector``."""
+        if int(extra_info) == IMA_EVENT_TAG:
+            return None
+        hwnd = self._window_root_at(x, y)
+        if hwnd and self._check_own_window(hwnd):
+            return None
+        sig = self._detector.on_mouse_button(extra_info=int(extra_info), now=now)
+        self._handle_signal(sig)
+        return sig
 
     def _thread_main(self, ready: threading.Event) -> None:
         u32 = _user32()
@@ -433,12 +698,13 @@ class TakeoverMonitor:
                     is_up = w_param in (WM_KEYUP, WM_SYSKEYUP)
                     if is_down or is_up:
                         kb = ctypes.cast(l_param, ctypes.POINTER(_KBDLLHOOKSTRUCT)).contents
-                        sig = self._detector.on_key_event(
+                        self._process_key_event(
                             int(kb.vkCode),
                             is_down=is_down,
                             extra_info=int(kb.dwExtraInfo),
+                            flags=int(kb.flags),
+                            query_os_mods=True,
                         )
-                        self._handle_signal(sig)
             except Exception:
                 logger.debug("WH_KEYBOARD_LL handler error", exc_info=True)
             return int(u32.CallNextHookEx(self._kb_hook, n_code, w_param, l_param))
@@ -448,16 +714,12 @@ class TakeoverMonitor:
                 if n_code >= 0 and l_param:
                     ms = ctypes.cast(l_param, ctypes.POINTER(_MSLLHOOKSTRUCT)).contents
                     extra = int(ms.dwExtraInfo)
+                    px = int(ms.pt.x)
+                    py = int(ms.pt.y)
                     if w_param == WM_MOUSEMOVE:
-                        sig = self._detector.on_mouse_move(
-                            int(ms.pt.x),
-                            int(ms.pt.y),
-                            extra_info=extra,
-                        )
-                        self._handle_signal(sig)
+                        self._process_mouse_move(px, py, extra_info=extra)
                     elif w_param in _MOUSE_BUTTON_DOWN_MSGS:
-                        sig = self._detector.on_mouse_button(extra_info=extra)
-                        self._handle_signal(sig)
+                        self._process_mouse_button(px, py, extra_info=extra)
             except Exception:
                 logger.debug("WH_MOUSE_LL handler error", exc_info=True)
             return int(u32.CallNextHookEx(self._ms_hook, n_code, w_param, l_param))
@@ -583,6 +845,12 @@ class TakeoverMonitor:
 
 
 __all__ = [
+    "DEFAULT_IGNORED_HOTKEY_VKS",
+    "LLKHF_ALTDOWN",
+    "MOD_ALT",
+    "MOD_CONTROL",
+    "MOD_SHIFT",
+    "MOD_WIN",
     "WH_KEYBOARD_LL",
     "WH_MOUSE_LL",
     "WM_QUIT",
