@@ -9,6 +9,7 @@ from collections import deque
 import io
 import logging
 import math
+import queue
 import threading
 import wave
 from typing import Any, Callable, Iterator, Sequence
@@ -360,6 +361,50 @@ def _sounddevice_frames(sample_rate: int, device: int | None = None) -> FrameSou
     return source
 
 
+def _mic_hub_frames(mic_hub: Any) -> FrameSource:
+    """Frame source subscribing to a shared MicHub without opening a second PortAudio stream."""
+
+    def source(frame_len: int, cancel_event: threading.Event | None) -> Iterator[np.ndarray]:
+        frame_q: queue.Queue[bytes] = queue.Queue(maxsize=256)
+        sub_name = f"audio_recorder_{id(frame_q)}"
+
+        def _on_frame(pcm_bytes: bytes, _rms: float) -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            try:
+                frame_q.put_nowait(pcm_bytes)
+            except queue.Full:
+                try:
+                    frame_q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    frame_q.put_nowait(pcm_bytes)
+                except queue.Full:
+                    pass
+
+        mic_hub.subscribe(sub_name, _on_frame)
+        buf = bytearray()
+        frame_bytes = max(2, int(frame_len) * 2)
+        try:
+            while not (cancel_event is not None and cancel_event.is_set()):
+                try:
+                    chunk = frame_q.get(timeout=0.05)
+                except queue.Empty:
+                    continue
+                buf.extend(chunk)
+                while len(buf) >= frame_bytes:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    raw = bytes(buf[:frame_bytes])
+                    del buf[:frame_bytes]
+                    yield np.frombuffer(raw, dtype="<i2").copy()
+        finally:
+            mic_hub.unsubscribe(sub_name)
+
+    return source
+
+
 class AudioRecorder:
     """Record one utterance and return it as normalized 16 kHz mono 16-bit WAV bytes."""
 
@@ -392,6 +437,7 @@ class AudioRecorder:
         partial_check_ms: int = 350,
         mid_speech_peek_ms: int = 0,
         shared_ring: SharedMicRingBuffer | None = None,
+        mic_hub: Any | None = None,
     ) -> None:
         self.sample_rate = sample_rate
         self.frame_ms = frame_ms
@@ -425,7 +471,13 @@ class AudioRecorder:
         self.last_pcm16: np.ndarray | None = None
         self.last_error: str | None = None
         self.shared_ring: SharedMicRingBuffer | None = shared_ring
-        self._frame_source: FrameSource = frame_source or _sounddevice_frames(sample_rate, device=self.device)
+        self.mic_hub: Any | None = mic_hub
+        if frame_source is not None:
+            self._frame_source: FrameSource = frame_source
+        elif mic_hub is not None:
+            self._frame_source = _mic_hub_frames(mic_hub)
+        else:
+            self._frame_source = _sounddevice_frames(sample_rate, device=self.device)
 
     def last_partial_matches_voiced(self) -> bool:
         """Return True when ``last_partial_text`` already covers all voiced frames of the finished utterance."""

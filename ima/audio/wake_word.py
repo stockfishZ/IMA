@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import math
+import queue
 import sys
 import threading
 import time
@@ -452,6 +453,7 @@ class WakeWordListener:
         cooldown_s: float = 2.0,
         shared_ring: SharedMicRingBuffer | None = None,
         ring_seconds: float = 2.0,
+        mic_hub: Any | None = None,
     ) -> None:
         self._on_wake = on_wake
         self._settings = settings
@@ -468,15 +470,24 @@ class WakeWordListener:
         self._boost = float(getattr(settings, "wake_word_boost", 1.7))
         self._cooldown_s = cooldown_s
         self._ring_seconds = max(0.25, float(ring_seconds))
-        self.shared_ring: SharedMicRingBuffer | None = (
-            shared_ring
-            if shared_ring is not None
-            else (
-                SharedMicRingBuffer(int(round(SAMPLE_RATE * self._ring_seconds)), sample_rate=SAMPLE_RATE)
-                if getattr(settings, "wake_word_enabled", False)
-                else None
+        self._mic_hub: Any | None = mic_hub
+        hub_ring = getattr(mic_hub, "shared_ring", None) if mic_hub is not None else None
+        self._owns_shared_ring: bool = False
+        if shared_ring is not None:
+            self.shared_ring: SharedMicRingBuffer | None = shared_ring
+        elif hub_ring is not None and getattr(settings, "wake_word_enabled", False):
+            self.shared_ring = hub_ring
+        elif getattr(settings, "wake_word_enabled", False):
+            self.shared_ring = SharedMicRingBuffer(
+                int(round(SAMPLE_RATE * self._ring_seconds)), sample_rate=SAMPLE_RATE
             )
-        )
+            self._owns_shared_ring = True
+        else:
+            self.shared_ring = None
+        self._hub_sub_name: str = f"wake_word_{id(self)}"
+        self._hub_queue: queue.Queue[bytes | None] | None = None
+        self._hub_subscribed: bool = False
+        self._hub_needs_reset = threading.Event()
         self._ring_lock = threading.Lock()
         self._wake_active_capture = False
         self._post_wake_samples = 0
@@ -538,6 +549,25 @@ class WakeWordListener:
         self._started = False
         self._stop.set()
         self._unpaused.set()
+        if self._hub_subscribed and self._mic_hub is not None:
+            try:
+                self._mic_hub.unsubscribe(self._hub_sub_name)
+            except Exception:
+                pass
+            self._hub_subscribed = False
+        hq = self._hub_queue
+        if hq is not None:
+            try:
+                hq.put_nowait(None)
+            except queue.Full:
+                try:
+                    hq.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    hq.put_nowait(None)
+                except queue.Full:
+                    pass
         try:
             self._hotkey.stop()
         except Exception:
@@ -546,18 +576,34 @@ class WakeWordListener:
         thread, self._thread = self._thread, None
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=2.0)
+        self._hub_queue = None
         self.wake_word_active = False
         self.backend_name = "none"
         with self._ring_lock:
             self._wake_active_capture = False
             self._post_wake_samples = 0
-        if self.shared_ring is not None:
+        if self.shared_ring is not None and (
+            self._mic_hub is None
+            or self.shared_ring is not getattr(self._mic_hub, "shared_ring", None)
+        ):
             self.shared_ring.clear()
 
     def pause(self, wait_timeout: float = 0.25) -> None:
         """Release the mic stream while the recorder owns the microphone."""
         self._unpaused.clear()
         self._paused.set()
+        if self._mic_hub is not None:
+            self._hub_needs_reset.set()
+            self.wake_word_active = False
+            hq = self._hub_queue
+            if hq is not None:
+                while True:
+                    try:
+                        hq.get_nowait()
+                    except queue.Empty:
+                        break
+            self._mic_released.set()
+            return
         self._mic_released.wait(timeout=wait_timeout)
 
     def resume(self) -> None:
@@ -566,6 +612,8 @@ class WakeWordListener:
             self._post_wake_samples = 0
         self._paused.clear()
         self._unpaused.set()
+        if self._mic_hub is not None and self._hub_subscribed and not self._stop.is_set():
+            self.wake_word_active = True
 
     def get_pre_roll_pcm16(
         self,
@@ -654,6 +702,9 @@ class WakeWordListener:
                         sherpa_mod=sherpa,
                     )
                     self.backend_name = "sherpa_kws"
+                    if self._mic_hub is not None:
+                        self._start_mic_hub_consumer(detector, reset_on_resume=True, thread_name="ima-wakeword-kws")
+                        return
                     self._thread = threading.Thread(
                         target=self._listen_sherpa, args=(detector,), name="ima-wakeword-kws", daemon=True
                     )
@@ -676,10 +727,113 @@ class WakeWordListener:
             log.exception("openwakeword model failed to load; hotkey only")
             return
         self.backend_name = "openwakeword"
+        if self._mic_hub is not None:
+            detector = WakeWordDetector(
+                predict=lambda frame: model.predict(frame),
+                phrase=self._settings.wake_phrase,
+                threshold=self._oww_threshold,
+                cooldown_s=self._cooldown_s,
+                on_detect=self._emit_wake_word,
+            )
+            self._start_mic_hub_consumer(detector, reset_on_resume=False, thread_name="ima-wakeword")
+            return
         self._thread = threading.Thread(
             target=self._listen, args=(model,), name="ima-wakeword", daemon=True
         )
         self._thread.start()
+
+    def _start_mic_hub_consumer(self, detector: Any, *, reset_on_resume: bool, thread_name: str) -> None:
+        assert self._mic_hub is not None
+        frame_q: queue.Queue[bytes | None] = queue.Queue(maxsize=128)
+        self._hub_queue = frame_q
+        hub_ring = getattr(self._mic_hub, "shared_ring", None)
+        shares_hub_ring = self.shared_ring is not None and self.shared_ring is hub_ring
+
+        def _on_hub_frame(pcm_bytes: bytes, _rms: float) -> None:
+            if self._stop.is_set() or self._paused.is_set():
+                return
+            sample_count = len(pcm_bytes) // 2
+            if sample_count <= 0:
+                return
+            if shares_hub_ring:
+                with self._ring_lock:
+                    if self._wake_active_capture:
+                        self._post_wake_samples += sample_count
+            elif self.shared_ring is not None:
+                mono = np.frombuffer(pcm_bytes[: sample_count * 2], dtype="<i2").copy()
+                self._record_mic_frame(mono)
+            try:
+                frame_q.put_nowait(pcm_bytes)
+            except queue.Full:
+                try:
+                    frame_q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    frame_q.put_nowait(pcm_bytes)
+                except queue.Full:
+                    pass
+
+        self._mic_hub.subscribe(self._hub_sub_name, _on_hub_frame)
+        self._hub_subscribed = True
+        self._mic_released.set()
+        self.wake_word_active = not self._paused.is_set()
+        self._thread = threading.Thread(
+            target=self._listen_mic_hub,
+            args=(detector, frame_q, reset_on_resume),
+            name=thread_name,
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _listen_mic_hub(
+        self,
+        detector: Any,
+        frame_q: queue.Queue[bytes | None],
+        reset_on_resume: bool,
+    ) -> None:
+        buf = bytearray()
+        chunk_bytes = OWW_FRAME_SAMPLES * 2
+        self._hub_needs_reset.clear()
+        try:
+            while not self._stop.is_set():
+                if self._paused.is_set():
+                    self._hub_needs_reset.set()
+                    buf.clear()
+                    self.wake_word_active = False
+                    self._unpaused.wait(timeout=0.2)
+                    continue
+                if self._hub_needs_reset.is_set():
+                    self._hub_needs_reset.clear()
+                    buf.clear()
+                    if reset_on_resume and hasattr(detector, "reset"):
+                        detector.reset()
+                    self.wake_word_active = True
+                try:
+                    raw = frame_q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if raw is None or self._stop.is_set():
+                    break
+                if self._paused.is_set():
+                    continue
+                if self._hub_needs_reset.is_set():
+                    self._hub_needs_reset.clear()
+                    buf.clear()
+                    if reset_on_resume and hasattr(detector, "reset"):
+                        detector.reset()
+                    self.wake_word_active = True
+                buf.extend(raw)
+                while len(buf) >= chunk_bytes and not self._stop.is_set() and not self._paused.is_set():
+                    piece = bytes(buf[:chunk_bytes])
+                    del buf[:chunk_bytes]
+                    mono = np.frombuffer(piece, dtype="<i2").copy()
+                    detector.process(mono)
+        except Exception as exc:
+            log.warning("Wake-word MicHub consumer stopped: %s", exc)
+        finally:
+            self.wake_word_active = False
+            self._mic_released.set()
 
     def _listen_sherpa(self, detector: SherpaKwsDetector) -> None:
         try:
