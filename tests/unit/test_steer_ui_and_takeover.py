@@ -548,3 +548,103 @@ def test_executor_set_abort_event_terminates_running_shell_mid_execution(
         assert res2.output == "next-turn-ok"
     finally:
         store.close()
+
+
+def test_executor_read_screen_text_dispatch_respects_policy_and_privacy_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ActionExecutor.execute() handles ActionType.READ_SCREEN_TEXT with Policy + PrivacyGuard + Audit."""
+    import ima.vision.capture as cap_mod
+    from ima.models import CaptureResult
+    from PIL import Image
+    import io
+
+    buf = io.BytesIO()
+    Image.new("RGB", (100, 100), (20, 20, 20)).save(buf, "PNG")
+    cap = CaptureResult(
+        window=_win(),
+        image_bytes=buf.getvalue(),
+        mime_type="image/png",
+        width=100,
+        height=100,
+    )
+    monkeypatch.setattr(cap_mod, "ocr_image_bytes", lambda _b: "Status: READY")
+
+    ex, store, _ = _make_exec(tmp_path)
+    try:
+        prop = _prop(ActionType.READ_SCREEN_TEXT, {"max_chars": 500}, target=_win(), pid="p-rst-1")
+        res = ex.execute(prop, approved=True, session_id="s1", capture=cap)
+        assert res.ok is True
+        assert "Status: READY" in res.output
+
+        # Enable Privacy Shield -> ActionPolicy blocks READ_SCREEN_TEXT before OCR runs
+        ex._policy._privacy.set_manual_shield(True)
+        res_blk = ex.execute(prop, approved=True, session_id="s1", capture=cap)
+        assert res_blk.ok is False
+        assert res_blk.decision == "blocked_policy"
+        assert "READY" not in (res_blk.output or "")
+    finally:
+        store.close()
+
+
+def test_followup_capture_threads_som_overlay_and_cursor_other_windows_parity() -> None:
+    """Follow-up capture messages honor som_overlay_enabled=False and include Cursor @(nx,ny) + Other windows."""
+    import base64
+    import io
+    from PIL import Image
+    from ima.controller.post_action_verify import verify_post_gui_action
+    from ima.controller.prompt_helpers import _format_capture_user_message
+    from ima.models import CaptureResult
+    from ima.vision.ui_elements import UIElement, UIElementTable
+
+    win = _win(hwnd=777, proc="outlook.exe", title="Inbox")
+    win_rect = (0, 0, 800, 600)
+    buf = io.BytesIO()
+    img = Image.new("RGB", (800, 600), (40, 50, 60))
+    img.save(buf, "WEBP")
+    raw_webp = buf.getvalue()
+    table = UIElementTable(
+        [
+            UIElement(id="#1", role="Button", name="Reply", rect=(100, 100, 80, 30), compact_rect=(125, 167, 100, 50)),
+        ],
+        window_rect=win_rect,
+    )
+    cap = CaptureResult(
+        window=win,
+        image_bytes=raw_webp,
+        mime_type="image/webp",
+        width=800,
+        height=600,
+        window_rect=win_rect,
+        ui_elements=table,
+        native_image=img,
+        cursor_pos=(140, 115),
+        cursor_element_summary="#1 [Button] Reply",
+        other_windows=["code.exe: main.py", "notepad.exe: notes.txt"],
+    )
+
+    msg = _format_capture_user_message(cap, "Clicked Reply", prompt_hint="Reply", som_overlay_enabled=False)
+    txt = msg["content"][0]["text"]
+    assert "Cursor: (140,115) @(175,192) over #1 [Button] Reply" in txt
+    assert "Other windows: code.exe: main.py, notepad.exe: notes.txt" in txt
+    sent_bytes = base64.b64decode(msg["content"][1]["image_url"]["url"].split(",", 1)[1])
+    assert sent_bytes == raw_webp
+
+    ver = verify_post_gui_action(
+        exec_prop=_prop(ActionType.CLICK, {"x": 140, "y": 115, "element_name": "Reply"}, target=win),
+        exec_data={"x": 140, "y": 115, "element_name": "Reply", "element_role": "Button"},
+        out_txt='Clicked "Reply"',
+        prev_cap=cap,
+        new_cap=cap,
+        prev_ui_table=table,
+        last_ui_hwnd=win.hwnd,
+        pixel_changed=True,
+        global_mad=5.0,
+        has_prior_screen=True,
+        force_visual=True,
+        prompt_hint="Reply",
+        som_overlay_enabled=False,
+    )
+    assert ver.followup_message is not None
+    ver_bytes = base64.b64decode(ver.followup_message["content"][1]["image_url"]["url"].split(",", 1)[1])
+    assert ver_bytes == raw_webp

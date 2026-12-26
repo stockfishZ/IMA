@@ -657,7 +657,6 @@ def extract_ui_for_capture(capture: CaptureResult) -> list[Any] | None:
         return extract_ui_elements(
             capture.window.hwnd,
             window_rect=capture.window_rect,
-            include_static_text=True,
         )
     except Exception:
         return None
@@ -864,7 +863,6 @@ class ScreenCapturer:
                     ui_holder[0] = extract_ui_elements(
                         window.hwnd,
                         window_rect=approx_rect,
-                        include_static_text=True,
                     )
                 except Exception:
                     ui_holder[0] = None

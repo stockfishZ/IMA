@@ -377,7 +377,7 @@ class TurnLoopMixin(ToolDispatchMixin):
             capture = None
             capture_task = asyncio.create_task(
                 self._capture_screen_safe(
-                    turn_clock=turn_clock, extract_ui=need_ui, check_change_gate=False, save=False
+                    turn_clock=turn_clock, extract_ui=need_ui, check_change_gate=False, save=save_cap
                 )
             )
 
@@ -696,7 +696,14 @@ class TurnLoopMixin(ToolDispatchMixin):
         if messages and messages[-1].get("role") == "user":
             messages.append({"role": "assistant", "content": "(paused for live user steering)"})
         if fresh_cap is not None:
-            messages.append(_format_capture_user_message(fresh_cap, steer_block))
+            messages.append(
+                _format_capture_user_message(
+                    fresh_cap,
+                    steer_block,
+                    prompt_hint=steer_text,
+                    som_overlay_enabled=bool(getattr(self.settings, "som_overlay_enabled", True)),
+                )
+            )
         else:
             messages.append({"role": "user", "content": [{"type": "text", "text": steer_block}]})
         _prune_loop_images_and_ui(messages)

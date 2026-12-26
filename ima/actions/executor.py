@@ -22,6 +22,7 @@ from typing import Any, Protocol
 
 from ima.actions.audit import AuditLogger
 from ima.actions.desktop_tools import (
+    execute_read_screen_text,
     focus_window_by_target,
     format_click_echo,
     grep_files_bounded,
@@ -544,6 +545,50 @@ class ActionExecutor(GuiExecutorMixin, FileAndShellExecutorMixin):
             )
         )
 
+    def _execute_read_screen_text(
+        self,
+        proposal: ActionProposal,
+        tier: PermissionTier,
+        session_id: str,
+        *,
+        capture: Any = None,
+    ) -> ActionResult:
+        data = _parse_action_json(proposal.payload)
+        raw_max = data.get("max_chars")
+        try:
+            max_chars = max(200, min(16000, int(raw_max))) if raw_max is not None else 4000
+        except (TypeError, ValueError):
+            max_chars = 4000
+        privacy_guard = getattr(self._policy, "_privacy", None)
+        res = execute_read_screen_text(
+            capture,
+            max_chars=max_chars,
+            privacy_guard=privacy_guard,
+        )
+        ok = bool(res.get("ok"))
+        err = res.get("error")
+        if ok:
+            text = str(res.get("text") or "").strip() or "No readable text found on the current screen."
+            self._audit_entry(
+                proposal,
+                session_id=session_id,
+                tier=tier,
+                decision="auto_read",
+                result_status="ok",
+            )
+            return ActionResult(ok=True, decision="auto_read", output=text)
+        err_msg = str(err or "Failed to read screen text")
+        is_privacy = "privacy" in err_msg.lower()
+        dec = "blocked_policy" if is_privacy else "approved"
+        self._audit_entry(
+            proposal,
+            session_id=session_id,
+            tier=PermissionTier.HARD_BLOCKED if is_privacy else tier,
+            decision=dec,
+            result_status=err_msg,
+        )
+        return ActionResult(ok=False, decision=dec, error=err_msg)
+
     def execute(
         self,
         proposal: ActionProposal,
@@ -551,6 +596,7 @@ class ActionExecutor(GuiExecutorMixin, FileAndShellExecutorMixin):
         session_id: str = "default",
         *,
         abort_event: threading.Event | None = None,
+        capture: Any = None,
     ) -> ActionResult:
         decision = self._policy.evaluate(proposal)
         if not decision.allowed:
@@ -629,6 +675,8 @@ class ActionExecutor(GuiExecutorMixin, FileAndShellExecutorMixin):
             return self._execute_focus_window(proposal, decision.tier, session_id)
         if action == ActionType.READ_CLIPBOARD:
             return self._execute_read_clipboard(proposal, decision.tier, session_id)
+        if action == ActionType.READ_SCREEN_TEXT:
+            return self._execute_read_screen_text(proposal, decision.tier, session_id, capture=capture)
         if action == ActionType.WAIT:
             return self._execute_wait(proposal, decision.tier, session_id, abort_event=abort_event)
         if action == ActionType.PATCH_FILE:

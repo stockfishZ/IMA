@@ -518,11 +518,52 @@ def _format_capture_user_message(
     ]
     cursor_pos = getattr(capture, "cursor_pos", None)
     if isinstance(cursor_pos, (list, tuple)) and len(cursor_pos) == 2:
-        c_line = f"Cursor: ({int(cursor_pos[0])},{int(cursor_pos[1])})"
+        cx, cy = int(cursor_pos[0]), int(cursor_pos[1])
         c_summary = str(getattr(capture, "cursor_element_summary", "") or "").strip()
-        if c_summary:
-            c_line += f" over {c_summary}"
+        win_rect = getattr(capture, "window_rect", None)
+        if win_rect is None:
+            win_obj = getattr(capture, "window", None)
+            raw_rect = getattr(win_obj, "rect", None)
+            if isinstance(raw_rect, (list, tuple)) and len(raw_rect) == 4:
+                win_rect = (
+                    int(raw_rect[0]),
+                    int(raw_rect[1]),
+                    int(raw_rect[2]) - int(raw_rect[0]),
+                    int(raw_rect[3]) - int(raw_rect[1]),
+                )
+        if win_rect is not None and len(win_rect) == 4 and int(win_rect[2]) > 0 and int(win_rect[3]) > 0:
+            wx, wy, ww, wh = (int(win_rect[0]), int(win_rect[1]), int(win_rect[2]), int(win_rect[3]))
+            if wx <= cx < wx + ww and wy <= cy < wy + wh:
+                nx = max(0, min(1000, round(((cx - wx) * 1000) / ww)))
+                ny = max(0, min(1000, round(((cy - wy) * 1000) / wh)))
+                c_line = f"Cursor: ({cx},{cy}) @({nx},{ny})"
+                if c_summary:
+                    c_line += f" over {c_summary}"
+            else:
+                c_line = f"Cursor: ({cx},{cy}) (outside active window)"
+        else:
+            c_line = f"Cursor: ({cx},{cy})"
+            if c_summary:
+                c_line += f" over {c_summary}"
         lines.append(c_line)
+    other_windows = getattr(capture, "other_windows", None) or []
+    if other_windows:
+        compact_others: list[str] = []
+        budget = 120
+        used = 0
+        for entry in other_windows[:6]:
+            clean = " ".join(str(entry or "").split())
+            if not clean:
+                continue
+            if len(clean) > 36:
+                clean = clean[:35].rstrip() + "…"
+            add_len = len(clean) + (2 if compact_others else 0)
+            if compact_others and used + add_len > budget:
+                break
+            compact_others.append(clean)
+            used += add_len
+        if compact_others:
+            lines.append("Other windows: " + ", ".join(compact_others))
     ui_elements = getattr(capture, "ui_elements", None)
     if ui_elements is not None and hasattr(ui_elements, "format_for_prompt"):
         hint = prompt_hint or tool_summary

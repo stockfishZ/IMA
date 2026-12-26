@@ -71,6 +71,11 @@ class MicHub:
     def is_running(self) -> bool:
         return self._running
 
+    @property
+    def subscriber_count(self) -> int:
+        with self._sub_lock:
+            return len(self._subscribers)
+
     def start(self) -> bool:
         """Open and start the single PortAudio input stream. Returns False if unavailable."""
         with self._stream_lock:

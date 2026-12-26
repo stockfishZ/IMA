@@ -437,7 +437,12 @@ def execute_search_memory(store: Any, args: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def execute_read_screen_text_tool(capture: CaptureResult | None, args: dict[str, Any] | None = None) -> str:
+def execute_read_screen_text_tool(
+    capture: CaptureResult | None,
+    args: dict[str, Any] | None = None,
+    *,
+    privacy_guard: Any = None,
+) -> str:
     """Tier-0 read-only screen text extraction via lazy desktop_tools.execute_read_screen_text."""
     if capture is None:
         return "Screen text unavailable: no active screenshot capture."
@@ -452,7 +457,13 @@ def execute_read_screen_text_tool(capture: CaptureResult | None, args: dict[str,
     if not callable(fn):
         return "read_screen_text unavailable: execute_read_screen_text is not available."
     try:
-        result = fn(capture, max_chars=max_chars)
+        if privacy_guard is not None:
+            try:
+                result = fn(capture, max_chars=max_chars, privacy_guard=privacy_guard)
+            except TypeError:
+                result = fn(capture, max_chars=max_chars)
+        else:
+            result = fn(capture, max_chars=max_chars)
     except Exception as exc:
         return f"read_screen_text failed: {exc}"
     if isinstance(result, dict):
@@ -583,11 +594,25 @@ class ToolDispatchMixin:
                 )
             return
         if resolved == READ_SCREEN_TEXT_TOOL_NAME:
+            if getattr(self.privacy_guard, "manual_shield", False):
+                return
             raw_args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
-            speculative_tasks[tc_id] = (
-                None,
-                asyncio.create_task(asyncio.to_thread(execute_read_screen_text_tool, active_cap, raw_args)),
-            )
+            prop = _build_action_proposal(tc, active_cap, inspect_crop=self._last_inspect_crop)
+            if prop is None:
+                return
+            decision = self.policy.evaluate(prop)
+            if decision.allowed and not decision.requires_approval and decision.tier == PermissionTier.READ_ONLY:
+                speculative_tasks[tc_id] = (
+                    prop,
+                    asyncio.create_task(
+                        asyncio.to_thread(
+                            execute_read_screen_text_tool,
+                            active_cap,
+                            raw_args,
+                            privacy_guard=self.privacy_guard,
+                        )
+                    ),
+                )
             return
         prop = _build_action_proposal(tc, active_cap, inspect_crop=self._last_inspect_crop)
         if prop is None:
@@ -663,15 +688,35 @@ class ToolDispatchMixin:
                     err = format_tool_validation_error(orig_name, "arguments must be a JSON object", valid_tools=valid_tool_names)
                     planned.append((idx, "validation_error", raw_ev, None, err))
                     continue
+                prop = _build_action_proposal(raw_ev, active_cap, inspect_crop=self._last_inspect_crop)
+                if prop is None:
+                    err = format_tool_validation_error(orig_name or READ_SCREEN_TEXT_TOOL_NAME, "malformed arguments", valid_tools=valid_tool_names)
+                    planned.append((idx, "validation_error", raw_ev, None, err))
+                    continue
+                decision = self.policy.evaluate(prop)
+                spec_entry = speculative_tasks.pop(tc_id, None) if (speculative_tasks and tc_id) else None
+                if not decision.allowed or decision.requires_approval:
+                    if spec_entry is not None and not spec_entry[1].done():
+                        spec_entry[1].cancel()
+                    if not decision.allowed or decision.tier == PermissionTier.HARD_BLOCKED:
+                        self._record_policy_block(prop, decision)
+                    planned.append((idx, "blocked_read", raw_ev, prop, f"Blocked by local safety policy: {decision.reason}"))
+                    continue
                 has_read = True
                 io_labels.append("Reading screen text…")
-                planned.append((idx, "read_screen_text", raw_ev, None, None))
+                planned.append((idx, "read_screen_text", raw_ev, prop, decision))
                 coro_indices.append(idx)
-                spec_entry = speculative_tasks.pop(tc_id, None) if (speculative_tasks and tc_id) else None
                 if spec_entry is not None:
                     coros.append(spec_entry[1])
                 else:
-                    coros.append(asyncio.to_thread(execute_read_screen_text_tool, active_cap, raw_args or {}))
+                    coros.append(
+                        asyncio.to_thread(
+                            execute_read_screen_text_tool,
+                            active_cap,
+                            raw_args or {},
+                            privacy_guard=self.privacy_guard,
+                        )
+                    )
                 continue
 
             prop = _build_action_proposal(
@@ -808,7 +853,22 @@ class ToolDispatchMixin:
                 state.ledger.record(SEARCH_MEMORY_TOOL_NAME, f'"{q_txt}"', _short_tool_outcome(out_txt), _capture_window_title(active_cap))
             elif kind == "read_screen_text":
                 out_txt = str(result_val or "")
-                state.distress.record_progress()
+                is_failed = out_txt.startswith("read_screen_text failed:") or out_txt.startswith("Screen text unavailable:")
+                if not is_failed:
+                    state.distress.record_progress()
+                if prop is not None and meta is not None:
+                    self.audit.record(
+                        self.audit.make_record(
+                            session_id=self.session_id,
+                            tier=meta.tier,
+                            action_type=prop.action_type.value,
+                            decision="auto_read",
+                            payload=prop.payload,
+                            target_app=active_cap.window.process_name if active_cap is not None else None,
+                            target_hwnd=active_cap.window.hwnd if active_cap is not None else None,
+                            result_status="error" if is_failed else "ok",
+                        )
+                    )
                 state.ledger.record(READ_SCREEN_TEXT_TOOL_NAME, "screen", _short_tool_outcome(out_txt), _capture_window_title(active_cap))
             elif kind == "annotate":
                 out_txt = self._execute_annotate_screen(result_val, active_cap)
@@ -867,6 +927,7 @@ class ToolDispatchMixin:
                 raw_ev=raw_ev,
                 prop=prop,
                 active_cap=active_cap,
+                text_prompt=text_prompt,
                 clock=clock,
                 state=state,
                 auto_read_pairs=auto_read_pairs,
@@ -988,6 +1049,7 @@ class ToolDispatchMixin:
         raw_ev: dict[str, Any],
         prop: ActionProposal,
         active_cap: CaptureResult | None,
+        text_prompt: str = "",
         clock: Any,
         state: TurnLoopState,
         auto_read_pairs: list[tuple[dict[str, Any], ActionProposal | None]],
@@ -1085,7 +1147,14 @@ class ToolDispatchMixin:
                 self._sync_refined_cache_window(new_cap)
                 state.last_ui_table = getattr(new_cap, "ui_elements", None)
                 state.last_ui_hwnd = post_hwnd if post_win is not None else None
-                followup_user_msgs.append(_format_capture_user_message(new_cap, out_txt))
+                followup_user_msgs.append(
+                    _format_capture_user_message(
+                        new_cap,
+                        out_txt,
+                        prompt_hint=text_prompt,
+                        som_overlay_enabled=bool(getattr(self.settings, "som_overlay_enabled", True)),
+                    )
+                )
                 state.ledger.record(tool_name, target_desc, "ok", _capture_window_title(new_cap))
                 auto_read_results.append((raw_ev, prop, out_txt))
                 return switched
@@ -1337,6 +1406,8 @@ class ToolDispatchMixin:
                 force_visual=state.distress.force_visual_next,
                 ledger=state.ledger,
                 gui_target=gui_target,
+                prompt_hint=text_prompt,
+                som_overlay_enabled=bool(getattr(self.settings, "som_overlay_enabled", True)),
             )
             if new_cap is not None:
                 state.capture = new_cap

@@ -20,7 +20,7 @@ Speech output (`ima/audio/tts.py` orchestrator + `ima/audio/tts_backends/` + `ch
   - `ima/audio/tts_backends/chatterbox.py:53` (`_find_chatterbox_worker_python`), `:70` (`_chatterbox_worker_script`), `:90` (`ChatterboxBackend`)
 - Chatterbox worker: `ima/audio/chatterbox_worker.py` (220 lines)
 - Local STT: `ima/audio/stt.py:62` (`discover_local_stt_model`), `:105` (`decode_wav_to_float32`), `:145` (`clean_whisper_text`), `:158` (`LocalSherpaSTT`)
-- Wake word, mic, shared ring & RoomEar VAD: `ima/audio/wake_word.py` (`WakeWordListener` w/ `shared_ring`, `get_pre_roll_pcm16`), `ima/audio/recorder.py` (`SharedMicRingBuffer`, `rms_level` via `_ima_rust.rms_level_i16_bytes`, `AudioRecorder`, `record_until_silence(..., pre_roll_pcm16=...)`), `rust/crates/ima-audio/src/ring_buffer.rs` (`AudioRingBuffer`, `rms_level_i16_bytes`), `ima/audio/speech_endpoint.py` (`RoomEar`, `incomplete_pause_seconds`, `is_stop_phrase`, `is_too_short_click`), `ima/audio/speech_filter.py`
+- Wake word, mic, shared hub, live steering & RoomEar VAD: `ima/audio/mic_hub.py` (`MicHub`, `subscriber_count`), `ima/audio/steer_listener.py` (`SteerListener`), `ima/audio/wake_word.py` (`WakeWordListener` w/ `mic_hub`, `shared_ring`, `get_pre_roll_pcm16`, `parse_hotkey`), `ima/audio/recorder.py` (`SharedMicRingBuffer`, `rms_level` via `_ima_rust.rms_level_i16_bytes`, `AudioRecorder` w/ `mic_hub`, `record_until_silence(..., pre_roll_pcm16=...)`), `rust/crates/ima-audio/src/ring_buffer.rs` (`AudioRingBuffer`, `rms_level_i16_bytes`), `ima/audio/speech_endpoint.py` (`RoomEar`, `incomplete_pause_seconds`, `is_stop_phrase`, `is_too_short_click`), `ima/audio/speech_filter.py`
 - Defaults: `ima/config.py:172` (`stt_provider`), `:186` (`tts_provider="chatterbox"`)
 
 ## Known traps
@@ -30,5 +30,5 @@ Speech output (`ima/audio/tts.py` orchestrator + `ima/audio/tts_backends/` + `ch
 
 ## If you change this
 
-- **Hits:** `ima/controller/backends_mixin.py:82`, `:152`, `ima/controller/settings_mixin.py:273`, `:381`, `ima/controller/turn_loop_mixin.py`, `ima/ui/settings_dialog.py:137`, `tests/unit/test_tier3_voice_ring_and_tools.py`, `tests/unit/test_tier3_rust_audio_capture.py`, `tests/unit/test_chatterbox_tts.py`, `tests/unit/test_edge_tts_fixes.py`, `tests/unit/test_audio_pipeline.py`, `tests/unit/test_speech_endpoint.py`, `tests/unit/test_recorder_vad_escape.py`, `tests/unit/test_speech_filter.py`, `tests/unit/test_egress.py`
+- **Hits:** `ima/main.py`, `ima/controller/backends_mixin.py:82`, `:152`, `ima/controller/settings_mixin.py:273`, `:381`, `ima/controller/turn_loop_mixin.py`, `ima/ui/settings_dialog.py:137`, `tests/unit/test_live_steering_audio.py`, `tests/unit/test_live_steering_loop.py`, `tests/unit/test_phase1_2_e2e_qa.py`, `tests/unit/test_tier3_voice_ring_and_tools.py`, `tests/unit/test_tier3_rust_audio_capture.py`, `tests/unit/test_chatterbox_tts.py`, `tests/unit/test_edge_tts_fixes.py`, `tests/unit/test_audio_pipeline.py`, `tests/unit/test_speech_endpoint.py`, `tests/unit/test_recorder_vad_escape.py`, `tests/unit/test_speech_filter.py`, `tests/unit/test_egress.py`
 - **Does not hit:** `ima/vision/`, `ima/actions/input_win32.py`, `colab/gateway_server.py`

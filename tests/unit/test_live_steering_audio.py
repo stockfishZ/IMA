@@ -294,10 +294,10 @@ def test_steer_listener_onset_hold_latency_partials_and_full_utterance(
     assert listener.is_holding is False
     assert ("release", None) in events
     assert ("steer", "wait wrong email, open the second one") in events
-    # Verify release happened before steer emission
+    # Verify steer text is emitted BEFORE voice hold release (no unprotected (hold=False, pending=False) gap)
     rel_idx = events.index(("release", None))
     steer_idx = events.index(("steer", "wait wrong email, open the second one"))
-    assert rel_idx < steer_idx
+    assert steer_idx < rel_idx
     assert len(stt_calls) >= 2
     listener.stop()
 

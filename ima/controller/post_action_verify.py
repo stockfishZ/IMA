@@ -433,6 +433,8 @@ def verify_post_gui_action(
     min_uia_controls: int = DEFAULT_MIN_UIA_CONTROLS,
     ledger: TaskStateLedger | None = None,
     gui_target: str = "",
+    prompt_hint: str = "",
+    som_overlay_enabled: bool = True,
 ) -> PostGuiVerification:
     """Compute dual-scale verification, <=60-token [OBSERVATION], and next user message."""
     exp_click, act_click, occ_by, click_mismatch = parse_click_verify_feedback(out_txt)
@@ -565,6 +567,7 @@ def verify_post_gui_action(
             refresh_note,
             unchanged=True,
             prev_ui_elements=prev_ui_for_diff,
+            prompt_hint=prompt_hint,
         )
     elif should_attach_screenshot(
         is_first_round=not has_prior_screen,
@@ -574,13 +577,19 @@ def verify_post_gui_action(
         action_may_open_popup=action_may_open_popup,
         min_uia_controls=min_uia_controls,
     ):
-        followup_msg = _format_capture_user_message(new_cap, summary_with_obs)
+        followup_msg = _format_capture_user_message(
+            new_cap,
+            summary_with_obs,
+            prompt_hint=prompt_hint,
+            som_overlay_enabled=som_overlay_enabled,
+        )
     else:
         followup_msg = _format_capture_text_only_message(
             new_cap,
             summary_with_obs,
             unchanged=False,
             prev_ui_elements=prev_ui_for_diff,
+            prompt_hint=prompt_hint,
         )
 
     if pixel_changed is False and local_changed is not True and not window_changed:

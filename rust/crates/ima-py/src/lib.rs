@@ -540,7 +540,7 @@ fn list_windows_zorder<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (hwnd, max_visited=2000, max_items=100, timeout_ms=250.0, include_static_text=false))]
+#[pyo3(signature = (hwnd, max_visited=2000, max_items=250, timeout_ms=250.0, include_static_text=true))]
 fn extract_ui_snapshot<'py>(
     py: Python<'py>,
     hwnd: isize,

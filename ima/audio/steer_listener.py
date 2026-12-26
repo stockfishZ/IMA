@@ -588,10 +588,10 @@ class SteerListener:
                 if _alnum_count(cleaned) >= 2:
                     should_emit = True
 
-        if should_release:
-            self._safe_call(self._on_voice_release)
         if should_emit:
             self._safe_call(self._on_steer_text, cleaned)
+        if should_release:
+            self._safe_call(self._on_voice_release)
 
 
 __all__ = ["SteerListener"]

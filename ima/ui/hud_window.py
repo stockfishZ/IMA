@@ -569,6 +569,7 @@ class HudWindow(QWidget):
     chat_requested = Signal()
     mode_toggled = Signal(str)
     live_mic_toggled = Signal()
+    steer_mic_toggled = Signal()
     closed = Signal()
 
     SHADOW_INSET = 10
@@ -603,6 +604,7 @@ class HudWindow(QWidget):
         self._assistant_mode: str = "buddy"
         self._live_mic_active: bool = False
         self._steer_listening_active: bool = False
+        self._steer_muted: bool = False
         self._steer_holding: bool = False
         self._steer_partial: str = ""
         self._saved_work_step_text: str = ""
@@ -818,7 +820,7 @@ class HudWindow(QWidget):
         self.pill_mic_btn.setToolTip("Continuous mic ON — click or say 'I'm done' to stop")
         self.pill_mic_btn.setAccessibleName("Toggle continuous microphone")
         self.pill_mic_btn.setVisible(False)
-        self.pill_mic_btn.clicked.connect(self.live_mic_toggled.emit)
+        self.pill_mic_btn.clicked.connect(self._on_pill_mic_clicked)
         listen_header.addWidget(self.pill_mic_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self.steer_btn = QPushButton(self._listen_page)
@@ -1212,11 +1214,34 @@ class HudWindow(QWidget):
         self.transcript_label.setVisible(bool(saved))
         self.transcript_label.setWordWrap(len(saved) > 38)
 
-    def set_steer_listening(self, active: bool, partial: str = "", holding: bool = False) -> None:
+    @property
+    def steer_muted(self) -> bool:
+        return self._steer_muted
+
+    def _on_pill_mic_clicked(self) -> None:
+        if self._live_mic_active:
+            self.live_mic_toggled.emit()
+        elif self._steer_listening_active or self._capsule_mode in ("working", "thinking"):
+            self.steer_mic_toggled.emit()
+        else:
+            self.live_mic_toggled.emit()
+
+    def set_steer_listening(
+        self,
+        active: bool,
+        partial: str = "",
+        holding: bool = False,
+        *,
+        muted: bool | None = None,
+    ) -> None:
         """Update live voice-steering indicator and hold transcript on the Work/Thinking pill."""
         was_holding = self._steer_holding
         self._steer_listening_active = bool(active)
-        self._steer_holding = bool(active and holding)
+        if not self._steer_listening_active:
+            self._steer_muted = False
+        elif muted is not None:
+            self._steer_muted = bool(muted)
+        self._steer_holding = bool(active and holding and not self._steer_muted)
         self._steer_partial = " ".join((partial or "").split()) if self._steer_holding else ""
         pal = get_palette(self._theme, self._reduce_transparency)
         self._refresh_styles()
@@ -1797,16 +1822,24 @@ class HudWindow(QWidget):
                 "QPushButton:hover { background: #1D4ED8; }"
             )
         elif self._steer_listening_active:
-            ear_icon_col = "#93C5FD" if dark else _COBALT_HEX
-            ear_bg = "rgba(37, 99, 235, 0.22)" if dark else "rgba(37, 99, 235, 0.12)"
-            ear_border = "rgba(96, 165, 250, 0.52)" if dark else "rgba(37, 99, 235, 0.38)"
-            ear_hover = "rgba(37, 99, 235, 0.34)" if dark else "rgba(37, 99, 235, 0.20)"
-            self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, ear_icon_col, size=14)))
-            self.pill_mic_btn.setToolTip("Live steering mic active — speak anytime to steer")
-            self.pill_mic_btn.setStyleSheet(
-                f"QPushButton {{ background: {ear_bg}; border: 1px solid {ear_border}; border-radius: 14px; }}"
-                f"QPushButton:hover {{ background: {ear_hover}; }}"
-            )
+            if self._steer_muted:
+                self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, pal.ink_3, size=14)))
+                self.pill_mic_btn.setToolTip("Live steering mic muted — click to unmute")
+                self.pill_mic_btn.setStyleSheet(
+                    f"QPushButton {{ background: transparent; border: 1px solid {well_rim}; border-radius: 14px; }}"
+                    f"QPushButton:hover {{ background: {well_hover}; }}"
+                )
+            else:
+                ear_icon_col = "#93C5FD" if dark else _COBALT_HEX
+                ear_bg = "rgba(37, 99, 235, 0.22)" if dark else "rgba(37, 99, 235, 0.12)"
+                ear_border = "rgba(96, 165, 250, 0.52)" if dark else "rgba(37, 99, 235, 0.38)"
+                ear_hover = "rgba(37, 99, 235, 0.34)" if dark else "rgba(37, 99, 235, 0.20)"
+                self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, ear_icon_col, size=14)))
+                self.pill_mic_btn.setToolTip("Live steering mic active — speak anytime or click to mute")
+                self.pill_mic_btn.setStyleSheet(
+                    f"QPushButton {{ background: {ear_bg}; border: 1px solid {ear_border}; border-radius: 14px; }}"
+                    f"QPushButton:hover {{ background: {ear_hover}; }}"
+                )
         else:
             self.pill_mic_btn.setIcon(QIcon(render_svg_icon(_ICON_MIC, pal.ink_2, size=14)))
             self.pill_mic_btn.setStyleSheet(

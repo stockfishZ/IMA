@@ -169,6 +169,7 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> ImaSettings:
         "tts_enabled": False,
         "assistant_mode": "work",
         "agent_settle_ms": 0,
+        "agent_takeover_enabled": False,
         "guide_refine_enabled": False,
         "allowed_project_roots": [str(tmp_path)],
         "allowed_read_roots": [str(tmp_path)],
@@ -653,7 +654,8 @@ async def test_cross_turn_ledger_recovery_after_takeover_for_non_continue_prompt
 async def test_end_of_speech_fresh_capture_triggers_on_elapsed_hwnd_and_cursor(
     qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """(e) handle_voice_turn refreshes capture with save=False when >1.5s elapsed, HWND changed, or cursor moved >80px."""
+    """(e) handle_voice_turn refreshes capture preserving save=save_cap (True in Buddy, False in Work)
+    when >1.5s elapsed, HWND changed, or cursor moved >80px."""
     import ima.controller.turn_loop_mixin as tlm
     import ima.controller.steering as steering_mod
 
@@ -675,7 +677,7 @@ async def test_end_of_speech_fresh_capture_triggers_on_elapsed_hwnd_and_cursor(
         def transcribe_wav_bytes(self, wav_bytes: bytes) -> str:
             return "click this button right here"
 
-    # Case 1: HWND changed during recording
+    # Case 1: HWND changed during recording (Buddy mode preserves save=True)
     client1 = _ScriptedSteerClient([[{"type": "delta", "content": "Saw new window."}, {"type": "done"}]])
     win_box_ref: dict[str, WindowInfo] = {}
 
@@ -699,11 +701,11 @@ async def test_end_of_speech_fresh_capture_triggers_on_elapsed_hwnd_and_cursor(
         reply1 = await ctrl1.handle_voice_turn(source="hotkey")
         assert reply1 is not None
         assert cap_calls1[-1]["hwnd"] == 9999
-        assert cap_calls1[-1]["save"] is False
+        assert cap_calls1[-1]["save"] is True
     finally:
         await ctrl1.aclose()
 
-    # Case 2: Cursor moved > 80px during recording
+    # Case 2: Cursor moved > 80px during recording (Buddy mode preserves save=True)
     cursor_state = {"pos": (100, 100)}
     monkeypatch.setattr(tlm, "get_cursor_pos_safe", lambda: cursor_state["pos"])
     client2 = _ScriptedSteerClient([[{"type": "delta", "content": "Saw cursor move."}, {"type": "done"}]])
@@ -722,13 +724,12 @@ async def test_end_of_speech_fresh_capture_triggers_on_elapsed_hwnd_and_cursor(
     try:
         reply2 = await ctrl2.handle_voice_turn(source="hotkey")
         assert reply2 is not None
-        # Fresh end-of-speech capture triggered with save=False
-        assert any(c["save"] is False for c in cap_calls2)
-        assert cap_calls2[-1]["save"] is False
+        assert len(cap_calls2) >= 2
+        assert cap_calls2[-1]["save"] is True
     finally:
         await ctrl2.aclose()
 
-    # Case 3: >1.5s elapsed during recording (simulated via monotonic clock advance)
+    # Case 3: >1.5s elapsed during recording (Work mode keeps zero-disk-I/O save=False)
     fake_clock = {"t": 1000.0}
     orig_monotonic = tlm.time.monotonic
     monkeypatch.setattr(tlm.time, "monotonic", lambda: fake_clock["t"])
@@ -742,7 +743,7 @@ async def test_end_of_speech_fresh_capture_triggers_on_elapsed_hwnd_and_cursor(
         qtbot,
         tmp_path / "elapsed",
         client3,
-        settings_overrides={"assistant_mode": "buddy"},
+        settings_overrides={"assistant_mode": "work"},
         recorder=_HookRecorder(_advance_clock),
         local_stt=_FakeLocalSTT(),
     )
@@ -912,3 +913,165 @@ async def test_read_screen_text_tool_dispatch_and_guide_ocr_and_listener_wiring(
         assert ocr_calls["n"] >= 1
     finally:
         await ctrl_g.aclose()
+
+
+# ----------------------------------------- 9. QA Regression Guards (P0/P1/P2 Fixes) ---
+
+
+async def test_pill_mic_click_during_work_turn_toggles_steer_mute_without_cancelling(
+    qtbot, tmp_path: Path
+) -> None:
+    """Clicking pill_mic_btn during an active Work turn with _live_mic_active=False must toggle
+    SteerListener mute instead of calling set_live_mic(False) and cancelling the turn."""
+    stream_gate = asyncio.Event()
+
+    class _SpySteerListener:
+        def __init__(self) -> None:
+            self.is_muted = False
+            self.starts = 0
+            self.stops = 0
+
+        def start(self) -> None:
+            self.starts += 1
+
+        def stop(self) -> None:
+            self.stops += 1
+
+        def set_muted(self, muted: bool) -> None:
+            self.is_muted = bool(muted)
+
+    spy = _SpySteerListener()
+    scripts = [
+        [{"type": "delta", "content": "Working…"}, {"type": "__wait_gate__"}],
+        [{"type": "delta", "content": "Done."}, {"type": "done"}],
+    ]
+    client = _ScriptedSteerClient(scripts, wait_on_round={0: stream_gate})
+    ctrl, _, _, _, _, _ = _make_controller(qtbot, tmp_path, client, steer_listener=spy)
+    try:
+        task = asyncio.create_task(ctrl.submit_prompt("Check inbox", capture_screen=True))
+        ctrl._active_turn_task = task
+        await asyncio.wait_for(stream_gate.wait(), timeout=2.0)
+
+        assert ctrl._live_mic_active is False
+        assert ctrl.hud.steer_listening_active is True
+        assert ctrl.hud.pill_mic_btn.isVisible()
+
+        # First click mutes SteerListener without cancelling the active turn!
+        ctrl.hud.pill_mic_btn.click()
+        assert spy.is_muted is True
+        assert ctrl.hud.steer_muted is True
+        assert not task.cancelled()
+        assert ctrl._active_turn_task is task
+        assert not ctrl._turn_cancel_event.is_set()
+
+        # Second click unmutes SteerListener
+        ctrl.hud.pill_mic_btn.click()
+        assert spy.is_muted is False
+        assert ctrl.hud.steer_muted is False
+        assert not task.cancelled()
+
+        # Let turn finish normally
+        ctrl.steer_active_turn("proceed")
+        reply = await asyncio.wait_for(task, timeout=2.0)
+        assert reply is not None
+    finally:
+        await ctrl.aclose()
+
+
+async def test_on_steer_text_qt_does_not_double_enqueue_or_abort_drained_steer(
+    qtbot, tmp_path: Path
+) -> None:
+    """When _on_steer_text_from_thread enqueues and the loop already drained the steer before
+    _on_steer_text_qt runs, _on_steer_text_qt must neither re-enqueue nor abort the new stream."""
+    client = _ScriptedSteerClient([[{"type": "done"}]])
+    ctrl, _, _, _, _, _ = _make_controller(qtbot, tmp_path, client)
+    try:
+        mailbox = ctrl._active_steering_mailbox = SteeringMailbox()
+        ctrl._on_steer_text_from_thread("use email B")
+        assert mailbox.has_pending_steer() is True
+
+        # Simulate asyncio loop draining the steer and starting a new steered stream BEFORE Qt slot runs
+        drained = mailbox.drain_steers()
+        assert drained == "use email B"
+        assert mailbox.has_pending_steer() is False
+
+        # Now the queued Qt slot runs — must NOT re-enqueue and must NOT call gateway_client.abort()
+        aborts_before = client.abort_count
+        ctrl._on_steer_text_qt("use email B")
+        assert mailbox.has_pending_steer() is False
+        assert client.abort_count == aborts_before
+    finally:
+        await ctrl.aclose()
+
+
+async def test_mic_hub_start_failure_and_idle_stop_and_kill_stops_steer_listener(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify:
+    1. _start_steer_listener_if_enabled returns False and leaves HUD inactive if MicHub.start() fails.
+    2. _stop_steer_listener stops a lazily-created MicHub when no subscribers remain.
+    3. _on_kill_qt stops SteerListener immediately.
+    4. _parse_ignored_wake_hotkeys forwards custom wake_hotkeys to TakeoverMonitor."""
+    import ima.main as main_mod
+    from ima.audio.mic_hub import MicHub
+
+    class _FakeLocalSTT:
+        def available(self) -> bool:
+            return True
+
+    # Case 1: MicHub.start() failure -> returns False, HUD does NOT show false-active steer mic
+    class _FailingMicHub(MicHub):
+        def start(self) -> bool:
+            self.last_error = "No mic device"
+            return False
+
+    monkeypatch.setattr(main_mod, "MicHub", _FailingMicHub)
+    client1 = _ScriptedSteerClient([[{"type": "done"}]])
+    ctrl1, _, _, _, _, _ = _make_controller(
+        qtbot,
+        tmp_path / "fail_mic",
+        client1,
+        local_stt=_FakeLocalSTT(),
+        settings_overrides={"wake_hotkeys": ["Ctrl+Space"]},
+    )
+    try:
+        assert ctrl1._start_steer_listener_if_enabled() is False
+        assert ctrl1.hud.steer_listening_active is False
+        # Custom wake hotkey parsed cleanly for TakeoverMonitor
+        parsed = ctrl1._parse_ignored_wake_hotkeys()
+        assert parsed == {(0x0002, 0x20)}  # MOD_CONTROL, VK_SPACE
+    finally:
+        await ctrl1.aclose()
+
+    # Case 2: Lazily-created MicHub stops when SteerListener stops and no subscribers remain; F12 stops listener
+    stop_calls = {"n": 0}
+
+    class _OkMicHub(MicHub):
+        def start(self) -> bool:
+            self._running = True
+            return True
+
+        def stop(self) -> None:
+            stop_calls["n"] += 1
+            self._running = False
+
+    monkeypatch.setattr(main_mod, "MicHub", _OkMicHub)
+    client2 = _ScriptedSteerClient([[{"type": "done"}]])
+    ctrl2, _, _, _, _, _ = _make_controller(
+        qtbot,
+        tmp_path / "ok_mic",
+        client2,
+        local_stt=_FakeLocalSTT(),
+    )
+    try:
+        assert ctrl2._start_steer_listener_if_enabled() is True
+        assert ctrl2._mic_hub is not None and ctrl2._mic_hub.is_running is True
+        assert ctrl2.hud.steer_listening_active is True
+
+        ctrl2._on_kill_qt()
+        assert ctrl2._steer_listener is None
+        assert ctrl2.hud.steer_listening_active is False
+        assert ctrl2._mic_hub.is_running is False
+        assert stop_calls["n"] >= 1
+    finally:
+        await ctrl2.aclose()
