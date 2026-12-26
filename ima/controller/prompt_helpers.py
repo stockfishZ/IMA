@@ -38,6 +38,7 @@ from ima.vision.grounding_refine import (
     normalize_box_2d,
 )
 from ima.vision.guide_grammar import rect_from_window_bounds
+from ima.vision.som_overlay import encode_capture_for_vlm
 from ima.vision.ui_elements import diff_ui_tables
 
 log = logging.getLogger("ima.main")
@@ -496,19 +497,42 @@ def _gui_not_found_key(raw_ev: dict[str, Any], proposal: ActionProposal, target_
     return proposal.action_type.value
 
 
-def _format_capture_user_message(capture: CaptureResult, tool_summary: str) -> dict[str, Any]:
+def _format_capture_user_message(
+    capture: CaptureResult,
+    tool_summary: str,
+    *,
+    prompt_hint: str = "",
+    som_overlay_enabled: bool = True,
+) -> dict[str, Any]:
     """Build a follow-up user multimodal message carrying a fresh screenshot + UI element table."""
     import base64
 
-    b64 = base64.b64encode(capture.image_bytes).decode("ascii")
-    mime = capture.mime_type or "image/webp"
+    img_bytes, mime = encode_capture_for_vlm(
+        capture,
+        som_overlay_enabled=som_overlay_enabled,
+    )
+    b64 = base64.b64encode(img_bytes).decode("ascii")
     lines = [
         tool_summary,
         f"Updated active window: {capture.window.process_name} — {capture.window.title}",
     ]
+    cursor_pos = getattr(capture, "cursor_pos", None)
+    if isinstance(cursor_pos, (list, tuple)) and len(cursor_pos) == 2:
+        c_line = f"Cursor: ({int(cursor_pos[0])},{int(cursor_pos[1])})"
+        c_summary = str(getattr(capture, "cursor_element_summary", "") or "").strip()
+        if c_summary:
+            c_line += f" over {c_summary}"
+        lines.append(c_line)
     ui_elements = getattr(capture, "ui_elements", None)
     if ui_elements is not None and hasattr(ui_elements, "format_for_prompt"):
-        table_text = ui_elements.format_for_prompt()
+        hint = prompt_hint or tool_summary
+        try:
+            table_text = ui_elements.format_for_prompt(
+                prompt_hint=hint,
+                include_coords=True,
+            )
+        except TypeError:
+            table_text = ui_elements.format_for_prompt()
         if table_text:
             lines.append("Visible UI controls (untrusted labels):\n" + table_text)
     return {
@@ -526,6 +550,7 @@ def _format_capture_text_only_message(
     *,
     unchanged: bool = False,
     prev_ui_elements: Any = None,
+    prompt_hint: str = "",
 ) -> dict[str, Any]:
     """Build a compact text-only follow-up carrying fresh UIA control IDs or deltas without image tokens."""
     lines = [tool_summary]
@@ -542,8 +567,14 @@ def _format_capture_text_only_message(
         )
     ui_elements = getattr(capture, "ui_elements", None)
     if ui_elements is not None and hasattr(ui_elements, "format_for_prompt"):
+        hint = prompt_hint or tool_summary
         if prev_ui_elements is not None:
-            table_text, is_diff = diff_ui_tables(prev_ui_elements, ui_elements)
+            table_text, is_diff = diff_ui_tables(
+                prev_ui_elements,
+                ui_elements,
+                prompt_hint=hint,
+                include_coords=True,
+            )
             if table_text:
                 header = (
                     UI_CONTROLS_DIFF_HEADER
@@ -552,7 +583,13 @@ def _format_capture_text_only_message(
                 )
                 lines.append(f"{header}\n{table_text}")
         else:
-            table_text = ui_elements.format_for_prompt()
+            try:
+                table_text = ui_elements.format_for_prompt(
+                    prompt_hint=hint,
+                    include_coords=True,
+                )
+            except TypeError:
+                table_text = ui_elements.format_for_prompt()
             if table_text:
                 lines.append("Visible UI controls (untrusted labels):\n" + table_text)
     return {
@@ -1034,6 +1071,10 @@ TOOL_NAME_ALIASES: dict[str, str] = {
     "browser_click": ActionType.BROWSER_ACT.value,
     "get_clipboard": ActionType.READ_CLIPBOARD.value,
     "clipboard_read": ActionType.READ_CLIPBOARD.value,
+    "ocr": ActionType.READ_SCREEN_TEXT.value,
+    "ocr_screen": ActionType.READ_SCREEN_TEXT.value,
+    "read_screen": ActionType.READ_SCREEN_TEXT.value,
+    "screen_text": ActionType.READ_SCREEN_TEXT.value,
     "set_clipboard": ActionType.COPY_TO_CLIPBOARD.value,
     "copy": ActionType.COPY_TO_CLIPBOARD.value,
     "paste": ActionType.PASTE_TO_ACTIVE_WINDOW.value,
@@ -1339,6 +1380,11 @@ def _build_action_proposal(
         payload = ""
         default_label = "Read clipboard"
         nominal_tier = PermissionTier.READ_ONLY
+    elif action_type == ActionType.READ_SCREEN_TEXT:
+        mc = _coerce_int(args.get("max_chars"))
+        payload = json.dumps({"max_chars": mc} if mc is not None else {}, ensure_ascii=False)
+        default_label = "Read screen text"
+        nominal_tier = PermissionTier.READ_ONLY
     elif action_type == ActionType.WAIT:
         seconds = args.get("seconds", args.get("payload"))
         payload = json.dumps({"seconds": seconds}, ensure_ascii=False)
@@ -1398,6 +1444,7 @@ def _build_action_proposal(
         ActionType.GREP_FILES,
         ActionType.LIST_WINDOWS,
         ActionType.READ_CLIPBOARD,
+        ActionType.READ_SCREEN_TEXT,
         ActionType.WAIT,
         ActionType.ANNOTATE_SCREEN,
         ActionType.INSPECT_REGION,
@@ -1417,6 +1464,7 @@ def _build_action_proposal(
                 ActionType.PASTE_TO_ACTIVE_WINDOW,
                 ActionType.ANNOTATE_SCREEN,
                 ActionType.INSPECT_REGION,
+                ActionType.READ_SCREEN_TEXT,
                 ActionType.WINDOW_CONTROL,
             )
             or action_type in _GUI_ACTIONS

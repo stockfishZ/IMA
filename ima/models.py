@@ -73,6 +73,10 @@ class CaptureResult(BaseModel):
     dpi_scale: float = 1.0
     ui_elements: Any = Field(default=None, exclude=True)
     native_image: Any = Field(default=None, exclude=True)
+    cursor_pos: tuple[int, int] | None = None
+    cursor_element_summary: str = ""
+    other_windows: list[str] = Field(default_factory=list)
+    captured_at_monotonic: float = 0.0
 
 
 class PermissionTier(IntEnum):
@@ -96,6 +100,7 @@ class ActionType(str, Enum):
     LIST_WINDOWS = "list_windows"
     FOCUS_WINDOW = "focus_window"
     READ_CLIPBOARD = "read_clipboard"
+    READ_SCREEN_TEXT = "read_screen_text"
     WAIT = "wait"
     OPEN_APP = "open_app"
     PASTE_TO_ACTIVE_WINDOW = "paste_to_active_window"

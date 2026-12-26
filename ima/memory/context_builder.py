@@ -17,6 +17,7 @@ from ima.config import ImaSettings
 from ima.memory.store import MemoryStore
 from ima.memory.visual_notes import VisualNoteCompressor
 from ima.models import AssistantMode, CaptureResult, VisualNote
+from ima.vision.som_overlay import encode_capture_for_vlm
 
 log = logging.getLogger(__name__)
 
@@ -464,14 +465,75 @@ class ContextBuilder:
             ctx_sections: list[str] = []
             if current_capture is not None:
                 win = current_capture.window
-                win_lines = [f"Active window: {win.process_name} ({win.title})"]
+                win_rect = getattr(current_capture, "window_rect", None)
+                if win_rect is None and win.rect[2] > win.rect[0] and win.rect[3] > win.rect[1]:
+                    win_rect = (
+                        int(win.rect[0]),
+                        int(win.rect[1]),
+                        int(win.rect[2]) - int(win.rect[0]),
+                        int(win.rect[3]) - int(win.rect[1]),
+                    )
+                if win_rect is not None and len(win_rect) == 4 and int(win_rect[2]) > 0 and int(win_rect[3]) > 0:
+                    win_header = (
+                        f"Active window: {win.process_name} ({win.title}) "
+                        f"[rect={int(win_rect[0])},{int(win_rect[1])},{int(win_rect[2])}x{int(win_rect[3])}]"
+                    )
+                else:
+                    win_header = f"Active window: {win.process_name} ({win.title})"
+                win_lines = [win_header]
+
+                cursor_pos = getattr(current_capture, "cursor_pos", None)
+                if isinstance(cursor_pos, (list, tuple)) and len(cursor_pos) == 2:
+                    cx, cy = int(cursor_pos[0]), int(cursor_pos[1])
+                    cursor_summary = str(getattr(current_capture, "cursor_element_summary", "") or "").strip()
+                    if win_rect is not None and len(win_rect) == 4 and int(win_rect[2]) > 0 and int(win_rect[3]) > 0:
+                        wx, wy, ww, wh = (int(win_rect[0]), int(win_rect[1]), int(win_rect[2]), int(win_rect[3]))
+                        if wx <= cx < wx + ww and wy <= cy < wy + wh:
+                            nx = max(0, min(1000, round(((cx - wx) * 1000) / ww)))
+                            ny = max(0, min(1000, round(((cy - wy) * 1000) / wh)))
+                            c_line = f"Cursor: ({cx},{cy}) @({nx},{ny})"
+                            if cursor_summary:
+                                c_line += f" over {cursor_summary}"
+                        else:
+                            c_line = f"Cursor: ({cx},{cy}) (outside active window)"
+                    else:
+                        c_line = f"Cursor: ({cx},{cy})"
+                        if cursor_summary:
+                            c_line += f" over {cursor_summary}"
+                    win_lines.append(c_line)
+
+                other_windows = getattr(current_capture, "other_windows", None) or []
+                if other_windows:
+                    compact_others: list[str] = []
+                    budget = 120
+                    used = 0
+                    for entry in other_windows[:6]:
+                        clean = " ".join(str(entry or "").split())
+                        if not clean:
+                            continue
+                        if len(clean) > 36:
+                            clean = clean[:35].rstrip() + "…"
+                        add_len = len(clean) + (2 if compact_others else 0)
+                        if compact_others and used + add_len > budget:
+                            break
+                        compact_others.append(clean)
+                        used += add_len
+                    if compact_others:
+                        win_lines.append("Other windows: " + ", ".join(compact_others))
+
                 if is_work:
                     playbook = get_app_playbook(win.process_name, win.title)
                     if playbook:
                         win_lines.append(playbook)
                 ui_table = getattr(current_capture, "ui_elements", None)
                 if ui_table:
-                    formatted_controls = ui_table.format_for_prompt()
+                    try:
+                        formatted_controls = ui_table.format_for_prompt(
+                            prompt_hint=current_prompt,
+                            include_coords=True,
+                        )
+                    except TypeError:
+                        formatted_controls = ui_table.format_for_prompt()
                     if formatted_controls:
                         win_lines.append("Visible UI controls on active window:\n" + formatted_controls)
                 ctx_sections.append("\n".join(win_lines))
@@ -485,10 +547,15 @@ class ContextBuilder:
 
         current_image_part: dict | None = None
         if current_capture is not None:
-            b64 = base64.b64encode(current_capture.image_bytes).decode("ascii")
+            som_enabled = bool(getattr(self._settings, "som_overlay_enabled", True))
+            img_bytes, img_mime = encode_capture_for_vlm(
+                current_capture,
+                som_overlay_enabled=som_enabled,
+            )
+            b64 = base64.b64encode(img_bytes).decode("ascii")
             current_image_part = {
                 "type": "image_url",
-                "image_url": {"url": f"data:{current_capture.mime_type};base64,{b64}"},
+                "image_url": {"url": f"data:{img_mime};base64,{b64}"},
             }
 
         def build_current_user() -> dict:

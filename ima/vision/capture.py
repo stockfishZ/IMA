@@ -35,6 +35,7 @@ __all__ = [
     "ScreenCapturer",
     "exclude_window_from_capture",
     "extract_ui_for_capture",
+    "get_cursor_pos",
     "get_foreground_window",
     "list_windows_zorder",
     "nudge_accessibility",
@@ -123,7 +124,22 @@ def _user32_capture() -> ctypes.WinDLL:
     lib = ctypes.WinDLL("user32", use_last_error=True)
     lib.SetWindowDisplayAffinity.restype = wintypes.BOOL
     lib.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+    lib.GetCursorPos.restype = wintypes.BOOL
+    lib.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
     return lib
+
+
+def get_cursor_pos() -> tuple[int, int] | None:
+    """Return physical screen cursor coordinates ``(x, y)`` in <1 ms, or ``None`` if unavailable."""
+    if sys.platform != "win32":
+        return None
+    try:
+        pt = wintypes.POINT()
+        if _user32_capture().GetCursorPos(ctypes.byref(pt)):
+            return (int(pt.x), int(pt.y))
+    except Exception:
+        pass
+    return None
 
 
 def exclude_window_from_capture(hwnd: int, excluded: bool = True) -> bool:
@@ -382,6 +398,9 @@ def list_windows_zorder(*, max_windows: int = 32) -> list[WindowInfo]:
     return out
 
 
+_DEFAULT_LIST_WINDOWS_ZORDER = list_windows_zorder
+
+
 def nudge_accessibility(hwnd: int, *, timeout_ms: int = 100) -> bool:
     """Send WM_GETOBJECT(OBJID_CLIENT) to wake a Chromium/Electron UIA tree (bounded wait)."""
     try:
@@ -635,7 +654,11 @@ def extract_ui_for_capture(capture: CaptureResult) -> list[Any] | None:
     if not capture.window or not capture.window.hwnd:
         return None
     try:
-        return extract_ui_elements(capture.window.hwnd, window_rect=capture.window_rect)
+        return extract_ui_elements(
+            capture.window.hwnd,
+            window_rect=capture.window_rect,
+            include_static_text=True,
+        )
     except Exception:
         return None
 
@@ -731,6 +754,8 @@ class ScreenCapturer:
         *,
         window_provider: Callable[[], WindowInfo] | None = None,
         grab_fn: Callable[[tuple[int, int, int, int]], Image.Image] | None = None,
+        other_windows_provider: Callable[..., list[WindowInfo]] | None = None,
+        cursor_pos_provider: Callable[[], tuple[int, int] | None] | None = None,
         max_edge: int = MAX_EDGE,
         webp_quality: int = WEBP_QUALITY,
     ) -> None:
@@ -738,9 +763,55 @@ class ScreenCapturer:
         self._guard = privacy_guard
         self._window_provider = window_provider or get_foreground_window
         self._grab = grab_fn or _mss_grab
+        self._other_windows_provider = other_windows_provider
+        self._cursor_pos_provider = cursor_pos_provider
         self._max_edge = MAX_EDGE
         self._webp_quality = WEBP_QUALITY
         self.set_capture_profile(max_edge, webp_quality)
+
+    def _collect_other_windows(self, active_hwnd: int, *, limit: int = 6) -> list[str]:
+        """Collect compact top-N non-active Z-order windows filtered through PrivacyGuard."""
+        if self._guard.manual_shield or limit <= 0:
+            return []
+        provider = self._other_windows_provider
+        if provider is None:
+            if (
+                self._window_provider is not get_foreground_window
+                and list_windows_zorder is _DEFAULT_LIST_WINDOWS_ZORDER
+            ):
+                return []
+            provider = list_windows_zorder
+        try:
+            raw = provider(max_windows=limit + 10)
+        except TypeError:
+            try:
+                raw = provider()
+            except Exception:
+                return []
+        except Exception:
+            return []
+
+        summaries: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for item in raw or ():
+            info = _coerce_window_info(item)
+            if info is None or info.hwnd == active_hwnd:
+                continue
+            blocked, _reason = self._guard.check_window(info)
+            if blocked:
+                continue
+            proc = ntpath.basename((info.process_name or "").replace("/", "\\")).strip() or "app"
+            title = " ".join((info.title or "").split())
+            if len(title) > 36:
+                title = title[:35].rstrip() + "…"
+            key = (proc.lower(), title.lower())
+            if key in seen:
+                continue
+            seen.add(key)
+            summaries.append(f"{proc}: {title}" if title else proc)
+            if len(summaries) >= limit:
+                break
+        return summaries
 
     def set_capture_profile(self, max_edge: int, webp_quality: int | None = None) -> None:
         """Update longest-edge resize target and optionally WebP encoding quality."""
@@ -790,7 +861,11 @@ class ScreenCapturer:
         if should_extract_ui:
             def _run_ui() -> None:
                 try:
-                    ui_holder[0] = extract_ui_elements(window.hwnd, window_rect=approx_rect)
+                    ui_holder[0] = extract_ui_elements(
+                        window.hwnd,
+                        window_rect=approx_rect,
+                        include_static_text=True,
+                    )
                 except Exception:
                     ui_holder[0] = None
 
@@ -844,6 +919,36 @@ class ScreenCapturer:
                 ui_thread.join(timeout=1.5)
 
         ui_elements = ui_holder[0] if should_extract_ui else None
+        captured_at_monotonic = time.monotonic()
+
+        cursor_pos: tuple[int, int] | None = None
+        try:
+            pos_fn = self._cursor_pos_provider or get_cursor_pos
+            raw_pos = pos_fn()
+            if isinstance(raw_pos, (list, tuple)) and len(raw_pos) == 2:
+                cursor_pos = (int(raw_pos[0]), int(raw_pos[1]))
+        except Exception:
+            cursor_pos = None
+
+        cursor_element_summary = ""
+        if cursor_pos is not None and window_rect is not None and ui_elements is not None:
+            wx, wy, ww, wh = window_rect
+            cx, cy = cursor_pos
+            if wx <= cx < wx + ww and wy <= cy < wy + wh:
+                finder = getattr(ui_elements, "find_element_at_point", None)
+                if callable(finder):
+                    try:
+                        hit = finder(cx, cy)
+                        if hit is not None:
+                            hit_name = str(getattr(hit, "name", "") or "").strip()[:36]
+                            hit_role = str(getattr(hit, "role", "") or "").strip()
+                            hit_id = str(getattr(hit, "id", "") or "").strip()
+                            parts = [p for p in (hit_id, f"[{hit_role}]" if hit_role else "", hit_name) if p]
+                            cursor_element_summary = " ".join(parts)
+                    except Exception:
+                        cursor_element_summary = ""
+
+        other_windows = self._collect_other_windows(window.hwnd, limit=6)
 
         return CaptureResult(
             window=window,
@@ -856,6 +961,10 @@ class ScreenCapturer:
             dpi_scale=dpi_scale,
             ui_elements=ui_elements,
             native_image=native_image,
+            cursor_pos=cursor_pos,
+            cursor_element_summary=cursor_element_summary,
+            other_windows=other_windows,
+            captured_at_monotonic=captured_at_monotonic,
         )
 
     def _resize(self, image: Image.Image, *, max_edge: int | None = None) -> Image.Image:

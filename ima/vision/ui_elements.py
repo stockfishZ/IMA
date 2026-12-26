@@ -15,8 +15,9 @@ from typing import Iterable, Iterator
 
 from ima.rust_bridge import rust_module
 
-MAX_UI_ELEMENTS = 100
-MAX_PROMPT_ELEMENTS = 80
+MAX_UI_ELEMENTS = 250
+MAX_PROMPT_ELEMENTS = 140
+MAX_STATIC_TEXT_ELEMENTS = 30
 MAX_ELEMENT_NAME_LEN = 80
 MAX_ELEMENT_VALUE_LEN = 35
 OCR_MERGE_MIN_UIA_CONTROLS = 8
@@ -500,7 +501,18 @@ def _rank_elements_by_salience(
         scored.append((score, high_priority, idx, el))
 
     scored.sort(key=lambda item: item[0], reverse=True)
-    selected = scored[:limit]
+    selected: list[tuple[float, bool, int, UIElement]] = []
+    static_kept = 0
+    for item in scored:
+        if len(selected) >= limit:
+            break
+        el = item[3]
+        high_priority = item[1]
+        if el.is_static and not high_priority:
+            if static_kept >= MAX_STATIC_TEXT_ELEMENTS:
+                continue
+            static_kept += 1
+        selected.append(item)
     # Keep high-priority (focused / prompt-matched) items first by salience, then viewport items in reading order.
     selected.sort(key=lambda item: (0 if item[1] else 1, -item[0] if item[1] else float(item[2])))
     return [item[3] for item in selected]
@@ -547,6 +559,22 @@ class UIElementTable:
             if needle in el.name.lower():
                 return el
         return None
+
+    def find_element_at_point(self, x: int, y: int) -> UIElement | None:
+        """Return the element with the smallest bounding box containing physical point ``(x, y)``."""
+        px, py = int(x), int(y)
+        best: UIElement | None = None
+        best_area: int | None = None
+        for el in self.elements:
+            left, top, width, height = el.rect
+            if width <= 0 or height <= 0:
+                continue
+            if left <= px < left + width and top <= py < top + height:
+                area = width * height
+                if best_area is None or area < best_area:
+                    best = el
+                    best_area = area
+        return best
 
     def resolve_element(
         self,
@@ -666,9 +694,10 @@ def merge_ocr_spans(
     min_uia_controls: int = OCR_MERGE_MIN_UIA_CONTROLS,
     window_rect: tuple[int, int, int, int] | None = None,
     max_elements: int = MAX_UI_ELEMENTS,
+    force: bool = False,
 ) -> UIElementTable:
-    """Merge local OCR spans as clickable '#N [OCR]' controls when UIA yields fewer than ``min_uia_controls``."""
-    if not spans or len(table) >= max(1, int(min_uia_controls)):
+    """Merge local OCR spans as clickable '#N [OCR]' controls when UIA is sparse or ``force=True``."""
+    if not spans or (not force and len(table) >= max(1, int(min_uia_controls))):
         return table
 
     eff_win = window_rect if window_rect is not None else table.window_rect
@@ -755,11 +784,18 @@ def build_element_table(
     *,
     window_rect: tuple[int, int, int, int] | None = None,
     max_elements: int = MAX_UI_ELEMENTS,
+    max_static_text: int = MAX_STATIC_TEXT_ELEMENTS,
 ) -> UIElementTable:
-    """Sanitize, filter, deduplicate, and number raw (role, name, rect) items into a UIElementTable."""
+    """Sanitize, filter, deduplicate, and number raw (role, name, rect) items into a UIElementTable.
+
+    Static text items are bounded by ``max_static_text`` and never crowd out interactive controls.
+    """
     seen: set[tuple[str, int, int]] = set()
-    elements: list[UIElement] = []
+    interactive_items: list[tuple[int, UIElement]] = []
+    static_items: list[tuple[int, UIElement]] = []
     cap = max(1, int(max_elements))
+    static_cap = max(0, int(max_static_text))
+    order = 0
 
     for item in raw_items:
         role = item[0]
@@ -771,6 +807,8 @@ def build_element_table(
         checked = item[6] if len(item) > 6 else None
         raw_val = str(item[7] or "") if len(item) > 7 else ""
 
+        if is_static and len(static_items) >= static_cap:
+            continue
         clean_name = sanitize_element_name(name)
         if not clean_name:
             continue
@@ -785,28 +823,50 @@ def build_element_table(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        idx = len(elements) + 1
         clean_val = (
             redact_element_value(raw_val, clean_name, max_chars=MAX_ELEMENT_VALUE_LEN)
             if clean_role in _EDITABLE_ROLE_NAMES and raw_val
             else ""
         )
-        elements.append(
-            UIElement(
-                id=f"#{idx}",
-                role=clean_role,
-                name=clean_name,
-                rect=phys_rect,
-                is_static=is_static,
-                focused=focused,
-                compact_rect=_compute_compact_rect(phys_rect, window_rect),
-                is_enabled=is_enabled,
-                checked=checked if isinstance(checked, bool) else None,
-                value=clean_val,
-            )
+        el = UIElement(
+            id="#0",
+            role=clean_role,
+            name=clean_name,
+            rect=phys_rect,
+            is_static=is_static,
+            focused=focused,
+            compact_rect=_compute_compact_rect(phys_rect, window_rect),
+            is_enabled=is_enabled,
+            checked=checked if isinstance(checked, bool) else None,
+            value=clean_val,
         )
-        if len(elements) >= cap:
-            break
+        order += 1
+        if is_static:
+            static_items.append((order, el))
+        else:
+            interactive_items.append((order, el))
+            if len(interactive_items) >= cap:
+                break
+
+    static_slots = min(len(static_items), max(0, cap - len(interactive_items)))
+    combined = [*interactive_items, *static_items[:static_slots]]
+    combined.sort(key=lambda pair: pair[0])
+    elements = [
+        UIElement(
+            id=f"#{idx}",
+            role=el.role,
+            name=el.name,
+            rect=el.rect,
+            is_static=el.is_static,
+            focused=el.focused,
+            compact_rect=el.compact_rect,
+            source=el.source,
+            is_enabled=el.is_enabled,
+            checked=el.checked,
+            value=el.value,
+        )
+        for idx, (_, el) in enumerate(combined, start=1)
+    ]
 
     return UIElementTable(elements, window_rect=window_rect)
 
@@ -827,10 +887,16 @@ def diff_ui_tables(
     curr: UIElementTable,
     *,
     max_items: int = MAX_PROMPT_ELEMENTS,
+    prompt_hint: str = "",
+    include_coords: bool = False,
 ) -> tuple[str, bool]:
     """Return a compact delta against ``prev``, or the full ``curr`` table when fallback is safer."""
     limit = max(1, int(max_items))
-    full_text = curr.format_for_prompt(max_items=limit)
+    full_text = curr.format_for_prompt(
+        max_items=limit,
+        prompt_hint=prompt_hint,
+        include_coords=include_coords,
+    )
     if prev is None or not prev or not curr:
         return (full_text, False)
 
@@ -1663,7 +1729,8 @@ def _extract_uia_elements(
         if get_len(arr, ctypes.byref(total)) != 0 or total.value <= 0:
             return
 
-        limit = min(total.value, 250)
+        limit = min(total.value, 2000)
+        static_seen = 0
         for idx in range(limit):
             if time.monotonic() >= deadline:
                 break
@@ -1701,6 +1768,8 @@ def _extract_uia_elements(
                     continue
                 ct_val = int(ct.value)
                 is_static_text = ct_val == 50020
+                if is_static_text and static_seen >= MAX_STATIC_TEXT_ELEMENTS:
+                    continue
                 if ct_val not in _UIA_INTERACTIVE_ROLES and not (
                     include_static_text and is_static_text
                 ):
@@ -1726,6 +1795,8 @@ def _extract_uia_elements(
                     focused = get_focus(item, ctypes.byref(foc)) == 0 and foc.value != 0
                     ena = ctypes.c_int(1)
                     is_enabled = not (get_enabled(item, ctypes.byref(ena)) == 0 and ena.value == 0)
+                    if is_static_text:
+                        static_seen += 1
                     out.append(
                         (
                             _UIA_ROLE_NAMES.get(ct_val, "Control"),
@@ -1806,10 +1877,14 @@ def _build_rust_table(
     *,
     window_rect: tuple[int, int, int, int] | None,
     max_elements: int,
+    max_static_text: int = MAX_STATIC_TEXT_ELEMENTS,
 ) -> UIElementTable:
     seen: set[tuple[str, int, int]] = set()
-    elements: list[UIElement] = []
+    interactive_items: list[tuple[int, UIElement]] = []
+    static_items: list[tuple[int, UIElement]] = []
     cap = max(1, int(max_elements))
+    static_cap = max(0, int(max_static_text))
+    order = 0
     for row in rows:  # type: ignore[union-attr]
         fields = _row_snapshot_fields(row)
         if fields is None:
@@ -1828,6 +1903,8 @@ def _build_rust_table(
             checked,
             raw_val,
         ) = fields
+        if is_static and len(static_items) >= static_cap:
+            continue
         clean_name = sanitize_element_name(name)
         if not clean_name:
             continue
@@ -1842,29 +1919,50 @@ def _build_rust_table(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        idx = len(elements) + 1
         clean_val = (
             redact_element_value(raw_val, clean_name, max_chars=MAX_ELEMENT_VALUE_LEN)
             if clean_role in _EDITABLE_ROLE_NAMES and raw_val
             else ""
         )
-        elements.append(
-            UIElement(
-                id=f"#{idx}",
-                role=clean_role,
-                name=clean_name,
-                rect=phys_rect,
-                is_static=is_static,
-                focused=focused,
-                compact_rect=_compute_compact_rect(phys_rect, window_rect),
-                source=source,
-                is_enabled=is_enabled,
-                checked=checked,
-                value=clean_val,
-            )
+        el = UIElement(
+            id="#0",
+            role=clean_role,
+            name=clean_name,
+            rect=phys_rect,
+            is_static=is_static,
+            focused=focused,
+            compact_rect=_compute_compact_rect(phys_rect, window_rect),
+            source=source,
+            is_enabled=is_enabled,
+            checked=checked,
+            value=clean_val,
         )
-        if len(elements) >= cap:
-            break
+        order += 1
+        if is_static:
+            static_items.append((order, el))
+        else:
+            interactive_items.append((order, el))
+            if len(interactive_items) >= cap:
+                break
+    static_slots = min(len(static_items), max(0, cap - len(interactive_items)))
+    combined = [*interactive_items, *static_items[:static_slots]]
+    combined.sort(key=lambda pair: pair[0])
+    elements = [
+        UIElement(
+            id=f"#{idx}",
+            role=el.role,
+            name=el.name,
+            rect=el.rect,
+            is_static=el.is_static,
+            focused=el.focused,
+            compact_rect=el.compact_rect,
+            source=el.source,
+            is_enabled=el.is_enabled,
+            checked=el.checked,
+            value=el.value,
+        )
+        for idx, (_, el) in enumerate(combined, start=1)
+    ]
     return UIElementTable(elements, source="rust_uia", window_rect=window_rect)
 
 
@@ -1969,7 +2067,7 @@ def extract_ui_elements(
     window_rect: tuple[int, int, int, int] | None = None,
     max_elements: int = MAX_UI_ELEMENTS,
     timeout_ms: float = DEFAULT_EXTRACT_TIMEOUT_MS,
-    include_static_text: bool = False,
+    include_static_text: bool = True,
 ) -> UIElementTable:
     """Best-effort extract visible interactive UI controls (MSAA + UIA) for a Win32 hwnd."""
     if sys.platform != "win32" or not hwnd or int(hwnd) <= 0:
@@ -2030,6 +2128,7 @@ __all__ = [
     "MAX_ELEMENT_NAME_LEN",
     "MAX_ELEMENT_VALUE_LEN",
     "MAX_PROMPT_ELEMENTS",
+    "MAX_STATIC_TEXT_ELEMENTS",
     "MAX_UI_ELEMENTS",
     "OCR_MERGE_MIN_UIA_CONTROLS",
     "UIElement",

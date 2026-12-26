@@ -6,7 +6,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 pub const DEFAULT_MAX_VISITED: usize = 2000;
-pub const DEFAULT_MAX_ITEMS: usize = 100;
+pub const DEFAULT_MAX_ITEMS: usize = 250;
+pub const MAX_STATIC_TEXT_ITEMS: usize = 30;
 pub const DEFAULT_TIMEOUT_MS: f64 = 250.0;
 pub const MAX_NAME_LEN: usize = 80;
 pub const MAX_VALUE_LEN: usize = 35;
@@ -408,6 +409,22 @@ pub fn deadline_exceeded(now: Instant, deadline: Instant) -> bool {
 pub fn cap_items<T>(mut items: Vec<T>, max_items: usize) -> Vec<T> {
     items.truncate(max_items);
     items
+}
+
+/// Merge interactive and static UIA items preserving visit order so static text
+/// is capped at `max_static` and never crowds out interactive controls.
+pub fn merge_bounded_ui_items(
+    mut interactive: Vec<(usize, UiSnapshotItem)>,
+    mut static_items: Vec<(usize, UiSnapshotItem)>,
+    max_items: usize,
+    max_static: usize,
+) -> Vec<UiSnapshotItem> {
+    interactive.truncate(max_items);
+    let remaining = max_items.saturating_sub(interactive.len());
+    static_items.truncate(max_static.min(remaining));
+    interactive.extend(static_items);
+    interactive.sort_by_key(|(idx, _)| *idx);
+    interactive.into_iter().map(|(_, item)| item).collect()
 }
 
 // ------------------------------------------------------------- Windows impl ---
@@ -1069,7 +1086,8 @@ mod platform {
                 let limit = (total as usize).min(job.max_visited);
                 let get_el: unsafe extern "system" fn(ComPtr, i32, *mut ComPtr) -> Hr =
                     call(arr.0, VT_ARR_GET_ELEMENT);
-                let mut items: Vec<UiSnapshotItem> = Vec::new();
+                let mut interactive_items: Vec<(usize, UiSnapshotItem)> = Vec::new();
+                let mut static_items: Vec<(usize, UiSnapshotItem)> = Vec::new();
                 for idx in 0..limit {
                     if deadline_exceeded(Instant::now(), deadline) {
                         break;
@@ -1089,6 +1107,9 @@ mod platform {
                     }
                     let control_type = cached_control_type(el.0);
                     let is_static = control_type == UIA_TEXT_CONTROL_TYPE;
+                    if is_static && static_items.len() >= MAX_STATIC_TEXT_ITEMS {
+                        continue;
+                    }
                     if !is_interactive_role(control_type)
                         && !(job.include_static_text && is_static)
                     {
@@ -1121,7 +1142,7 @@ mod platform {
                     } else {
                         String::new()
                     };
-                    items.push(UiSnapshotItem {
+                    let snap = UiSnapshotItem {
                         role: role.to_string(),
                         name,
                         left,
@@ -1134,12 +1155,22 @@ mod platform {
                         checked,
                         value,
                         source: "rust_uia".to_string(),
-                    });
-                    if items.len() >= job.max_items {
-                        break;
+                    };
+                    if is_static {
+                        static_items.push((idx, snap));
+                    } else {
+                        interactive_items.push((idx, snap));
+                        if interactive_items.len() >= job.max_items {
+                            break;
+                        }
                     }
                 }
-                Ok(cap_items(items, job.max_items))
+                Ok(merge_bounded_ui_items(
+                    interactive_items,
+                    static_items,
+                    job.max_items,
+                    MAX_STATIC_TEXT_ITEMS,
+                ))
             }
         }
     }
@@ -1829,6 +1860,42 @@ mod tests {
         let items = cap_items(vec![1, 2, 3, 4], 2);
         assert_eq!(items, vec![1, 2]);
         assert_eq!(cap_items(vec![1, 2], 0), Vec::<i32>::new());
+    }
+
+    #[test]
+    fn default_caps_and_bounded_static_text_merge() {
+        assert_eq!(DEFAULT_MAX_ITEMS, 250);
+        assert_eq!(MAX_STATIC_TEXT_ITEMS, 30);
+
+        let mk = |name: &str, is_static: bool| UiSnapshotItem {
+            role: if is_static { "Text" } else { "Button" }.to_string(),
+            name: name.to_string(),
+            left: 0,
+            top: 0,
+            right: 50,
+            bottom: 20,
+            is_static,
+            focused: false,
+            is_enabled: true,
+            checked: None,
+            value: String::new(),
+            source: "rust_uia".to_string(),
+        };
+
+        let static_items: Vec<_> = (0..40).map(|i| (i, mk(&format!("Txt{i}"), true))).collect();
+        let interactive: Vec<_> = (40..50).map(|i| (i, mk(&format!("Btn{i}"), false))).collect();
+        let merged = merge_bounded_ui_items(interactive, static_items, 20, MAX_STATIC_TEXT_ITEMS);
+        assert_eq!(merged.len(), 20);
+        assert_eq!(merged.iter().filter(|it| !it.is_static).count(), 10);
+        assert_eq!(merged.iter().filter(|it| it.is_static).count(), 10);
+
+        // Even with huge max_items, static text is capped at MAX_STATIC_TEXT_ITEMS (30)
+        let static_many: Vec<_> = (0..50).map(|i| (i, mk(&format!("S{i}"), true))).collect();
+        let inter_few = vec![(100, mk("Save", false))];
+        let merged2 = merge_bounded_ui_items(inter_few, static_many, 250, MAX_STATIC_TEXT_ITEMS);
+        assert_eq!(merged2.len(), 31);
+        assert_eq!(merged2.iter().filter(|it| it.is_static).count(), 30);
+        assert_eq!(merged2.last().unwrap().name, "Save");
     }
 
     #[test]

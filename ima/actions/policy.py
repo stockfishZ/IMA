@@ -803,6 +803,30 @@ class ActionPolicy:
                 reason="Read-only clipboard read",
             )
 
+        if action == ActionType.READ_SCREEN_TEXT:
+            if self._privacy.manual_shield:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason="Privacy Shield is enabled",
+                )
+            if proposal.target_window is not None:
+                blocked, privacy_reason = self._privacy.check_window(proposal.target_window)
+                if blocked:
+                    return PolicyDecision(
+                        allowed=False,
+                        tier=PermissionTier.HARD_BLOCKED,
+                        requires_approval=False,
+                        reason=privacy_reason or "Target window is privacy-blocked",
+                    )
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.READ_ONLY,
+                requires_approval=False,
+                reason="Read-only local screen OCR text extraction",
+            )
+
         if action in (
             ActionType.READ_FILE,
             ActionType.LIST_DIRECTORY,

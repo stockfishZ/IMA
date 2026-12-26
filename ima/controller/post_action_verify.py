@@ -31,6 +31,7 @@ _OCCLUDED_BY_RE = re.compile(r"occluded_by=([^\s;,)]+)", re.IGNORECASE)
 _LOCAL_ROI_RADIUS_PX = 100
 _LOCAL_ROI_CHANGE_THRESHOLD = 2.0
 _OCR_SPARSE_UIA_THRESHOLD = 8
+_OCR_MIN_VIEWPORT_COVERAGE = 0.50
 
 
 @dataclass(slots=True)
@@ -239,29 +240,113 @@ def parse_click_verify_feedback(
     return "", "", "", False
 
 
+def compute_uia_viewport_coverage(
+    ui_elements: Any,
+    window_rect: tuple[int, int, int, int] | None,
+) -> float:
+    """Return fraction [0.0, 1.0] of ``window_rect`` covered by non-OCR UIA element boxes."""
+    if window_rect is None or len(window_rect) != 4:
+        return 1.0
+    wx, wy, ww, wh = (int(window_rect[0]), int(window_rect[1]), int(window_rect[2]), int(window_rect[3]))
+    if ww <= 0 or wh <= 0:
+        return 1.0
+    if ui_elements is None:
+        return 0.0
+
+    items = getattr(ui_elements, "elements", None)
+    if items is None:
+        items = ui_elements if isinstance(ui_elements, (list, tuple)) else ()
+
+    wx2 = wx + ww
+    wy2 = wy + wh
+    clipped: list[tuple[int, int, int, int]] = []
+    xs_set: set[int] = set()
+    for el in items:
+        if str(getattr(el, "source", "uia") or "uia").strip().lower() == "ocr":
+            continue
+        rect = getattr(el, "rect", None)
+        if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+            continue
+        ex, ey, ew, eh = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+        if ew <= 0 or eh <= 0:
+            continue
+        x0 = max(wx, ex)
+        y0 = max(wy, ey)
+        x1 = min(wx2, ex + ew)
+        y1 = min(wy2, ey + eh)
+        if x1 > x0 and y1 > y0:
+            clipped.append((x0, y0, x1, y1))
+            xs_set.add(x0)
+            xs_set.add(x1)
+
+    if not clipped:
+        return 0.0
+
+    xs = sorted(xs_set)
+    covered_area = 0
+    for i in range(len(xs) - 1):
+        sx0, sx1 = xs[i], xs[i + 1]
+        if sx1 <= sx0:
+            continue
+        y_intervals = [(y0, y1) for x0, y0, x1, y1 in clipped if x0 <= sx0 and x1 >= sx1]
+        if not y_intervals:
+            continue
+        y_intervals.sort()
+        cur_y0, cur_y1 = y_intervals[0]
+        y_span = 0
+        for ny0, ny1 in y_intervals[1:]:
+            if ny0 <= cur_y1:
+                if ny1 > cur_y1:
+                    cur_y1 = ny1
+            else:
+                y_span += cur_y1 - cur_y0
+                cur_y0, cur_y1 = ny0, ny1
+        y_span += cur_y1 - cur_y0
+        covered_area += (sx1 - sx0) * y_span
+
+    return min(1.0, max(0.0, covered_area / float(ww * wh)))
+
+
 def supplement_ocr_if_sparse(
     capture: CaptureResult | None,
     *,
     sparse_threshold: int = _OCR_SPARSE_UIA_THRESHOLD,
+    min_viewport_coverage: float = _OCR_MIN_VIEWPORT_COVERAGE,
 ) -> int:
-    """Merge local WinRT OCR spans into ``capture.ui_elements`` when UIA has < ``sparse_threshold`` controls."""
+    """Merge local WinRT OCR spans when UIA is sparse (<threshold) OR >50% of viewport lacks UIA coverage."""
     if capture is None or not getattr(capture, "image_bytes", None):
         return 0
     ui = getattr(capture, "ui_elements", None)
+    if ui is not None and "ocr" in str(getattr(ui, "source", "") or "").lower():
+        return 0
     ui_count = len(ui) if ui is not None else 0
-    if ui_count >= sparse_threshold:
+
+    win_rect = getattr(capture, "window_rect", None)
+    if win_rect is None and getattr(capture, "window", None) is not None:
+        r = capture.window.rect
+        if len(r) == 4 and int(r[2]) > int(r[0]) and int(r[3]) > int(r[1]):
+            win_rect = (int(r[0]), int(r[1]), int(r[2]) - int(r[0]), int(r[3]) - int(r[1]))
+
+    is_sparse_count = ui_count < sparse_threshold
+    is_sparse_viewport = False
+    if not is_sparse_count and win_rect is not None:
+        coverage = compute_uia_viewport_coverage(ui, win_rect)
+        is_sparse_viewport = coverage < float(min_viewport_coverage)
+
+    if not (is_sparse_count or is_sparse_viewport):
         return 0
     try:
         spans = ocr_image_spans(capture.image_bytes)
         if not spans:
             return 0
-        base_table = ui if isinstance(ui, UIElementTable) else UIElementTable()
+        base_table = ui if isinstance(ui, UIElementTable) else UIElementTable(window_rect=win_rect)
         before = len(base_table)
         merged = merge_ocr_spans(
             base_table,
             spans,
             min_uia_controls=sparse_threshold,
-            window_rect=getattr(capture, "window_rect", None),
+            window_rect=win_rect,
+            force=is_sparse_viewport,
         )
         if merged is not None:
             capture.ui_elements = merged

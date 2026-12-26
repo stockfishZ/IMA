@@ -354,10 +354,24 @@ _GUIDE_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 WINDOW_CONTROL_TOOL_NAME = "window_control"
+READ_SCREEN_TEXT_TOOL_NAME = ActionType.READ_SCREEN_TEXT.value
 BROWSER_TABS_TOOL_NAME = "browser_tabs"
 BROWSER_NAVIGATE_TOOL_NAME = "browser_navigate"
 BROWSER_READ_DOM_TOOL_NAME = "browser_read_dom"
 BROWSER_ACT_TOOL_NAME = "browser_act"
+
+READ_SCREEN_TEXT_TOOL_SCHEMA: dict[str, Any] = _tool(
+    ActionType.READ_SCREEN_TEXT,
+    "Read visible text from the active screen via local WinRT OCR.",
+    {
+        "max_chars": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 16000,
+            "description": "Maximum characters to return (default 4000).",
+        },
+    },
+)
 
 WINDOW_CONTROL_TOOL_SCHEMA: dict[str, Any] = _tool(
     WINDOW_CONTROL_TOOL_NAME,
@@ -442,6 +456,7 @@ def _freeze_subset(
     *,
     include_annotate: bool,
     include_window_control: bool = False,
+    include_read_screen_text: bool = True,
     browser_cdp_schemas: tuple[dict[str, Any], ...] = (),
 ) -> tuple[dict[str, Any], ...]:
     out: list[dict[str, Any]] = []
@@ -454,6 +469,8 @@ def _freeze_subset(
         ):
             continue
         out.append(copy.deepcopy(tool))
+    if include_read_screen_text:
+        out.append(copy.deepcopy(READ_SCREEN_TEXT_TOOL_SCHEMA))
     if include_window_control:
         out.append(copy.deepcopy(WINDOW_CONTROL_TOOL_SCHEMA))
     for tool in browser_cdp_schemas:

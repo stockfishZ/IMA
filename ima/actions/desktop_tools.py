@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import fnmatch
+import functools
 import os
 import re
 import sys
@@ -25,6 +26,7 @@ __all__ = [
     "focus_window_by_target",
     "window_control_action",
     "read_clipboard_text",
+    "execute_read_screen_text",
     "wait_seconds",
     "patch_file_exact",
     "grep_files_bounded",
@@ -545,6 +547,65 @@ def read_clipboard_text(
     if len(redacted) > limit:
         redacted = redacted[:limit].rstrip() + "\n... (truncated)"
     return True, redacted, None
+
+
+@functools.lru_cache(maxsize=1)
+def _default_privacy_guard() -> Any:
+    from ima.config import ImaSettings
+    from ima.vision.privacy_guard import PrivacyGuard
+
+    return PrivacyGuard(ImaSettings())
+
+
+def execute_read_screen_text(
+    capture: Any,
+    *,
+    max_chars: int = 4000,
+    privacy_guard: Any = None,
+    ocr_fn: Callable[[bytes], str] | None = None,
+) -> dict[str, Any]:
+    """Extract readable screen text from ``capture`` via local WinRT OCR (respecting PrivacyGuard)."""
+    if capture is None:
+        return {"ok": False, "text": "", "line_count": 0, "error": "No active screen capture available"}
+
+    guard = privacy_guard if privacy_guard is not None else _default_privacy_guard()
+    if getattr(guard, "manual_shield", False):
+        return {"ok": False, "text": "", "line_count": 0, "error": "Privacy Shield is enabled"}
+
+    win = getattr(capture, "window", None)
+    if win is not None:
+        try:
+            blocked, reason = guard.check_window(win)
+        except Exception as exc:
+            return {"ok": False, "text": "", "line_count": 0, "error": f"Privacy check failed: {exc}"}
+        if blocked:
+            return {
+                "ok": False,
+                "text": "",
+                "line_count": 0,
+                "error": reason or "Target window is privacy-blocked",
+            }
+
+    image_bytes = getattr(capture, "image_bytes", None)
+    if not image_bytes:
+        return {"ok": False, "text": "", "line_count": 0, "error": "Capture contains no image bytes"}
+
+    if ocr_fn is None:
+        from ima.vision.capture import ocr_image_bytes
+
+        ocr_fn = ocr_image_bytes
+
+    try:
+        raw_text = ocr_fn(image_bytes)
+    except Exception as exc:
+        return {"ok": False, "text": "", "line_count": 0, "error": f"OCR failed: {exc}"}
+
+    cleaned = redact_secrets(str(raw_text or "")).replace("\r\n", "\n").strip()
+    limit = max(1, int(max_chars))
+    if len(cleaned) > limit:
+        cleaned = cleaned[:limit].rstrip() + "\n... (truncated)"
+    line_count = sum(1 for ln in cleaned.splitlines() if ln.strip()) if cleaned else 0
+    return {"ok": True, "text": cleaned, "line_count": line_count, "error": None}
 
 
 def wait_seconds(
