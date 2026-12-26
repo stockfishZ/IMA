@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 from typing import Any
 
-from ima.models import ActionType
+from ima.models import ActionType, AssistantMode
 from ima.vision.guide_grammar import (
     ANNOTATE_SCREEN_TOOL_SCHEMA,
     INSPECT_REGION_TOOL_SCHEMA,
@@ -16,7 +16,7 @@ DEFAULT_STT_PROMPT = "IMA, Hey IMA."
 
 MAX_TOOL_ROUNDS = 4
 
-_WORK_CAPTURE_MIN_MAX_EDGE = 1920
+_WORK_CAPTURE_MIN_MAX_EDGE = 1280
 
 _SPATIAL_MISS_RADIUS_PX = 80.0
 
@@ -32,12 +32,36 @@ _SPATIAL_GUARD_ACTIONS = frozenset(
     }
 )
 
+SEARCH_MEMORY_TOOL_NAME = "search_memory"
+
+SEARCH_MEMORY_TOOL_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": SEARCH_MEMORY_TOOL_NAME,
+        "description": "Search local past session history (SQLite FTS5).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Keywords to search."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 20},
+            },
+            "required": ["query"],
+        },
+    },
+}
+
 _TARGET_PROPS: dict[str, dict[str, Any]] = {
-    "element_id": {"type": "string"},
-    "point_2d": {"type": "array", "items": {"type": "number"}},
-    "box_2d": {"type": "array", "items": {"type": "number"}},
-    "x": {"type": "integer"},
-    "y": {"type": "integer"},
+    "element_id": {"type": "string", "description": "Preferred: '#N'"},
+    "point_2d": {
+        "type": "array",
+        "items": {"type": "number"},
+        "description": "0-1000 [y,x]",
+    },
+    "box_2d": {
+        "type": "array",
+        "items": {"type": "number"},
+        "description": "0-1000 [ymin,xmin,ymax,xmax]",
+    },
 }
 _ZOOM_REL: dict[str, Any] = {
     "type": "boolean",
@@ -48,7 +72,7 @@ _UIA_META_PROPS: dict[str, dict[str, Any]] = {
     "element_name": {"type": "string"},
     "element_role": {"type": "string"},
 }
-_LABEL_PROP: dict[str, Any] = {"type": "string"}
+_LABEL_PROP: dict[str, Any] = {"type": "string", "description": "Short target name."}
 
 
 def _target_props(
@@ -76,8 +100,6 @@ def _target_props(
                 props[k] = copy.deepcopy(v)
     if zoom:
         props["zoom_relative"] = copy.deepcopy(_ZOOM_REL)
-    props["x"] = copy.deepcopy(_TARGET_PROPS["x"])
-    props["y"] = copy.deepcopy(_TARGET_PROPS["y"])
     if button:
         props["button"] = copy.deepcopy(_BUTTON_PROP)
     if prefer_uia:
@@ -87,18 +109,19 @@ def _target_props(
 
 
 def _tool(
-    action: ActionType,
+    action: ActionType | str,
     description: str,
     properties: dict[str, Any],
     required: list[str] | None = None,
 ) -> dict[str, Any]:
+    name = action.value if isinstance(action, ActionType) else str(action)
     params: dict[str, Any] = {"type": "object", "properties": properties}
     if required is not None:
         params["required"] = required
     return {
         "type": "function",
         "function": {
-            "name": action.value,
+            "name": name,
             "description": description,
             "parameters": params,
         },
@@ -127,85 +150,88 @@ IMA_TOOLS: list[dict[str, Any]] = [
         {"root_dir": {"type": "string"}, "pattern": {"type": "string"}},
         ["root_dir", "pattern"],
     ),
+    copy.deepcopy(SEARCH_MEMORY_TOOL_SCHEMA),
     _tool(
         ActionType.WRITE_FILE,
-        "Propose writing UTF-8 file in allowed root (approval required).",
+        "Write UTF-8 file in allowed root.",
         {"path": {"type": "string"}, "content": {"type": "string"}, "label": {"type": "string"}},
         ["path", "content"],
     ),
     _tool(
         ActionType.OPEN_APP,
-        "Propose launching app or local file.",
+        "Launch app or open local file.",
         {"app": {"type": "string"}, "label": {"type": "string"}},
         ["app"],
     ),
     _tool(
         ActionType.PASTE_TO_ACTIVE_WINDOW,
-        "Propose pasting text into active window.",
+        "Paste text into active window.",
         {"payload": {"type": "string"}, "label": {"type": "string"}},
         ["payload"],
     ),
     _tool(
         ActionType.RUN_SHELL_COMMAND,
-        "Propose PowerShell command in allowed dir.",
+        "Run PowerShell command in allowed dir.",
         {"command": {"type": "string"}, "working_dir": {"type": "string"}, "label": {"type": "string"}},
         ["command", "working_dir"],
     ),
     _tool(
         ActionType.OPEN_URL,
-        "Propose opening http(s) URL.",
+        "Open http(s) URL in browser.",
         {"url": {"type": "string"}, "label": {"type": "string"}},
         ["url"],
     ),
     _tool(
         ActionType.COPY_TO_CLIPBOARD,
-        "Propose copying text to clipboard.",
+        "Copy text to clipboard.",
         {"payload": {"type": "string"}, "label": {"type": "string"}},
         ["payload"],
     ),
-    ANNOTATE_SCREEN_TOOL_SCHEMA,
-    INSPECT_REGION_TOOL_SCHEMA,
+    copy.deepcopy(ANNOTATE_SCREEN_TOOL_SCHEMA),
+    copy.deepcopy(INSPECT_REGION_TOOL_SCHEMA),
     _tool(
         ActionType.CLICK,
-        "Click '#N', 0-1000 [y,x]/[ymin,xmin,ymax,xmax] symbol body (not label), zoom_relative crop, or px.",
+        "Click '#N', 0-1000 [y,x]/[ymin,xmin,ymax,xmax], or zoom_relative crop.",
         _target_props(zoom=True, button=True, prefer_uia=True),
         ["label"],
     ),
     _tool(
         ActionType.DOUBLE_CLICK,
-        "Double-click '#N', 0-1000 symbol body, zoom_relative, or px.",
+        "Double-click '#N', 0-1000 target, or zoom_relative crop.",
         _target_props(zoom=True, button=True),
         ["label"],
     ),
     _tool(
         ActionType.RIGHT_CLICK,
-        "Right-click '#N', 0-1000 symbol body, zoom_relative, or px.",
+        "Right-click '#N', 0-1000 target, or zoom_relative crop.",
         _target_props(zoom=True),
         ["label"],
     ),
     _tool(
         ActionType.MOVE_MOUSE,
-        "Hover '#N', 0-1000 coords, zoom_relative, or px.",
+        "Hover '#N', 0-1000 target, or zoom_relative crop.",
         _target_props(zoom=True),
         ["label"],
     ),
     _tool(
         ActionType.DRAG,
-        "Drag start to end (0-1000 point_2d/box_2d, zoom_relative, or x1/y1->x2/y2 px).",
-        {
-            **_target_props(
-                extra={
-                    "to_point_2d": {"type": "array", "items": {"type": "number"}},
-                    "to_box_2d": {"type": "array", "items": {"type": "number"}},
+        "Drag start to end (0-1000 point_2d/box_2d or zoom_relative).",
+        _target_props(
+            extra={
+                "to_point_2d": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "End 0-1000 [y,x]",
                 },
-                zoom=True,
-                button=True,
-            ),
-            "x1": {"type": "integer"},
-            "y1": {"type": "integer"},
-            "x2": {"type": "integer"},
-            "y2": {"type": "integer"},
-        },
+                "to_box_2d": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "description": "End 0-1000 [ymin,xmin,ymax,xmax]",
+                },
+            },
+            zoom=True,
+            button=True,
+        ),
         ["label"],
     ),
     _tool(
@@ -220,13 +246,18 @@ IMA_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         ActionType.TYPE_TEXT,
-        "Type into focused input (confirmed; blocks passwords).",
-        _target_props(prefix={"text": {"type": "string"}}),
+        "Type text into input (blocks passwords).",
+        _target_props(
+            prefix={
+                "text": {"type": "string"},
+                "clear_first": {"type": "boolean", "description": "Clear field first."},
+            },
+        ),
         ["text"],
     ),
     _tool(
         ActionType.PRESS_KEY,
-        "Press key/hotkey (e.g. 'Ctrl+F', 'Enter'; non-nav confirms).",
+        "Press key or hotkey (e.g. 'Ctrl+L', 'Enter').",
         {"keys": {"type": "string"}, "label": {"type": "string"}},
         ["keys"],
     ),
@@ -237,7 +268,7 @@ IMA_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         ActionType.UI_SET_VALUE,
-        "Set UIA input value (confirmed; blocks passwords).",
+        "Set UIA input value (blocks passwords).",
         _target_props(prefix={"value": {"type": "string"}}, uia_meta=True),
         ["value"],
     ),
@@ -286,3 +317,198 @@ IMA_TOOLS: list[dict[str, Any]] = [
         ["root_dir", "pattern"],
     ),
 ]
+
+_BUDDY_BASE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        ActionType.READ_FILE.value,
+        ActionType.LIST_DIRECTORY.value,
+        ActionType.SEARCH_FILES.value,
+        ActionType.GREP_FILES.value,
+        SEARCH_MEMORY_TOOL_NAME,
+        ActionType.WRITE_FILE.value,
+        ActionType.PATCH_FILE.value,
+        ActionType.OPEN_APP.value,
+        ActionType.OPEN_URL.value,
+        ActionType.RUN_SHELL_COMMAND.value,
+        ActionType.COPY_TO_CLIPBOARD.value,
+        ActionType.PASTE_TO_ACTIVE_WINDOW.value,
+        ActionType.LIST_WINDOWS.value,
+        ActionType.FOCUS_WINDOW.value,
+        ActionType.READ_CLIPBOARD.value,
+        ActionType.INSPECT_REGION.value,
+    }
+)
+
+_GUIDE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        ActionType.ANNOTATE_SCREEN.value,
+        ActionType.INSPECT_REGION.value,
+        ActionType.READ_FILE.value,
+        ActionType.LIST_DIRECTORY.value,
+        ActionType.SEARCH_FILES.value,
+        ActionType.GREP_FILES.value,
+        SEARCH_MEMORY_TOOL_NAME,
+        ActionType.LIST_WINDOWS.value,
+        ActionType.READ_CLIPBOARD.value,
+    }
+)
+
+WINDOW_CONTROL_TOOL_NAME = "window_control"
+BROWSER_TABS_TOOL_NAME = "browser_tabs"
+BROWSER_NAVIGATE_TOOL_NAME = "browser_navigate"
+BROWSER_READ_DOM_TOOL_NAME = "browser_read_dom"
+BROWSER_ACT_TOOL_NAME = "browser_act"
+
+WINDOW_CONTROL_TOOL_SCHEMA: dict[str, Any] = _tool(
+    WINDOW_CONTROL_TOOL_NAME,
+    "Minimize, maximize, restore, snap, or close a window.",
+    {
+        "op": {
+            "type": "string",
+            "enum": ["minimize", "maximize", "restore", "snap_left", "snap_right", "close"],
+        },
+        "target": {"type": "string", "description": "Optional hwnd/title/process."},
+    },
+    ["op"],
+)
+
+BROWSER_TABS_TOOL_SCHEMA: dict[str, Any] = _tool(
+    BROWSER_TABS_TOOL_NAME,
+    "List/open/switch/close CDP tabs.",
+    {
+        "action": {"type": "string", "enum": ["list", "new", "switch", "close"]},
+        "tab_id": {"type": "string"},
+        "url": {"type": "string"},
+    },
+    ["action"],
+)
+
+BROWSER_NAVIGATE_TOOL_SCHEMA: dict[str, Any] = _tool(
+    BROWSER_NAVIGATE_TOOL_NAME,
+    "Navigate CDP tab to http(s) URL.",
+    {
+        "url": {"type": "string"},
+        "tab_id": {"type": "string"},
+    },
+    ["url"],
+)
+
+BROWSER_READ_DOM_TOOL_SCHEMA: dict[str, Any] = _tool(
+    BROWSER_READ_DOM_TOOL_NAME,
+    "Read CDP DOM [dN] and page text.",
+    {
+        "tab_id": {"type": "string"},
+        "max_elements": {"type": "integer"},
+        "max_text_chars": {"type": "integer"},
+    },
+)
+
+BROWSER_ACT_TOOL_SCHEMA: dict[str, Any] = _tool(
+    BROWSER_ACT_TOOL_NAME,
+    "Act on CDP [dN]/selector (blocks passwords).",
+    {
+        "action": {"type": "string", "enum": ["click", "fill", "select", "submit", "scroll"]},
+        "selector_or_id": {"type": "string", "description": "'[d1]'/CSS"},
+        "value": {"type": "string"},
+        "tab_id": {"type": "string"},
+    },
+    ["action", "selector_or_id"],
+)
+
+BROWSER_CDP_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    BROWSER_TABS_TOOL_SCHEMA,
+    BROWSER_NAVIGATE_TOOL_SCHEMA,
+    BROWSER_READ_DOM_TOOL_SCHEMA,
+    BROWSER_ACT_TOOL_SCHEMA,
+)
+
+BROWSER_CDP_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        BROWSER_TABS_TOOL_NAME,
+        BROWSER_NAVIGATE_TOOL_NAME,
+        BROWSER_READ_DOM_TOOL_NAME,
+        BROWSER_ACT_TOOL_NAME,
+    }
+)
+
+_BROWSER_CDP_GUIDE_TOOL_SCHEMAS: tuple[dict[str, Any], ...] = (
+    BROWSER_TABS_TOOL_SCHEMA,
+    BROWSER_READ_DOM_TOOL_SCHEMA,
+)
+
+
+def _freeze_subset(
+    allowed: frozenset[str] | None,
+    *,
+    include_annotate: bool,
+    include_window_control: bool = False,
+    browser_cdp_schemas: tuple[dict[str, Any], ...] = (),
+) -> tuple[dict[str, Any], ...]:
+    out: list[dict[str, Any]] = []
+    for tool in IMA_TOOLS:
+        name = str(tool.get("function", {}).get("name") or "")
+        if name == ActionType.ANNOTATE_SCREEN.value and not include_annotate:
+            continue
+        if allowed is not None and name not in allowed and not (
+            include_annotate and name == ActionType.ANNOTATE_SCREEN.value
+        ):
+            continue
+        out.append(copy.deepcopy(tool))
+    if include_window_control:
+        out.append(copy.deepcopy(WINDOW_CONTROL_TOOL_SCHEMA))
+    for tool in browser_cdp_schemas:
+        out.append(copy.deepcopy(tool))
+    return tuple(out)
+
+
+# Frozen static subsets per mode (KV-Cache Guardrail #1: byte-identical across steps).
+_MODE_TOOL_CACHE: dict[tuple[str, bool, bool], tuple[dict[str, Any], ...]] = {
+    ("work", False, False): _freeze_subset(None, include_annotate=False, include_window_control=True),
+    ("work", True, False): _freeze_subset(None, include_annotate=True, include_window_control=True),
+    ("work", False, True): _freeze_subset(
+        None, include_annotate=False, include_window_control=True, browser_cdp_schemas=BROWSER_CDP_TOOL_SCHEMAS
+    ),
+    ("work", True, True): _freeze_subset(
+        None, include_annotate=True, include_window_control=True, browser_cdp_schemas=BROWSER_CDP_TOOL_SCHEMAS
+    ),
+    ("buddy", False, False): _freeze_subset(
+        _BUDDY_BASE_TOOL_NAMES, include_annotate=False, include_window_control=True
+    ),
+    ("buddy", True, False): _freeze_subset(
+        _BUDDY_BASE_TOOL_NAMES, include_annotate=True, include_window_control=True
+    ),
+    ("buddy", False, True): _freeze_subset(
+        _BUDDY_BASE_TOOL_NAMES,
+        include_annotate=False,
+        include_window_control=True,
+        browser_cdp_schemas=BROWSER_CDP_TOOL_SCHEMAS,
+    ),
+    ("buddy", True, True): _freeze_subset(
+        _BUDDY_BASE_TOOL_NAMES,
+        include_annotate=True,
+        include_window_control=True,
+        browser_cdp_schemas=BROWSER_CDP_TOOL_SCHEMAS,
+    ),
+    ("guide", False, False): _freeze_subset(_GUIDE_TOOL_NAMES, include_annotate=True),
+    ("guide", True, False): _freeze_subset(_GUIDE_TOOL_NAMES, include_annotate=True),
+    ("guide", False, True): _freeze_subset(
+        _GUIDE_TOOL_NAMES, include_annotate=True, browser_cdp_schemas=_BROWSER_CDP_GUIDE_TOOL_SCHEMAS
+    ),
+    ("guide", True, True): _freeze_subset(
+        _GUIDE_TOOL_NAMES, include_annotate=True, browser_cdp_schemas=_BROWSER_CDP_GUIDE_TOOL_SCHEMAS
+    ),
+}
+
+
+def get_tools_for_mode(
+    mode: str | AssistantMode,
+    *,
+    include_guide: bool = False,
+    include_browser_cdp: bool = False,
+) -> list[dict[str, Any]]:
+    """Return a frozen static tool list for ``mode`` to preserve LLM KV-cache prefixes."""
+    raw = mode.value if isinstance(mode, AssistantMode) else str(mode or "buddy")
+    norm = raw.strip().lower()
+    if norm not in ("work", "buddy", "guide"):
+        norm = "buddy"
+    return list(_MODE_TOOL_CACHE[(norm, bool(include_guide), bool(include_browser_cdp))])

@@ -592,10 +592,10 @@ async def test_controller_refine_hook_updates_box_with_low_thinking(qtbot, tmp_p
         assert reply is not None
         assert len(seen_bodies) == 3
 
-        # Refine request used thinkingLevel=low and temperature=0.0 without tools
+        # Refine request used thinkingLevel=off and temperature=0.0 without tools (Tier 1 Item 3)
         refine_body = seen_bodies[1]
         assert refine_body["generationConfig"]["temperature"] == 0.0
-        assert refine_body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
+        assert refine_body["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "off"}
         assert "tools" not in refine_body
 
         anns = controller.guide_overlay.annotations

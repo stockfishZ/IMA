@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ima"
-version = "3.0.0"
-description = "Private, screen-aware Windows 11 desktop AI companion backed by Google Colab Pro GPU"
+version = "3.1.1"
+description = "Privacy-first Windows 11 voice computer operator with autonomous Work Mode and visual Guide Mode"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

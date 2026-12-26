@@ -169,12 +169,14 @@ def test_kill_active_during_startup_aborts_without_executing(tmp_path):
         session.close()
 
 
-def test_kill_active_before_run_aborts_once_then_recovers(session):
+def test_idle_kill_active_does_not_poison_next_run(session):
     session.kill_active()
-    rc, out, _err, timed = session.run("Write-Output 'should-not-run'")
+    rc, out, _err, timed = session.run("Write-Output 'runs-cleanly'")
     assert timed is False
-    assert rc != 0
-    assert out == ""
+    assert rc == 0
+    assert out == "runs-cleanly"
 
+    # Idle kill after a finished run also does not poison the following run
+    session.kill_active()
     rc2, out2, _err2, timed2 = session.run("Write-Output 'ok'")
     assert (rc2, out2, timed2) == (0, "ok", False)

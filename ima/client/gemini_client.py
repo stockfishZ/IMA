@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import importlib.util
 import json
 import os
 import re
@@ -25,7 +26,16 @@ from ima.security.egress import EgressError, EgressPolicy
 from ima.security.redact import redact_secrets
 
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_PREWARM_MIN_INTERVAL_S = 20.0
 _RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
+
+
+def _http2_available() -> bool:
+    """Return True when the optional ``h2`` package is installed for HTTP/2 multiplexing."""
+    try:
+        return importlib.util.find_spec("h2") is not None
+    except (ImportError, ValueError):
+        return False
 _RETRY_DELAYS = (0.35, 0.85)
 _SUPPORTED_SCHEMA_TYPES = frozenset({"OBJECT", "STRING", "NUMBER", "INTEGER", "BOOLEAN", "ARRAY"})
 _ALLOWED_SCHEMA_KEYS = frozenset(
@@ -54,11 +64,11 @@ _GEMINI_TOOL_CHOICE_MODES: dict[str, str] = {
 def _thinking_config_for_model(model: str, *, thinking_level: str | None = None) -> dict[str, Any] | None:
     """Return the model-appropriate thinkingConfig payload, or None to omit it."""
     m = model.strip().lower().removeprefix("models/")
-    if m.startswith("gemini-2.5-flash"):
+    if m.startswith("gemini-2.5"):
         if thinking_level is not None and thinking_level.strip():
             level = thinking_level.strip().lower()
             return {"thinkingBudget": _GEMINI_25_THINKING_BUDGETS.get(level, 0)}
-        return {"thinkingBudget": 0}
+        return {"thinkingBudget": 512 if "pro" in m else 0}
     if m.startswith("gemini-3.8") or m.startswith("gemini-4") or "pro" in m:
         if thinking_level is not None and thinking_level.strip():
             lvl = thinking_level.strip().lower()
@@ -353,15 +363,19 @@ class GeminiClient:
         self._client = httpx.AsyncClient(
             headers={"x-goog-api-key": self._api_key},
             follow_redirects=False,
+            http2=_http2_available(),
+            limits=httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=60.0),
             timeout=httpx.Timeout(connect=8.0, read=self._timeout, write=30.0, pool=8.0),
             transport=transport,
         )
+        self._last_request_t: float = 0.0
         self._health_cache: tuple[float, GatewayHealth] | None = None
         self._abort_event = asyncio.Event()
         self._abort_epoch = 0
         self._abort_waiters: set[asyncio.Event] = set()
         self._active_responses: set[httpx.Response] = set()
         self._closing_tasks: set[asyncio.Task[Any]] = set()
+        self._last_stream_saw_reasoning: bool = False
 
     @property
     def base_url(self) -> str:
@@ -429,6 +443,22 @@ class GeminiClient:
         """GatewayClient-compatible alias for close()."""
         await self.close()
 
+    async def prewarm(self, *, force: bool = False) -> None:
+        """Warm the TCP/TLS socket with a zero-payload HEAD request obeying EgressPolicy."""
+        try:
+            self._enforce_egress()
+        except EgressError:
+            return
+        now = time.monotonic()
+        if not force and self._last_request_t > 0.0 and (now - self._last_request_t) < _PREWARM_MIN_INTERVAL_S:
+            return
+        url = self._endpoint_url(f"models/{self._model}")
+        try:
+            await self._client.head(url, timeout=3.0)
+            self._last_request_t = time.monotonic()
+        except (httpx.HTTPError, OSError, asyncio.TimeoutError):
+            pass
+
     async def _sleep_unless_aborted(self, delay: float) -> bool:
         """Sleep for ``delay`` seconds, returning False early if abort() was triggered."""
         cancel_ev = asyncio.Event()
@@ -479,6 +509,7 @@ class GeminiClient:
         for attempt in range(len(_RETRY_DELAYS) + 1):
             try:
                 resp = await self._client.request(method, url, **kwargs)
+                self._last_request_t = time.monotonic()
             except httpx.ConnectError as exc:
                 if attempt < len(_RETRY_DELAYS) and await self._sleep_unless_aborted(_RETRY_DELAYS[attempt]):
                     continue
@@ -658,6 +689,8 @@ class GeminiClient:
         try:
             for attempt in range(len(_RETRY_DELAYS) + 1):
                 usage = None
+                saw_reasoning = False
+                self._last_stream_saw_reasoning = False
                 if cancel_ev.is_set() or self._abort_epoch != start_epoch:
                     yield {
                         "type": "error",
@@ -668,6 +701,7 @@ class GeminiClient:
                     return
                 try:
                     async with self._client.stream("POST", url, json=body) as resp:
+                        self._last_request_t = time.monotonic()
                         self._active_responses.add(resp)
                         try:
                             if cancel_ev.is_set() or self._abort_epoch != start_epoch:
@@ -847,6 +881,7 @@ class GeminiClient:
                                         if not isinstance(part, dict):
                                             continue
                                         if part.get("thought") is True:
+                                            saw_reasoning = True
                                             continue
                                         text_val = part.get("text")
                                         if isinstance(text_val, str) and text_val:
@@ -907,6 +942,7 @@ class GeminiClient:
                                     except (asyncio.CancelledError, Exception):
                                         pass
 
+                            self._last_stream_saw_reasoning = saw_reasoning
                             yield {
                                 "type": "done",
                                 "finish_reason": finish_reason or "stop",

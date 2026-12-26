@@ -1085,9 +1085,9 @@ async def test_capture_screen_safe_temporarily_excludes_visible_ima_windows(
         assert capture is not None and blocked is False
         orb_hwnd = int(controller.orb.winId())
         guide_hwnd = int(controller.guide_overlay.winId())
+        # Non-guide Qt surfaces use permanent WDA_EXCLUDEFROMCAPTURE; GuideOverlay stays toggleable (Tier 1 Item 3)
         assert (orb_hwnd, True) in calls
-        assert (orb_hwnd, False) in calls
-        assert calls.index((orb_hwnd, True)) < calls.index((orb_hwnd, False))
+        assert (orb_hwnd, False) not in calls
         assert (guide_hwnd, True) in calls
         assert (guide_hwnd, False) in calls
         assert calls.index((guide_hwnd, True)) < calls.index((guide_hwnd, False))

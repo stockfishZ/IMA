@@ -278,6 +278,7 @@ class LocalTTS:
         self._play_lock = threading.Lock()
         self._current_event: threading.Event | None = None
         self._active_backend: TTSBackend | None = None
+        self._wake_queues: list[tuple[threading.Event, queue.Queue[Any], Any]] = []
         self._speaking = 0
         self._dead: set[int] = set()
         self._prewarm_started = False
@@ -528,6 +529,7 @@ class LocalTTS:
             self._speaking += 1
         if previous is not None:
             previous.set()
+            self._wake_queues_for(previous)
             if hook:
                 hook()
         return SpeechStream(self, event, active=True, on_first_audio=on_first_audio)
@@ -544,12 +546,14 @@ class LocalTTS:
             self._speaking += 1
         if previous is not None:
             previous.set()
+            self._wake_queues_for(previous)
             if hook:
                 hook()
         try:
             await asyncio.to_thread(self._speak_blocking, text.strip(), event, on_first_audio=once_cb)
         except asyncio.CancelledError:
             event.set()
+            self._wake_queues_for(event)
             with self._lock:
                 hook = self._active_backend.stop if self._active_backend is not None else None
             if hook is not None:
@@ -564,17 +568,50 @@ class LocalTTS:
             event, hook = self._current_event, self._hook_if_speaking()
         if event is not None:
             event.set()
+            self._wake_queues_for(event)
             if hook:
                 hook()
 
     # ------------------------------------------------------------------ internals
+    def _register_wake_queue(self, event: threading.Event, q: queue.Queue[Any], sentinel: Any) -> None:
+        with self._lock:
+            self._wake_queues.append((event, q, sentinel))
+        if event.is_set():
+            self._push_wake_sentinel(q, sentinel)
+
+    def _unregister_wake_queue(self, q: queue.Queue[Any]) -> None:
+        with self._lock:
+            self._wake_queues = [entry for entry in self._wake_queues if entry[1] is not q]
+
+    @staticmethod
+    def _push_wake_sentinel(q: queue.Queue[Any], sentinel: Any) -> None:
+        try:
+            q.put_nowait(sentinel)
+        except queue.Full:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                q.put_nowait(sentinel)
+            except queue.Full:
+                pass
+
+    def _wake_queues_for(self, event: threading.Event) -> None:
+        with self._lock:
+            targets = [(q, sentinel) for ev, q, sentinel in self._wake_queues if ev is event]
+        for q, sentinel in targets:
+            self._push_wake_sentinel(q, sentinel)
+
     def _finish_utterance(self, event: threading.Event) -> None:
         with self._lock:
             self._speaking = max(0, self._speaking - 1)
             if self._current_event is event:
                 self._current_event = None
+            self._wake_queues = [entry for entry in self._wake_queues if entry[0] is not event]
 
     def _stop_event_if_current(self, event: threading.Event) -> None:
+        self._wake_queues_for(event)
         with self._lock:
             hook = self._active_backend.stop if self._active_backend is not None and self._current_event is event else None
         if hook is not None:
@@ -619,19 +656,19 @@ class LocalTTS:
 
     @staticmethod
     def _poll_text_chunk(q: queue.Queue[str | None], event: threading.Event) -> str | None:
-        while not event.is_set():
-            try:
-                return q.get(timeout=0.05)
-            except queue.Empty:
-                continue
-        return None
+        if event.is_set():
+            return None
+        item = q.get()
+        if event.is_set():
+            return None
+        return item
 
     @staticmethod
     def _synthesize_with_backend(
         backend: TTSBackend,
         text: str,
         event: threading.Event,
-        loop: asyncio.AbstractEventLoop,
+        loop_holder: list[asyncio.AbstractEventLoop | None],
     ) -> tuple[Any, int] | None:
         synth = getattr(backend, "synthesize_pcm")
         try:
@@ -640,210 +677,215 @@ class LocalTTS:
         except (TypeError, ValueError):
             accepts_loop = False
         if accepts_loop:
-            return synth(text, event, loop=loop)
+            if loop_holder[0] is None:
+                loop_holder[0] = asyncio.new_event_loop()
+            return synth(text, event, loop=loop_holder[0])
         return synth(text, event)
 
     def _run_stream_blocking(self, stream: SpeechStream) -> None:
         import numpy as np
 
         event = stream._event
-        with self._play_lock:
-            first_chunk = self._poll_text_chunk(stream._text_queue, event)
-            if first_chunk is None or event.is_set():
-                return
+        self._register_wake_queue(event, stream._text_queue, None)
+        try:
+            with self._play_lock:
+                first_chunk = self._poll_text_chunk(stream._text_queue, event)
+                if first_chunk is None or event.is_set():
+                    return
 
-            first_resolved = self._next_backend(0)
-            if first_resolved is None:
-                return
-            idx, backend = first_resolved
+                first_resolved = self._next_backend(0)
+                if first_resolved is None:
+                    return
+                idx, backend = first_resolved
 
-            has_stream_pcm = callable(getattr(backend, "stream_pcm", None))
-            has_synth_pcm = callable(getattr(backend, "synthesize_pcm", None))
-            if has_stream_pcm or has_synth_pcm:
-                pcm_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=16)
+                has_stream_pcm = callable(getattr(backend, "stream_pcm", None))
+                has_synth_pcm = callable(getattr(backend, "synthesize_pcm", None))
+                if has_stream_pcm or has_synth_pcm:
+                    pcm_queue: queue.Queue[tuple[Any, ...]] = queue.Queue(maxsize=16)
+                    self._register_wake_queue(event, pcm_queue, ("done",))
 
-                def _put_pcm(item: tuple[Any, ...], *, ignore_event: bool = False) -> bool:
-                    while ignore_event or not event.is_set():
-                        try:
-                            pcm_queue.put(item, timeout=0.05)
+                    def _put_pcm(item: tuple[Any, ...], *, ignore_event: bool = False) -> bool:
+                        if ignore_event:
+                            self._push_wake_sentinel(pcm_queue, item)
                             return True
-                        except queue.Full:
-                            if ignore_event and event.is_set():
-                                return False
-                            continue
-                    return False
-
-                def _producer() -> None:
-                    loop = asyncio.new_event_loop()
-                    cur_idx, cur_backend = idx, backend
-                    pending_text: str | None = first_chunk
-                    try:
                         while not event.is_set():
-                            if pending_text is not None:
-                                chunk_text = pending_text
-                                pending_text = None
-                            else:
-                                nxt_chunk = self._poll_text_chunk(stream._text_queue, event)
-                                if nxt_chunk is None or event.is_set():
-                                    break
-                                chunk_text = nxt_chunk
+                            try:
+                                pcm_queue.put(item, timeout=0.05)
+                                return True
+                            except queue.Full:
+                                continue
+                        return False
 
+                    def _producer() -> None:
+                        loop_holder: list[asyncio.AbstractEventLoop | None] = [None]
+                        cur_idx, cur_backend = idx, backend
+                        pending_text: str | None = first_chunk
+                        try:
                             while not event.is_set():
-                                if callable(getattr(cur_backend, "stream_pcm", None)):
-                                    yielded_any = False
-                                    try:
-                                        for sub_samples, rate in cur_backend.stream_pcm(chunk_text, event):
-                                            if event.is_set():
-                                                break
-                                            arr = _to_float32_mono(sub_samples)
-                                            if arr.size == 0:
-                                                continue
-                                            is_first = not yielded_any
-                                            yielded_any = True
-                                            _put_pcm(("pcm_sub", arr, int(rate), chunk_text, is_first))
+                                if pending_text is not None:
+                                    chunk_text = pending_text
+                                    pending_text = None
+                                else:
+                                    nxt_chunk = self._poll_text_chunk(stream._text_queue, event)
+                                    if nxt_chunk is None or event.is_set():
                                         break
-                                    except Exception:
-                                        if yielded_any:
-                                            log.exception(
-                                                "TTS backend %s failed mid-sentence; continuing to next backend",
-                                                cur_backend.name,
-                                            )
-                                            nxt_backend = self._next_backend(cur_idx + 1)
-                                            if nxt_backend is not None:
-                                                cur_idx, cur_backend = nxt_backend
+                                    chunk_text = nxt_chunk
+
+                                while not event.is_set():
+                                    if callable(getattr(cur_backend, "stream_pcm", None)):
+                                        yielded_any = False
+                                        try:
+                                            for sub_samples, rate in cur_backend.stream_pcm(chunk_text, event):
+                                                if event.is_set():
+                                                    break
+                                                arr = _to_float32_mono(sub_samples)
+                                                if arr.size == 0:
+                                                    continue
+                                                is_first = not yielded_any
+                                                yielded_any = True
+                                                _put_pcm(("pcm_sub", arr, int(rate), chunk_text, is_first))
                                             break
-                                        log.exception("TTS backend %s failed during stream; trying next", cur_backend.name)
-                                        nxt_backend = self._next_backend(cur_idx + 1)
-                                        if nxt_backend is None:
-                                            return
-                                        cur_idx, cur_backend = nxt_backend
-                                elif callable(getattr(cur_backend, "synthesize_pcm", None)):
-                                    try:
-                                        res = self._synthesize_with_backend(cur_backend, chunk_text, event, loop)
-                                        if res is not None and not event.is_set():
-                                            samples, rate = res
-                                            trimmed = _trim_pcm_silence(samples, int(rate))
-                                            if len(trimmed) > 0:
-                                                _put_pcm(("pcm", trimmed, int(rate), chunk_text))
-                                        elif res is None and not event.is_set() and getattr(cur_backend, "_worker_failed", False):
+                                        except Exception:
+                                            if yielded_any:
+                                                log.exception(
+                                                    "TTS backend %s failed mid-sentence; continuing to next backend",
+                                                    cur_backend.name,
+                                                )
+                                                nxt_backend = self._next_backend(cur_idx + 1)
+                                                if nxt_backend is not None:
+                                                    cur_idx, cur_backend = nxt_backend
+                                                break
+                                            log.exception("TTS backend %s failed during stream; trying next", cur_backend.name)
                                             nxt_backend = self._next_backend(cur_idx + 1)
                                             if nxt_backend is None:
                                                 return
                                             cur_idx, cur_backend = nxt_backend
-                                            continue
+                                    elif callable(getattr(cur_backend, "synthesize_pcm", None)):
+                                        try:
+                                            res = self._synthesize_with_backend(cur_backend, chunk_text, event, loop_holder)
+                                            if res is not None and not event.is_set():
+                                                samples, rate = res
+                                                if getattr(cur_backend, "_trims_silence", False):
+                                                    trimmed = _to_float32_mono(samples)
+                                                else:
+                                                    trimmed = _trim_pcm_silence(samples, int(rate))
+                                                if len(trimmed) > 0:
+                                                    _put_pcm(("pcm", trimmed, int(rate), chunk_text))
+                                            elif res is None and not event.is_set() and getattr(cur_backend, "_worker_failed", False):
+                                                nxt_backend = self._next_backend(cur_idx + 1)
+                                                if nxt_backend is None:
+                                                    return
+                                                cur_idx, cur_backend = nxt_backend
+                                                continue
+                                            break
+                                        except Exception:
+                                            log.exception("TTS backend %s failed during stream; trying next", cur_backend.name)
+                                            nxt_backend = self._next_backend(cur_idx + 1)
+                                            if nxt_backend is None:
+                                                return
+                                            cur_idx, cur_backend = nxt_backend
+                                    else:
+                                        _put_pcm(("direct", cur_idx, cur_backend, chunk_text))
                                         break
-                                    except Exception:
-                                        log.exception("TTS backend %s failed during stream; trying next", cur_backend.name)
-                                        nxt_backend = self._next_backend(cur_idx + 1)
-                                        if nxt_backend is None:
-                                            return
-                                        cur_idx, cur_backend = nxt_backend
-                                else:
-                                    _put_pcm(("direct", cur_idx, cur_backend, chunk_text))
-                                    break
-                    finally:
-                        try:
-                            loop.close()
                         finally:
-                            _put_pcm(("done",), ignore_event=True)
-
-                prod = threading.Thread(target=_producer, name="ima-tts-stream-pre", daemon=True)
-                prod.start()
-
-                pending_item: tuple[Any, ...] | None = None
-                try:
-                    while not event.is_set():
-                        if pending_item is not None:
-                            item = pending_item
-                            pending_item = None
-                        else:
                             try:
-                                item = pcm_queue.get(timeout=0.05)
-                            except queue.Empty:
-                                if not prod.is_alive() and pcm_queue.empty():
-                                    break
-                                continue
+                                if loop_holder[0] is not None:
+                                    loop_holder[0].close()
+                            finally:
+                                _put_pcm(("done",), ignore_event=True)
 
-                        kind = item[0]
-                        if kind == "done":
-                            break
-                        if kind == "direct":
-                            d_idx, d_backend, d_text = int(item[1]), item[2], str(item[3])
-                            while not event.is_set():
-                                try:
-                                    if stream._on_first_audio is not None:
-                                        stream._on_first_audio()
-                                    d_backend.speak(d_text, event)
-                                    break
-                                except Exception:
-                                    log.exception("TTS backend %s failed; trying next", d_backend.name)
-                                    nxt = self._next_backend(d_idx + 1)
-                                    if nxt is None:
-                                        break
-                                    d_idx, d_backend = nxt
-                            continue
+                    prod = threading.Thread(target=_producer, name="ima-tts-stream-pre", daemon=True)
+                    prod.start()
 
-                        if kind in ("pcm", "pcm_sub"):
-                            target_rate = int(item[2])
-                            first_pcm = item[1]
-                            first_text = str(item[3])
+                    pending_item: tuple[Any, ...] | None = None
+                    try:
+                        while not event.is_set():
+                            if pending_item is not None:
+                                item = pending_item
+                                pending_item = None
+                            else:
+                                item = pcm_queue.get()
 
-                            def _iter_same_rate():
-                                nonlocal pending_item
-                                yield first_pcm
-                                last_text = first_text
+                            kind = item[0]
+                            if kind == "done" or event.is_set():
+                                break
+                            if kind == "direct":
+                                d_idx, d_backend, d_text = int(item[1]), item[2], str(item[3])
                                 while not event.is_set():
                                     try:
-                                        nxt_item = pcm_queue.get(timeout=0.05)
-                                    except queue.Empty:
-                                        if not prod.is_alive() and pcm_queue.empty():
-                                            break
-                                        continue
-                                    nxt_kind = nxt_item[0]
-                                    if nxt_kind not in ("pcm", "pcm_sub") or int(nxt_item[2]) != target_rate:
-                                        pending_item = nxt_item
+                                        if stream._on_first_audio is not None:
+                                            stream._on_first_audio()
+                                        d_backend.speak(d_text, event)
                                         break
-                                    needs_gap = nxt_kind == "pcm" or (nxt_kind == "pcm_sub" and bool(nxt_item[4]))
-                                    if needs_gap:
-                                        gap_s = _inter_chunk_gap_seconds(last_text)
-                                        yield np.zeros(max(1, int(round(target_rate * gap_s))), dtype=np.float32)
-                                        last_text = str(nxt_item[3])
-                                    yield nxt_item[1]
+                                    except Exception:
+                                        log.exception("TTS backend %s failed; trying next", d_backend.name)
+                                        nxt = self._next_backend(d_idx + 1)
+                                        if nxt is None:
+                                            break
+                                        d_idx, d_backend = nxt
+                                continue
 
-                            try:
-                                if stream._on_first_audio is not None:
-                                    _stream_pcm_chunks(
-                                        _iter_same_rate(),
-                                        target_rate,
-                                        event,
-                                        on_first_audio=stream._on_first_audio,
-                                    )
-                                else:
-                                    _stream_pcm_chunks(_iter_same_rate(), target_rate, event)
-                            except Exception as exc:
-                                log.warning("Audio output playback error: %s", exc)
+                            if kind in ("pcm", "pcm_sub"):
+                                target_rate = int(item[2])
+                                first_pcm = item[1]
+                                first_text = str(item[3])
+
+                                def _iter_same_rate():
+                                    nonlocal pending_item
+                                    yield first_pcm
+                                    last_text = first_text
+                                    while not event.is_set():
+                                        nxt_item = pcm_queue.get()
+                                        if event.is_set():
+                                            break
+                                        nxt_kind = nxt_item[0]
+                                        if nxt_kind not in ("pcm", "pcm_sub") or int(nxt_item[2]) != target_rate:
+                                            pending_item = nxt_item
+                                            break
+                                        needs_gap = nxt_kind == "pcm" or (nxt_kind == "pcm_sub" and bool(nxt_item[4]))
+                                        if needs_gap:
+                                            gap_s = _inter_chunk_gap_seconds(last_text)
+                                            yield np.zeros(max(1, int(round(target_rate * gap_s))), dtype=np.float32)
+                                            last_text = str(nxt_item[3])
+                                        yield nxt_item[1]
+
+                                try:
+                                    if stream._on_first_audio is not None:
+                                        _stream_pcm_chunks(
+                                            _iter_same_rate(),
+                                            target_rate,
+                                            event,
+                                            on_first_audio=stream._on_first_audio,
+                                        )
+                                    else:
+                                        _stream_pcm_chunks(_iter_same_rate(), target_rate, event)
+                                except Exception as exc:
+                                    log.warning("Audio output playback error: %s", exc)
+                                    return
+                    finally:
+                        self._unregister_wake_queue(pcm_queue)
+                        prod.join(timeout=1.0)
+                    return
+
+                # Fallback for non-PCM backends (Piper, SAPI, test fakes)
+                cur_idx, cur_backend = idx, backend
+                chunk_text: str | None = first_chunk
+                while chunk_text is not None and not event.is_set():
+                    while not event.is_set():
+                        try:
+                            if stream._on_first_audio is not None:
+                                stream._on_first_audio()
+                            cur_backend.speak(chunk_text, event)
+                            break
+                        except Exception:
+                            log.exception("TTS backend %s failed; trying next", cur_backend.name)
+                            nxt = self._next_backend(cur_idx + 1)
+                            if nxt is None:
                                 return
-                finally:
-                    prod.join(timeout=1.0)
-                return
-
-            # Fallback for non-PCM backends (Piper, SAPI, test fakes)
-            cur_idx, cur_backend = idx, backend
-            chunk_text: str | None = first_chunk
-            while chunk_text is not None and not event.is_set():
-                while not event.is_set():
-                    try:
-                        if stream._on_first_audio is not None:
-                            stream._on_first_audio()
-                        cur_backend.speak(chunk_text, event)
-                        break
-                    except Exception:
-                        log.exception("TTS backend %s failed; trying next", cur_backend.name)
-                        nxt = self._next_backend(cur_idx + 1)
-                        if nxt is None:
-                            return
-                        cur_idx, cur_backend = nxt
-                chunk_text = self._poll_text_chunk(stream._text_queue, event)
+                            cur_idx, cur_backend = nxt
+                    chunk_text = self._poll_text_chunk(stream._text_queue, event)
+        finally:
+            self._unregister_wake_queue(stream._text_queue)
 
     def _speak_blocking(
         self,

@@ -18,7 +18,55 @@ from ima.rust_bridge import rust_module
 MAX_UI_ELEMENTS = 100
 MAX_PROMPT_ELEMENTS = 80
 MAX_ELEMENT_NAME_LEN = 80
+MAX_ELEMENT_VALUE_LEN = 35
+OCR_MERGE_MIN_UIA_CONTROLS = 8
 DEFAULT_EXTRACT_TIMEOUT_MS = 250.0
+_EDITABLE_ROLE_NAMES = frozenset({"Edit", "ComboBox"})
+_PROMPT_HINT_STOPWORDS = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "then",
+        "click",
+        "press",
+        "open",
+        "type",
+        "button",
+        "field",
+    }
+)
+_SENSITIVE_FIELD_KEYWORDS = (
+    "password",
+    "passwd",
+    "passcode",
+    "passphrase",
+    "secret",
+    "api key",
+    "apikey",
+    "api_key",
+    "access token",
+    "auth token",
+    "private key",
+    "credit card",
+    "card number",
+    "cvv",
+    "cvc",
+    "security code",
+    "ssn",
+    "social security",
+    "one-time",
+    "otp",
+    "2fa",
+    "pin code",
+    "enter pin",
+)
+_SENSITIVE_FIELD_TOKENS = frozenset({"pin", "pwd", "token", "totp"})
 _NUDGE_COOLDOWN_S = 60.0
 _NUDGE_RETRY_S = 5.0
 _CHROMIUM_PROCESS_STEMS = frozenset(
@@ -131,6 +179,8 @@ _VT_EL_FIND_ALL = 6
 _VT_EL_GET_CURRENT_PATTERN = 16
 _VT_EL_CURRENT_CONTROL_TYPE = 21
 _VT_EL_CURRENT_NAME = 23
+_VT_EL_CURRENT_HAS_KEYBOARD_FOCUS = 26
+_VT_EL_CURRENT_IS_ENABLED = 28
 _VT_EL_CURRENT_IS_PASSWORD = 35
 _VT_EL_CURRENT_IS_OFFSCREEN = 38
 _VT_EL_CURRENT_BOUNDING_RECT = 43
@@ -168,6 +218,126 @@ def sanitize_element_name(text: str | None) -> str:
     return collapsed
 
 
+def _is_sensitive_field_name(name: str | None) -> bool:
+    low = (name or "").lower()
+    if any(k in low for k in _SENSITIVE_FIELD_KEYWORDS):
+        return True
+    tok = []
+    for ch in low:
+        if ch.isalnum():
+            tok.append(ch)
+        else:
+            if tok and "".join(tok) in _SENSITIVE_FIELD_TOKENS:
+                return True
+            tok.clear()
+    return bool(tok and "".join(tok) in _SENSITIVE_FIELD_TOKENS)
+
+
+def _looks_like_secret_value(val: str) -> bool:
+    trimmed = val.strip()
+    if not trimmed:
+        return False
+    low = trimmed.lower()
+    if low.startswith(
+        (
+            "sk-",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "github_pat_",
+            "aiza",
+            "xoxb-",
+            "xoxp-",
+            "bearer ",
+            "basic ",
+            "eyj",
+        )
+    ) or "-----begin " in low:
+        return True
+    if len(trimmed) >= 3 and all(ch in ("•", "*", "●") for ch in trimmed):
+        return True
+    digits = sum(1 for ch in trimmed if ch.isdigit())
+    if 13 <= digits <= 19 and all(ch.isdigit() or ch in (" ", "-") for ch in trimmed):
+        return True
+    if (
+        len(trimmed) >= 32
+        and not any(ch.isspace() for ch in trimmed)
+        and any(ch.isalpha() for ch in trimmed)
+        and any(ch.isdigit() for ch in trimmed)
+        and not low.startswith(("http://", "https://"))
+    ):
+        return True
+    return False
+
+
+def redact_element_value(
+    value: str | None,
+    control_name: str = "",
+    *,
+    is_password: bool = False,
+    max_chars: int = MAX_ELEMENT_VALUE_LEN,
+) -> str:
+    """Sanitize, redact secrets, and cap an editable field's value (fail-closed on passwords)."""
+    if is_password or not value or max_chars <= 0 or _is_sensitive_field_name(control_name):
+        return ""
+    norm = unicodedata.normalize("NFKC", str(value))
+    cleaned = "".join(
+        " " if ch in ("\r", "\n", "\t") else ch
+        for ch in norm
+        if unicodedata.category(ch) not in ("Cf", "Cc", "Cs") or ch in ("\r", "\n", "\t")
+    )
+    collapsed = " ".join(cleaned.split())
+    if not collapsed:
+        return ""
+    if _looks_like_secret_value(collapsed):
+        return "[REDACTED]"
+    cap = min(int(max_chars), MAX_ELEMENT_VALUE_LEN)
+    if len(collapsed) > cap:
+        return collapsed[: max(0, cap - 1)].rstrip() + "…"
+    return collapsed
+
+
+def _compute_compact_rect(
+    rect: tuple[int, int, int, int],
+    window_rect: tuple[int, int, int, int] | None,
+) -> tuple[int, int, int, int] | None:
+    """Compute a 0..1000 window-relative (x, y, w, h) rect when window_rect is known, else physical rect."""
+    left, top, width, height = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+    if width <= 0 or height <= 0:
+        return None
+    if window_rect is None:
+        return (left, top, width, height)
+    wx, wy, ww, wh = (
+        int(window_rect[0]),
+        int(window_rect[1]),
+        int(window_rect[2]),
+        int(window_rect[3]),
+    )
+    if ww <= 0 or wh <= 0:
+        return (left, top, width, height)
+    nx = max(0, min(1000, round(((left - wx) * 1000) / ww)))
+    ny = max(0, min(1000, round(((top - wy) * 1000) / wh)))
+    nw = max(1, min(1000 - nx, round((width * 1000) / ww)))
+    nh = max(1, min(1000 - ny, round((height * 1000) / wh)))
+    return (int(nx), int(ny), int(nw), int(nh))
+
+
+def compute_relaxed_drift_px(
+    target_rect: tuple[int, int, int, int],
+    *,
+    max_drift_px: int | None = None,
+    window_rect: tuple[int, int, int, int] | None = None,
+) -> int:
+    """Return drift tolerance >= max(24px, 5% of window/element dimension)."""
+    ref_w = int(window_rect[2]) if (window_rect is not None and int(window_rect[2]) > 0) else int(target_rect[2])
+    ref_h = int(window_rect[3]) if (window_rect is not None and int(window_rect[3]) > 0) else int(target_rect[3])
+    pct_px = round(0.05 * max(ref_w, ref_h, 0))
+    relaxed = max(24, int(pct_px))
+    if max_drift_px is None:
+        return relaxed
+    return max(int(max_drift_px), relaxed)
+
+
 def _normalize_element_id(raw_id: str | int | None) -> str:
     if raw_id is None:
         return ""
@@ -197,6 +367,9 @@ class UIElement:
     focused: bool = False
     compact_rect: tuple[int, int, int, int] | None = None
     source: str = "uia"
+    is_enabled: bool = True
+    checked: bool | None = None
+    value: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,12 +384,141 @@ class UiaActionResult:
     rect: tuple[int, int, int, int] | None = None
 
 
+def _tokenize_prompt_hint(prompt_hint: str) -> tuple[str, tuple[str, ...]]:
+    norm = sanitize_element_name(prompt_hint).lower()
+    if not norm:
+        return ("", ())
+    tokens: list[str] = []
+    cur: list[str] = []
+    for ch in norm:
+        if ch.isalnum():
+            cur.append(ch)
+        else:
+            if cur:
+                w = "".join(cur)
+                if len(w) >= 2 and w not in _PROMPT_HINT_STOPWORDS:
+                    tokens.append(w)
+                cur.clear()
+    if cur:
+        w = "".join(cur)
+        if len(w) >= 2 and w not in _PROMPT_HINT_STOPWORDS:
+            tokens.append(w)
+    return (norm, tuple(dict.fromkeys(tokens)))
+
+
+def _element_norm_y(
+    el: UIElement,
+    *,
+    window_rect: tuple[int, int, int, int] | None,
+    y_min: int,
+    y_span: int,
+) -> int:
+    if window_rect is not None and window_rect[3] > 0:
+        return max(0, min(1000, round(((el.rect[1] - window_rect[1]) * 1000) / window_rect[3])))
+    if el.compact_rect is not None and 0 <= el.compact_rect[1] <= 1000 and el.compact_rect[3] <= 1000:
+        # Distinguish normalized 0..1000 compact_rect from raw physical rect when span is large.
+        if el.compact_rect != el.rect:
+            return int(el.compact_rect[1])
+    if y_span >= 300:
+        return max(0, min(1000, round(((el.rect[1] - y_min) * 1000) / y_span)))
+    return 500
+
+
+def _rank_elements_by_salience(
+    elements: tuple[UIElement, ...],
+    *,
+    limit: int,
+    prompt_hint: str = "",
+    window_rect: tuple[int, int, int, int] | None = None,
+) -> list[UIElement]:
+    """Rank elements so focused, prompt-matched, and main-viewport controls outrank top-chrome clutter."""
+    if not elements:
+        return []
+    hint_phrase, hint_tokens = _tokenize_prompt_hint(prompt_hint)
+    if len(elements) <= limit and not hint_phrase:
+        return list(elements)
+
+    ys = [el.rect[1] for el in elements]
+    y_min = min(ys)
+    y_span = max(ys) - y_min
+
+    norm_ys = [
+        _element_norm_y(el, window_rect=window_rect, y_min=y_min, y_span=y_span)
+        for el in elements
+    ]
+    tab_count = sum(1 for el in elements if el.role == "TabItem")
+    top_strip_count = sum(1 for ny in norm_ys if ny < 140)
+
+    scored: list[tuple[float, bool, int, UIElement]] = []
+    for idx, (el, ny) in enumerate(zip(elements, norm_ys)):
+        score = 0.0
+        high_priority = False
+
+        if el.focused:
+            score += 100.0
+            high_priority = True
+
+        name_low = sanitize_element_name(el.name).lower()
+        if hint_phrase and name_low:
+            if name_low == hint_phrase or name_low in hint_phrase:
+                score += 110.0
+                high_priority = True
+            elif hint_tokens:
+                hits = sum(1 for tok in hint_tokens if tok in name_low)
+                if hits:
+                    score += min(90.0, hits * 45.0)
+                    high_priority = True
+
+        in_top_chrome = ny < 140
+        in_bottom_strip = ny > 940
+        in_main_viewport = not in_top_chrome and not in_bottom_strip
+
+        if el.role in _EDITABLE_ROLE_NAMES:
+            score += 36.0 if in_main_viewport else 18.0
+        elif el.role in ("Button", "Hyperlink", "CheckBox", "RadioButton", "SplitButton", "OCR"):
+            score += 28.0 if in_main_viewport else 10.0
+        elif el.role in ("ListItem", "TreeItem", "MenuItem"):
+            score += 18.0 if in_main_viewport else 4.0
+        elif el.role == "TabItem":
+            score += 12.0 if tab_count <= 4 else -25.0
+
+        if in_top_chrome:
+            if el.role == "TabItem" and tab_count > 4:
+                score -= 20.0
+            elif top_strip_count > 8 and el.role in ("Button", "MenuItem", "SplitButton", "ToolBar"):
+                score -= 18.0
+        elif in_bottom_strip:
+            score -= 14.0
+
+        if el.is_static and not high_priority:
+            score -= 30.0
+        if not el.is_enabled and not high_priority:
+            score -= 12.0
+
+        # Preserve natural reading order on ties
+        score -= idx * 0.0001
+        scored.append((score, high_priority, idx, el))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    selected = scored[:limit]
+    # Keep high-priority (focused / prompt-matched) items first by salience, then viewport items in reading order.
+    selected.sort(key=lambda item: (0 if item[1] else 1, -item[0] if item[1] else float(item[2])))
+    return [item[3] for item in selected]
+
+
 class UIElementTable:
     """Indexed collection of numbered UI elements (#1..#N) extracted from a window."""
 
-    def __init__(self, elements: Iterable[UIElement] = (), *, source: str = "uia") -> None:
+    def __init__(
+        self,
+        elements: Iterable[UIElement] = (),
+        *,
+        source: str = "uia",
+        window_rect: tuple[int, int, int, int] | None = None,
+    ) -> None:
         self.elements: tuple[UIElement, ...] = tuple(elements)
         self.source: str = source
+        self.window_rect: tuple[int, int, int, int] | None = window_rect
         self._by_id: dict[str, UIElement] = {_normalize_element_id(el.id): el for el in self.elements}
 
     def __len__(self) -> int:
@@ -246,16 +548,68 @@ class UIElementTable:
                 return el
         return None
 
+    def resolve_element(
+        self,
+        element_id: str | int | None = None,
+        *,
+        expected_name: str = "",
+        expected_role: str = "",
+        prev_rect: tuple[int, int, int, int] | None = None,
+        window_rect: tuple[int, int, int, int] | None = None,
+    ) -> UIElement | None:
+        """Resolve an element by '#id', auto-rebinding by unique (role, normalized_name) within max(24px, 5%)."""
+        eff_win = window_rect if window_rect is not None else self.window_rect
+        drift_limit = (
+            compute_relaxed_drift_px(prev_rect, window_rect=eff_win)
+            if prev_rect is not None
+            else None
+        )
+        exp_name = sanitize_element_name(expected_name).lower()
+        exp_role = sanitize_element_name(expected_role).lower()
+
+        el = self.get(element_id) if element_id is not None else None
+        if el is not None:
+            role_ok = (not exp_role) or (sanitize_element_name(el.role).lower() == exp_role)
+            name_ok = (not exp_name) or (sanitize_element_name(el.name).lower() == exp_name)
+            drift_ok = drift_limit is None or prev_rect is None or _rect_drift(el.rect, prev_rect) <= drift_limit
+            if role_ok and name_ok and drift_ok:
+                return el
+
+        if not exp_name:
+            return None
+
+        matches = [
+            cand
+            for cand in self.elements
+            if sanitize_element_name(cand.name).lower() == exp_name
+            and ((not exp_role) or (sanitize_element_name(cand.role).lower() == exp_role))
+        ]
+        if len(matches) != 1:
+            return None
+        cand = matches[0]
+        if drift_limit is not None and prev_rect is not None:
+            if _rect_drift(cand.rect, prev_rect) > drift_limit:
+                return None
+        return cand
+
     def format_for_prompt(
         self,
         max_items: int = MAX_PROMPT_ELEMENTS,
         *,
-        include_state: bool = False,
+        include_state: bool = True,
+        prompt_hint: str = "",
+        include_coords: bool = False,
     ) -> str:
-        """Render a compact, sanitized '#id [Role] Name' table for the VLM prompt."""
+        """Render an ultra-compact salience-ranked '#id [Role] Name' table for the VLM prompt."""
         limit = max(1, int(max_items))
+        chosen = _rank_elements_by_salience(
+            self.elements,
+            limit=limit,
+            prompt_hint=prompt_hint,
+            window_rect=self.window_rect,
+        )
         lines: list[str] = []
-        for el in self.elements[:limit]:
+        for el in chosen:
             safe_name = sanitize_element_name(el.name)
             safe_role = sanitize_element_name(el.role) or "Control"
             if not safe_name:
@@ -263,14 +617,137 @@ class UIElementTable:
             line = f"{el.id} [{safe_role}] {safe_name}"
             if include_state:
                 if el.focused:
-                    line += " [focused]"
+                    line += " *"
+                if el.checked is True:
+                    line += " [x]"
+                if not el.is_enabled:
+                    line += " [dis]"
                 if el.is_static:
-                    line += " [text]"
-                if el.compact_rect is not None:
+                    line += " [txt]"
+                if safe_role in _EDITABLE_ROLE_NAMES and el.value:
+                    safe_val = redact_element_value(el.value, safe_name, max_chars=MAX_ELEMENT_VALUE_LEN)
+                    if safe_val:
+                        escaped = safe_val.replace('"', "'")
+                        line += f' val="{escaped}"'
+                if include_coords and el.compact_rect is not None:
                     cr = el.compact_rect
-                    line += f" @({int(cr[0])},{int(cr[1])},{int(cr[2])},{int(cr[3])})"
+                    cx = int(cr[0]) + int(cr[2]) // 2
+                    cy = int(cr[1]) + int(cr[3]) // 2
+                    line += f" @({cx},{cy})"
             lines.append(line)
         return "\n".join(lines)
+
+
+def resolve_element(
+    table: UIElementTable | None,
+    element_id: str | int | None = None,
+    *,
+    expected_name: str = "",
+    expected_role: str = "",
+    prev_rect: tuple[int, int, int, int] | None = None,
+    window_rect: tuple[int, int, int, int] | None = None,
+) -> UIElement | None:
+    """Module-level convenience wrapper around ``UIElementTable.resolve_element``."""
+    if table is None:
+        return None
+    return table.resolve_element(
+        element_id,
+        expected_name=expected_name,
+        expected_role=expected_role,
+        prev_rect=prev_rect,
+        window_rect=window_rect,
+    )
+
+
+def merge_ocr_spans(
+    table: UIElementTable,
+    spans: Iterable[object] | None,
+    *,
+    min_uia_controls: int = OCR_MERGE_MIN_UIA_CONTROLS,
+    window_rect: tuple[int, int, int, int] | None = None,
+    max_elements: int = MAX_UI_ELEMENTS,
+) -> UIElementTable:
+    """Merge local OCR spans as clickable '#N [OCR]' controls when UIA yields fewer than ``min_uia_controls``."""
+    if not spans or len(table) >= max(1, int(min_uia_controls)):
+        return table
+
+    eff_win = window_rect if window_rect is not None else table.window_rect
+    cap = max(len(table), int(max_elements))
+    merged: list[UIElement] = list(table.elements)
+    seen: set[tuple[str, int, int]] = {
+        (sanitize_element_name(el.name).lower(), round(el.rect[0] / 4), round(el.rect[1] / 4))
+        for el in merged
+    }
+    added = 0
+
+    for span in spans:
+        if len(merged) >= cap:
+            break
+        raw_text = ""
+        left = top = width = height = 0
+        if isinstance(span, dict):
+            raw_text = str(span.get("text") or span.get("name") or "")
+            if "rect" in span and span.get("rect") is not None:
+                r = span["rect"]
+                if not isinstance(r, (list, tuple)) or len(r) != 4:
+                    continue
+                left, top, width, height = (int(r[0]), int(r[1]), int(r[2]), int(r[3]))
+            elif all(k in span for k in ("left", "top", "right", "bottom")):
+                left, top = int(span["left"]), int(span["top"])
+                width = int(span["right"]) - left
+                height = int(span["bottom"]) - top
+            else:
+                continue
+        elif isinstance(span, (list, tuple)):
+            if len(span) == 2 and isinstance(span[1], (list, tuple)) and len(span[1]) == 4:
+                raw_text = str(span[0] or "")
+                left, top, width, height = (int(span[1][0]), int(span[1][1]), int(span[1][2]), int(span[1][3]))
+            elif len(span) >= 5:
+                raw_text = str(span[0] or "")
+                left, top = int(span[1]), int(span[2])
+                width = int(span[3]) - left
+                height = int(span[4]) - top
+            else:
+                continue
+        else:
+            continue
+
+        clean_text = sanitize_element_name(raw_text)
+        if not clean_text or width <= 0 or height <= 0:
+            continue
+        rect = (left, top, width, height)
+        if eff_win is not None and not _rects_overlap(rect, eff_win):
+            continue
+        dedup_key = (clean_text.lower(), round(left / 4), round(top / 4))
+        if dedup_key in seen:
+            continue
+        # Skip OCR span that overlaps an existing UIA element with matching label.
+        if any(
+            sanitize_element_name(existing.name).lower() == clean_text.lower()
+            and _rects_overlap(rect, existing.rect)
+            for existing in table.elements
+        ):
+            continue
+        seen.add(dedup_key)
+        idx = len(merged) + 1
+        merged.append(
+            UIElement(
+                id=f"#{idx}",
+                role="OCR",
+                name=clean_text,
+                rect=rect,
+                is_static=False,
+                focused=False,
+                compact_rect=_compute_compact_rect(rect, eff_win),
+                source="ocr",
+            )
+        )
+        added += 1
+
+    if added == 0:
+        return table
+    new_source = f"{table.source}+ocr" if table.source else "ocr"
+    return UIElementTable(merged, source=new_source, window_rect=eff_win)
 
 
 def build_element_table(
@@ -284,7 +761,16 @@ def build_element_table(
     elements: list[UIElement] = []
     cap = max(1, int(max_elements))
 
-    for role, name, rect in raw_items:
+    for item in raw_items:
+        role = item[0]
+        name = item[1]
+        rect = item[2]
+        is_static = bool(item[3]) if len(item) > 3 else False
+        focused = bool(item[4]) if len(item) > 4 else False
+        is_enabled = bool(item[5]) if len(item) > 5 else True
+        checked = item[6] if len(item) > 6 else None
+        raw_val = str(item[7] or "") if len(item) > 7 else ""
+
         clean_name = sanitize_element_name(name)
         if not clean_name:
             continue
@@ -292,25 +778,37 @@ def build_element_table(
         left, top, width, height = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
         if width <= 0 or height <= 0:
             continue
-        if window_rect is not None and not _rects_overlap((left, top, width, height), window_rect):
+        phys_rect = (left, top, width, height)
+        if window_rect is not None and not _rects_overlap(phys_rect, window_rect):
             continue
         dedup_key = (clean_name.lower(), round(left / 4), round(top / 4))
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
         idx = len(elements) + 1
+        clean_val = (
+            redact_element_value(raw_val, clean_name, max_chars=MAX_ELEMENT_VALUE_LEN)
+            if clean_role in _EDITABLE_ROLE_NAMES and raw_val
+            else ""
+        )
         elements.append(
             UIElement(
                 id=f"#{idx}",
                 role=clean_role,
                 name=clean_name,
-                rect=(left, top, width, height),
+                rect=phys_rect,
+                is_static=is_static,
+                focused=focused,
+                compact_rect=_compute_compact_rect(phys_rect, window_rect),
+                is_enabled=is_enabled,
+                checked=checked if isinstance(checked, bool) else None,
+                value=clean_val,
             )
         )
         if len(elements) >= cap:
             break
 
-    return UIElementTable(elements)
+    return UIElementTable(elements, window_rect=window_rect)
 
 
 def _sanitized_table_entries(table: UIElementTable) -> list[tuple[str, str, str]]:
@@ -607,6 +1105,23 @@ def _uia_get_pattern(element: ctypes.c_void_p, pattern_id: int, iid_str: str) ->
         _release_com(unk)
 
 
+def _best_effort_window_rect(hwnd: int) -> tuple[int, int, int, int] | None:
+    if sys.platform != "win32" or not hwnd or int(hwnd) <= 0:
+        return None
+    try:
+        import ctypes.wintypes as wt
+
+        rc = wt.RECT()
+        if ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(int(hwnd)), ctypes.byref(rc)):
+            w = int(rc.right) - int(rc.left)
+            h = int(rc.bottom) - int(rc.top)
+            if w > 0 and h > 0:
+                return (int(rc.left), int(rc.top), w, h)
+    except Exception:
+        pass
+    return None
+
+
 def _locate_verified_element(
     uia: ctypes.c_void_p,
     oleaut32,
@@ -615,16 +1130,20 @@ def _locate_verified_element(
     hwnd: int = 0,
     expected_name: str = "",
     expected_role: str = "",
-    max_drift_px: int = 4,
+    max_drift_px: int | None = None,
+    window_rect: tuple[int, int, int, int] | None = None,
     deadline: float,
 ) -> tuple[ctypes.c_void_p | None, UiaActionResult | None, tuple[int, int, int, int] | None]:
-    """Re-locate and verify a UIA element right before acting. Caller owns returned pointer."""
+    """Re-locate and verify a UIA element right before acting, with unique (role, name) auto-rebind."""
     import ctypes.wintypes as wt
 
     left, top, width, height = (int(target_rect[0]), int(target_rect[1]), int(target_rect[2]), int(target_rect[3]))
     if width <= 0 or height <= 0:
         return (None, UiaActionResult(ok=False, error="invalid_target_rect"), None)
     norm_target = (left, top, width, height)
+    eff_win = window_rect if window_rect is not None else _best_effort_window_rect(hwnd)
+    relaxed_drift = compute_relaxed_drift_px(norm_target, max_drift_px=max_drift_px, window_rect=eff_win)
+    point_drift = relaxed_drift if max_drift_px is None else max(0, int(max_drift_px))
     cx = left + width // 2
     cy = top + height // 2
 
@@ -649,11 +1168,11 @@ def _locate_verified_element(
             target_rect=norm_target,
             expected_name=expected_name,
             expected_role=expected_role,
-            max_drift_px=max_drift_px,
+            max_drift_px=point_drift,
         )
         if blocked_pw:
             _release_com(pt_el)
-            stale_pw = rect is None or _rect_drift(rect, norm_target) > max(0, int(max_drift_px))
+            stale_pw = rect is None or _rect_drift(rect, norm_target) > relaxed_drift
             return (
                 None,
                 UiaActionResult(ok=False, error="blocked_password", stale=stale_pw, blocked_password=True, rect=rect),
@@ -672,6 +1191,9 @@ def _locate_verified_element(
         best_el: ctypes.c_void_p | None = None
         best_rect: tuple[int, int, int, int] | None = None
         best_drift = 1_000_000
+        exp_name_norm = sanitize_element_name(expected_name).lower()
+        exp_role_norm = sanitize_element_name(expected_role).lower()
+        rebind_matches: list[tuple[ctypes.c_void_p, tuple[int, int, int, int] | None, int]] = []
         try:
             elem_from_hwnd = ctypes.WINFUNCTYPE(
                 ctypes.c_long, ctypes.c_void_p, wt.HWND, ctypes.POINTER(ctypes.c_void_p)
@@ -716,11 +1238,14 @@ def _locate_verified_element(
                                     target_rect=norm_target,
                                     expected_name=expected_name,
                                     expected_role=expected_role,
-                                    max_drift_px=max_drift_px,
+                                    max_drift_px=point_drift,
                                 )
-                                if blocked_pw and drift <= max(0, int(max_drift_px)):
+                                if blocked_pw and drift <= relaxed_drift:
                                     _release_com(item)
                                     _release_com(best_el)
+                                    for r_el, _r_rc, _r_d in rebind_matches:
+                                        _release_com(r_el)
+                                    rebind_matches.clear()
                                     return (
                                         None,
                                         UiaActionResult(
@@ -738,10 +1263,30 @@ def _locate_verified_element(
                                     best_drift = drift
                                     if best_drift == 0:
                                         break
+                                    continue
+                                # Track unique (role, normalized_name) auto-rebind candidates within relaxed drift.
+                                if (
+                                    exp_name_norm
+                                    and not is_pw
+                                    and rect is not None
+                                    and rect[2] > 0
+                                    and rect[3] > 0
+                                    and drift <= relaxed_drift
+                                    and sanitize_element_name(name).lower() == exp_name_norm
+                                    and (not exp_role_norm or sanitize_element_name(role).lower() == exp_role_norm)
+                                ):
+                                    rebind_matches.append((item, rect, drift))
                                 else:
                                     _release_com(item)
             if best_el is not None:
+                for r_el, _r_rc, _r_d in rebind_matches:
+                    _release_com(r_el)
                 return (best_el, None, best_rect)
+            if len(rebind_matches) == 1:
+                chosen_el, chosen_rect, _chosen_drift = rebind_matches[0]
+                return (chosen_el, None, chosen_rect)
+            for r_el, _r_rc, _r_d in rebind_matches:
+                _release_com(r_el)
         finally:
             _release_com(arr)
             _release_com(cond)
@@ -824,7 +1369,8 @@ def uia_press_element(
     hwnd: int = 0,
     expected_name: str = "",
     expected_role: str = "",
-    max_drift_px: int = 4,
+    max_drift_px: int | None = None,
+    window_rect: tuple[int, int, int, int] | None = None,
     timeout_ms: float = DEFAULT_EXTRACT_TIMEOUT_MS,
 ) -> UiaActionResult:
     """Re-locate and activate a UI control in the background via UIA control patterns."""
@@ -850,6 +1396,7 @@ def uia_press_element(
                     expected_name=expected_name,
                     expected_role=expected_role,
                     max_drift_px=max_drift_px,
+                    window_rect=window_rect,
                     deadline=deadline,
                 )
                 if err_res is not None:
@@ -875,7 +1422,8 @@ def uia_set_value(
     hwnd: int = 0,
     expected_name: str = "",
     expected_role: str = "",
-    max_drift_px: int = 4,
+    max_drift_px: int | None = None,
+    window_rect: tuple[int, int, int, int] | None = None,
     timeout_ms: float = DEFAULT_EXTRACT_TIMEOUT_MS,
 ) -> UiaActionResult:
     """Re-locate a non-password UI control and set its text via UIA ValuePattern."""
@@ -904,6 +1452,7 @@ def uia_set_value(
                     expected_name=expected_name,
                     expected_role=expected_role,
                     max_drift_px=max_drift_px,
+                    window_rect=window_rect,
                     deadline=deadline,
                 )
                 if err_res is not None:
@@ -1125,6 +1674,12 @@ def _extract_uia_elements(
                 ivt = _vtable(item)
                 get_ct = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(ivt[21])
                 get_name = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(ivt[23])
+                get_focus = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(
+                    ivt[_VT_EL_CURRENT_HAS_KEYBOARD_FOCUS]
+                )
+                get_enabled = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(
+                    ivt[_VT_EL_CURRENT_IS_ENABLED]
+                )
                 get_pw = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(ivt[35])
                 get_off = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int))(ivt[38])
                 get_rect = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wt.RECT))(ivt[43])
@@ -1167,7 +1722,20 @@ def _extract_uia_elements(
                 w = int(rc.right) - int(rc.left)
                 h = int(rc.bottom) - int(rc.top)
                 if w > 0 and h > 0:
-                    out.append((_UIA_ROLE_NAMES.get(ct_val, "Control"), name, (int(rc.left), int(rc.top), w, h)))
+                    foc = ctypes.c_int()
+                    focused = get_focus(item, ctypes.byref(foc)) == 0 and foc.value != 0
+                    ena = ctypes.c_int(1)
+                    is_enabled = not (get_enabled(item, ctypes.byref(ena)) == 0 and ena.value == 0)
+                    out.append(
+                        (
+                            _UIA_ROLE_NAMES.get(ct_val, "Control"),
+                            name,
+                            (int(rc.left), int(rc.top), w, h),
+                            is_static_text,
+                            focused,
+                            is_enabled,
+                        )
+                    )
             finally:
                 _release_com(item)
     finally:
@@ -1177,7 +1745,9 @@ def _extract_uia_elements(
         _release_com(uia)
 
 
-def _row_snapshot_fields(row: object) -> tuple[str, str, int, int, int, int, bool, bool, str] | None:
+def _row_snapshot_fields(
+    row: object,
+) -> tuple[str, str, int, int, int, int, bool, bool, str, bool, bool | None, str] | None:
     if isinstance(row, dict):
         role = row.get("role", "")
         name = row.get("name", "")
@@ -1195,6 +1765,10 @@ def _row_snapshot_fields(row: object) -> tuple[str, str, int, int, int, int, boo
         is_static = bool(row.get("is_static", False))
         focused = bool(row.get("focused", False))
         source = str(row.get("source") or "rust_uia")
+        is_enabled = bool(row.get("is_enabled", True))
+        raw_checked = row.get("checked", None)
+        checked = bool(raw_checked) if isinstance(raw_checked, bool) else None
+        value = str(row.get("value") or "")
     elif isinstance(row, (list, tuple)):
         if len(row) < 6:
             return None
@@ -1202,6 +1776,10 @@ def _row_snapshot_fields(row: object) -> tuple[str, str, int, int, int, int, boo
         is_static = bool(row[6]) if len(row) > 6 else False
         focused = bool(row[7]) if len(row) > 7 else False
         source = str(row[8]) if len(row) > 8 and row[8] else "rust_uia"
+        is_enabled = bool(row[9]) if len(row) > 9 else True
+        raw_checked = row[10] if len(row) > 10 else None
+        checked = bool(raw_checked) if isinstance(raw_checked, bool) else None
+        value = str(row[11] or "") if len(row) > 11 else ""
     else:
         return None
     try:
@@ -1215,6 +1793,9 @@ def _row_snapshot_fields(row: object) -> tuple[str, str, int, int, int, int, boo
             is_static,
             focused,
             source,
+            is_enabled,
+            checked,
+            value,
         )
     except (TypeError, ValueError):
         return None
@@ -1233,7 +1814,20 @@ def _build_rust_table(
         fields = _row_snapshot_fields(row)
         if fields is None:
             continue
-        role, name, left, top, right, bottom, is_static, focused, source = fields
+        (
+            role,
+            name,
+            left,
+            top,
+            right,
+            bottom,
+            is_static,
+            focused,
+            source,
+            is_enabled,
+            checked,
+            raw_val,
+        ) = fields
         clean_name = sanitize_element_name(name)
         if not clean_name:
             continue
@@ -1241,27 +1835,37 @@ def _build_rust_table(
         width, height = right - left, bottom - top
         if width <= 0 or height <= 0:
             continue
-        if window_rect is not None and not _rects_overlap((left, top, width, height), window_rect):
+        phys_rect = (left, top, width, height)
+        if window_rect is not None and not _rects_overlap(phys_rect, window_rect):
             continue
         dedup_key = (clean_name.lower(), round(left / 4), round(top / 4))
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
         idx = len(elements) + 1
+        clean_val = (
+            redact_element_value(raw_val, clean_name, max_chars=MAX_ELEMENT_VALUE_LEN)
+            if clean_role in _EDITABLE_ROLE_NAMES and raw_val
+            else ""
+        )
         elements.append(
             UIElement(
                 id=f"#{idx}",
                 role=clean_role,
                 name=clean_name,
-                rect=(left, top, width, height),
+                rect=phys_rect,
                 is_static=is_static,
                 focused=focused,
+                compact_rect=_compute_compact_rect(phys_rect, window_rect),
                 source=source,
+                is_enabled=is_enabled,
+                checked=checked,
+                value=clean_val,
             )
         )
         if len(elements) >= cap:
             break
-    return UIElementTable(elements, source="rust_uia")
+    return UIElementTable(elements, source="rust_uia", window_rect=window_rect)
 
 
 def _try_extract_ui_snapshot(
@@ -1424,14 +2028,21 @@ def extract_ui_elements(
 __all__ = [
     "DEFAULT_EXTRACT_TIMEOUT_MS",
     "MAX_ELEMENT_NAME_LEN",
+    "MAX_ELEMENT_VALUE_LEN",
     "MAX_PROMPT_ELEMENTS",
     "MAX_UI_ELEMENTS",
+    "OCR_MERGE_MIN_UIA_CONTROLS",
     "UIElement",
     "UIElementTable",
     "UiaActionResult",
     "build_element_table",
+    "compute_relaxed_drift_px",
+    "diff_ui_tables",
     "extract_ui_elements",
+    "merge_ocr_spans",
     "probe_element_at_point",
+    "redact_element_value",
+    "resolve_element",
     "sanitize_element_name",
     "uia_press_element",
     "uia_set_value",

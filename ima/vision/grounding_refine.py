@@ -42,11 +42,42 @@ Box2D = tuple[float, float, float, float]  # (ymin, xmin, ymax, xmax)
 PixelRect = tuple[int, int, int, int]  # (x0, y0, x1, y1), exclusive end
 
 _SKIP_KINDS = {AnnotationKind.ERASE, AnnotationKind.CLEAR}
-_GUI_REFINE_ACTIONS = frozenset({"click", "double_click", "right_click", "move_mouse", "drag", "scroll"})
+_GUI_REFINE_ACTIONS = frozenset({"click", "double_click", "right_click", "drag"})
+_REFINEABLE_ACTIONS = _GUI_REFINE_ACTIONS
+_CAD_EDA_PROCESS_STEMS = frozenset(
+    {
+        "xviix64",
+        "xviix86",
+        "ltspice",
+        "kicad",
+        "eeschema",
+        "pcbnew",
+        "altium",
+        "x2",
+        "eagle",
+        "multisim",
+        "proteus",
+        "orcad",
+        "capture",
+        "allegro",
+        "fritzing",
+        "easyeda",
+    }
+)
 _CANVAS_DISMISS_LABEL_RE = re.compile(
     r"\b(?:empty|blank|canvas|background|dismiss|outside|nowhere)\b",
     re.IGNORECASE,
 )
+
+
+def is_cad_eda_process(process_name: str | None) -> bool:
+    """Return True when ``process_name`` belongs to a CAD/EDA schematic tool."""
+    raw = str(process_name or "").strip().replace("/", "\\")
+    if not raw:
+        return False
+    base = raw.rsplit("\\", 1)[-1].lower()
+    stem = base[:-4] if base.endswith(".exe") else base
+    return stem in _CAD_EDA_PROCESS_STEMS
 
 
 def is_canvas_dismiss_label(label: str) -> bool:
@@ -280,8 +311,8 @@ def encode_crop(image: Any, crop_rect: PixelRect, *, max_edge: int = DEFAULT_MAX
     return f"data:{mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
 
 
-def build_refine_prompt(target: str, context: str = "") -> str:
-    """Focused, tool-less localisation prompt for one crop."""
+def build_refine_prompt(target: str, context: str = "", *, process_name: str = "") -> str:
+    """Focused, tool-less localisation prompt for one crop (CAD/EDA hints gated by process)."""
     tgt = (target or "").strip() or "the item the user asked about"
     ctx = (context or "").strip()
     lines = [
@@ -289,16 +320,24 @@ def build_refine_prompt(target: str, context: str = "") -> str:
     ]
     if ctx:
         lines.append(f"User request for context: {ctx[:300]}")
+    if is_cad_eda_process(process_name):
+        target_guidance = (
+            "Box the component symbol/body itself (e.g. resistor zig-zag, capacitor plates, inductor coil), "
+            "not its reference-designator or value text, unless the target is explicitly that text. "
+        )
+    else:
+        target_guidance = (
+            "Box the exact clickable UI control, button, icon, or visual target itself tightly. "
+        )
     lines.append(
         'Return ONLY JSON {"box_2d":[ymin,xmin,ymax,xmax]} in 0-1000 coordinates relative to THIS crop '
-        "(0=top/left, 1000=bottom/right). Box the component symbol/body itself (e.g. the resistor zig-zag), "
-        "not its reference-designator or value text, unless the target is explicitly that text. "
+        f"(0=top/left, 1000=bottom/right). {target_guidance}"
         'If it is not visible, return {"box_2d":null}.'
     )
     return "\n".join(lines)
 
 
-def build_full_window_locate_prompt(target: str, context: str = "") -> str:
+def build_full_window_locate_prompt(target: str, context: str = "", *, process_name: str = "") -> str:
     """Full-window fallback localisation prompt used after tight + wide crops returned null."""
     tgt = (target or "").strip() or "the item the user asked about"
     ctx = (context or "").strip()
@@ -307,11 +346,18 @@ def build_full_window_locate_prompt(target: str, context: str = "") -> str:
     ]
     if ctx:
         lines.append(f"User request for context: {ctx[:300]}")
+    if is_cad_eda_process(process_name):
+        target_guidance = (
+            "Box the component symbol/body itself (e.g. capacitor plates, inductor coil, resistor zig-zag), "
+            "NOT its reference-designator or value text, unless the target is explicitly that text. "
+        )
+    else:
+        target_guidance = (
+            "Box the exact clickable UI control, button, icon, or visual target itself tightly. "
+        )
     lines.append(
         'Return ONLY JSON {"box_2d":[ymin,xmin,ymax,xmax]} in 0-1000 coordinates relative to this FULL image '
-        "(0=top/left, 1000=bottom/right). Box the component symbol/body itself (e.g. capacitor plates, "
-        "inductor coil, resistor zig-zag, button body), NOT its reference-designator or value text, "
-        "unless the target is explicitly that text. "
+        f"(0=top/left, 1000=bottom/right). {target_guidance}"
         'If it is absent or not visible anywhere in the window, return {"box_2d":null}.'
     )
     return "\n".join(lines)
@@ -336,13 +382,15 @@ def _build_refine_messages(
     target: str,
     context: str,
     max_edge: int,
+    *,
+    process_name: str = "",
 ) -> list[dict[str, Any]]:
     uri = encode_crop(image, crop_rect, max_edge=max_edge)
     return [
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": build_refine_prompt(target, context)},
+                {"type": "text", "text": build_refine_prompt(target, context, process_name=process_name)},
                 {"type": "image_url", "image_url": {"url": uri}},
             ],
         }
@@ -357,15 +405,16 @@ async def _build_refine_messages_async(
     max_edge: int,
     *,
     full_window: bool = False,
+    process_name: str = "",
 ) -> list[dict[str, Any]]:
     if _crop_area(crop_rect) >= 16_384:
         uri = await asyncio.to_thread(encode_crop, image, crop_rect, max_edge=max_edge)
     else:
         uri = encode_crop(image, crop_rect, max_edge=max_edge)
     prompt_text = (
-        build_full_window_locate_prompt(target, context)
+        build_full_window_locate_prompt(target, context, process_name=process_name)
         if full_window
-        else build_refine_prompt(target, context)
+        else build_refine_prompt(target, context, process_name=process_name)
     )
     return [
         {
@@ -391,6 +440,7 @@ async def _refine_box_status(
     allow_wide: bool = True,
     allow_full_window: bool = False,
     full_window_max_edge: int = DEFAULT_FULL_WINDOW_MAX_EDGE,
+    process_name: str = "",
 ) -> _RefineBoxResult:
     """Refine one box with wide retry on explicit null and optional full-window relocate."""
     stage = "tight"
@@ -411,7 +461,9 @@ async def _refine_box_status(
             min_frac=DEFAULT_MIN_CROP_FRAC,
         )
         last_crop = crop_rect
-        messages = await _build_refine_messages_async(image, crop_rect, target, context, max_edge)
+        messages = await _build_refine_messages_async(
+            image, crop_rect, target, context, max_edge, process_name=process_name
+        )
         remaining = eff_deadline - loop.time()
         if remaining <= 0.05:
             return _RefineBoxResult(None, False, crop_rect, False, False, "tight")
@@ -499,7 +551,9 @@ async def _refine_box_status(
         stage = "wide"
         retried_wide = True
         last_crop = wide_crop
-        wide_messages = await _build_refine_messages_async(image, wide_crop, target, context, max_edge)
+        wide_messages = await _build_refine_messages_async(
+            image, wide_crop, target, context, max_edge, process_name=process_name
+        )
         remaining = eff_deadline - loop.time()
         if remaining <= 0.05:
             return _RefineBoxResult(None, True, wide_crop, False, False, "wide")
@@ -557,6 +611,7 @@ async def _refine_box_status(
                     context,
                     full_window_max_edge,
                     full_window=True,
+                    process_name=process_name,
                 )
                 remaining = eff_deadline - loop.time()
                 if remaining > 0.05:
@@ -655,6 +710,7 @@ async def _refine_box_detailed(
     deadline: float | None = None,
     allow_wide: bool = True,
     allow_full_window: bool = False,
+    process_name: str = "",
 ) -> tuple[Box2D | None, bool, PixelRect | None]:
     """Refine one box with a single wide-crop retry on explicit ``{"box_2d": null}``."""
     res = await _refine_box_status(
@@ -668,6 +724,7 @@ async def _refine_box_detailed(
         deadline=deadline,
         allow_wide=allow_wide,
         allow_full_window=allow_full_window,
+        process_name=process_name,
     )
     return res.refined, res.retried_wide, res.crop_rect
 
@@ -681,6 +738,7 @@ async def refine_box(
     timeout: float,
     context: str = "",
     max_edge: int = DEFAULT_MAX_EDGE,
+    process_name: str = "",
 ) -> Box2D | None:
     """One refine round-trip (with one wide retry on explicit null). Returns window 0-1000 box or None."""
     refined, _, _ = await _refine_box_detailed(
@@ -691,6 +749,7 @@ async def refine_box(
         timeout=timeout,
         context=context,
         max_edge=max_edge,
+        process_name=process_name,
     )
     return refined
 
@@ -787,6 +846,7 @@ async def refine_annotation_items(
     max_concurrency: int = MAX_REFINES_PER_CALL,
     default_space: str = "norm1000",
     skip_indices: set[int] | None = None,
+    process_name: str = "",
 ) -> tuple[list[Any], list[RefineOutcome]]:
     """Refine coordinate-based items concurrently within an overall ``timeout`` budget."""
     out = [copy.deepcopy(it) for it in items]
@@ -853,6 +913,7 @@ async def refine_annotation_items(
                     timeout=remaining,
                     context=context,
                     deadline=deadline,
+                    process_name=process_name,
                 )
             except asyncio.CancelledError:
                 raise
@@ -922,6 +983,7 @@ async def refine_annotation_payload(
     max_refines: int = MAX_REFINES_PER_CALL,
     max_concurrency: int = MAX_REFINES_PER_CALL,
     skip_indices: set[int] | None = None,
+    process_name: str = "",
 ) -> tuple[str, list[RefineOutcome]]:
     """Refine a JSON annotate_screen payload; returns the (possibly unchanged) payload and outcomes."""
     try:
@@ -947,6 +1009,7 @@ async def refine_annotation_payload(
             max_concurrency=max_concurrency,
             default_space=default_space,
             skip_indices=skip_indices,
+            process_name=process_name,
         )
     except asyncio.CancelledError:
         raise
@@ -970,6 +1033,7 @@ async def refine_gui_target(
     max_edge: int = DEFAULT_MAX_EDGE,
     full_window_max_edge: int = DEFAULT_FULL_WINDOW_MAX_EDGE,
     tight_only: bool = False,
+    process_name: str = "",
 ) -> tuple[dict[str, Any], RefineOutcome | None]:
     """Refine a single non-``element_id`` GUI action target using native-resolution crops.
 
@@ -1016,6 +1080,7 @@ async def refine_gui_target(
         allow_wide=not tight_only,
         allow_full_window=not tight_only,
         full_window_max_edge=full_window_max_edge,
+        process_name=process_name,
     )
     if tight_only and res.refined is None:
         return args, None
@@ -1073,6 +1138,7 @@ async def refine_gui_target(
                         deadline=deadline,
                         allow_wide=not tight_only,
                         allow_full_window=not tight_only,
+                        process_name=process_name,
                     )
                     if end_refined is not None:
                         ey0, ex0, ey1, ex1 = end_refined

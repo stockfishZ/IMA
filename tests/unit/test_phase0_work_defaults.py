@@ -317,7 +317,7 @@ async def test_work_mode_passes_deterministic_kwargs_to_capable_client(qtbot, tm
         call = client.calls[0]
         assert call["temperature"] == 0.0
         assert call["max_tokens"] == 2048
-        assert call["thinking_level"] == "low"
+        assert call["thinking_level"] == "off"
         assert call["frequency_penalty"] is None
     finally:
         await controller.aclose()
@@ -343,7 +343,62 @@ async def test_work_mode_works_with_minimal_fake_client(qtbot, tmp_path: Path) -
 # ----------------------------------------- 4. Extra non-GUI proposal feedback ---
 
 
-async def test_extra_non_gui_proposal_emits_deferred_tool_result(qtbot, tmp_path: Path) -> None:
+async def test_extra_non_gui_proposal_emits_deferred_tool_result(
+    qtbot, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Work Mode runs power tools inline in Pass 3.5; Buddy Mode still defers extra non-GUI proposals."""
+    # Part A: Work Mode executes both write_file and run_shell_command inline (Tier 2 Item 5)
+    work_dir = tmp_path / "work_inline"
+    work_client = _CapableClient(
+        [
+            [
+                {
+                    "type": "tool_call",
+                    "id": "call_prop_1",
+                    "name": "write_file",
+                    "arguments": {"path": str(work_dir / "a.txt"), "content": "one"},
+                },
+                {
+                    "type": "tool_call",
+                    "id": "call_prop_2",
+                    "name": "run_shell_command",
+                    "arguments": {"command": "echo two", "working_dir": str(work_dir)},
+                },
+                {"type": "done"},
+            ],
+            [{"type": "delta", "content": "Ran both inline."}, {"type": "done"}],
+        ]
+    )
+    work_ctrl, _save_calls, _color = _make_controller(
+        qtbot,
+        work_dir,
+        work_client,
+        settings_overrides={"assistant_mode": "work", "agent_max_steps": 4, "security_tier": "turbo"},
+    )
+    async def _auto_approve(*_a: Any, **_kw: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(work_ctrl, "_wait_for_safety_decision", _auto_approve)
+    monkeypatch.setattr(
+        work_ctrl,
+        "_exec_proposal_sync",
+        lambda prop, *a, **kw: ActionResult(ok=True, decision="executed", output=f"Inline {prop.action_type.value}"),
+    )
+    try:
+        cap0 = work_ctrl.capturer.capture_foreground(save=False, extract_ui=False)
+        reply = await work_ctrl.submit_prompt("Write a.txt and run echo", capture=cap0)
+        assert reply is not None
+        assert reply.text == "Ran both inline."
+        assert reply.proposal is None
+        assert len(work_client.calls) == 2
+        tool_msgs = [m for m in work_client.calls[1]["messages"] if m.get("role") == "tool"]
+        assert len(tool_msgs) == 2
+        assert any("Inline write_file" in m["content"] for m in tool_msgs)
+        assert any("Inline run_shell_command" in m["content"] for m in tool_msgs)
+    finally:
+        await work_ctrl.aclose()
+
+    # Part B: Buddy Mode preserves deferred proposal feedback for extra non-GUI calls
     client = _CapableClient(
         [
             [
@@ -364,21 +419,19 @@ async def test_extra_non_gui_proposal_emits_deferred_tool_result(qtbot, tmp_path
             [{"type": "delta", "content": "Queued first edit."}, {"type": "done"}],
         ]
     )
-    controller, _save_calls, _color = _make_controller(
+    controller, _save_calls2, _color2 = _make_controller(
         qtbot,
-        tmp_path,
+        tmp_path / "buddy_defer",
         client,
-        settings_overrides={"assistant_mode": "work", "agent_max_steps": 4},
+        settings_overrides={"assistant_mode": "buddy", "agent_max_steps": 4},
     )
     try:
         cap0 = controller.capturer.capture_foreground(save=False, extract_ui=False)
         reply = await controller.submit_prompt("Write a.txt and run echo", capture=cap0)
         assert reply is not None
         assert reply.text == "Queued first edit."
-        # First proposal remains deferred on reply.proposal
         assert reply.proposal is not None
         assert reply.proposal.action_type == ActionType.WRITE_FILE
-        # Loop did NOT exit early after round 0 — round 1 ran with explicit tool feedback
         assert len(client.calls) == 2
         r1_msgs = client.calls[1]["messages"]
         tool_msgs = [m for m in r1_msgs if m.get("role") == "tool"]
@@ -416,7 +469,7 @@ async def test_repeated_deferred_non_gui_proposal_exits_loop_early(qtbot, tmp_pa
         qtbot,
         tmp_path,
         client,
-        settings_overrides={"assistant_mode": "work", "agent_max_steps": 6},
+        settings_overrides={"assistant_mode": "buddy", "agent_max_steps": 6},
     )
     try:
         cap0 = controller.capturer.capture_foreground(save=False, extract_ui=False)

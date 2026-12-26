@@ -1,10 +1,13 @@
 //! PyO3 bridge exposing `ima-core`, `ima-win32`, and `ima-audio` as `_ima_rust` for IMA v3.
 
-use ima_audio::{recorder as audio_recorder, speech_filter as audio_speech, stt as audio_stt};
+use ima_audio::{
+    recorder as audio_recorder, ring_buffer as audio_ring, speech_filter as audio_speech,
+    stt as audio_stt,
+};
 use ima_core::{memory_store, policy_core, privacy_guard, spring_physics, visual_notes};
 use ima_win32::{
-    acting_lock as win_lock, change_gate as win_gate, input_win32 as win_input,
-    perception as win_perception, takeover as win_takeover,
+    acting_lock as win_lock, capture_fast as win_capture, change_gate as win_gate,
+    input_win32 as win_input, perception as win_perception, takeover as win_takeover,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -477,6 +480,13 @@ fn format_vk_label(vk: u32) -> String {
 }
 
 #[pyfunction]
+#[pyo3(signature = (text, chunk_size=24))]
+fn send_text_batched(py: Python<'_>, text: &str, chunk_size: usize) -> PyResult<usize> {
+    py.allow_threads(|| win_input::send_text_batched(text, chunk_size))
+        .map_err(PyRuntimeError::new_err)
+}
+
+#[pyfunction]
 #[pyo3(signature = (prev, curr))]
 fn diff_score_gray(prev: Option<&[u8]>, curr: &[u8]) -> f64 {
     win_gate::diff_score_gray(prev, curr)
@@ -561,7 +571,32 @@ fn extract_ui_snapshot<'py>(
         d.set_item("bottom", it.bottom)?;
         d.set_item("is_static", it.is_static)?;
         d.set_item("focused", it.focused)?;
+        d.set_item("is_enabled", it.is_enabled)?;
+        d.set_item("checked", it.checked)?;
+        d.set_item("value", it.value)?;
         d.set_item("source", it.source)?;
+        out.append(d)?;
+    }
+    Ok(out)
+}
+
+#[pyfunction]
+#[pyo3(signature = (bgra, width, height))]
+fn ocr_image_bgra<'py>(
+    py: Python<'py>,
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+) -> PyResult<Bound<'py, PyList>> {
+    let spans = py.allow_threads(|| win_perception::ocr_image_bgra(bgra, width, height));
+    let out = PyList::empty(py);
+    for s in spans {
+        let d = PyDict::new(py);
+        d.set_item("text", s.text)?;
+        d.set_item("left", s.left)?;
+        d.set_item("top", s.top)?;
+        d.set_item("right", s.right)?;
+        d.set_item("bottom", s.bottom)?;
         out.append(d)?;
     }
     Ok(out)
@@ -573,7 +608,88 @@ fn nudge_accessibility(py: Python<'_>, hwnd: isize, timeout_ms: u32) -> bool {
     py.allow_threads(|| win_perception::nudge_accessibility(hwnd, timeout_ms))
 }
 
+#[pyfunction]
+fn capture_region_bgra<'py>(
+    py: Python<'py>,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+) -> PyResult<Bound<'py, PyBytes>> {
+    let bgra = py
+        .allow_threads(|| win_capture::capture_region_bgra(left, top, width, height))
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(PyBytes::new(py, &bgra))
+}
+
 // ------------------------------------------------------------ ima-audio ---
+
+#[pyclass(name = "AudioRingBuffer")]
+struct PyAudioRingBuffer {
+    inner: audio_ring::AudioRingBuffer,
+}
+
+#[pymethods]
+impl PyAudioRingBuffer {
+    #[new]
+    #[pyo3(signature = (capacity_samples=32000, sample_rate=16000))]
+    fn new(capacity_samples: usize, sample_rate: u32) -> Self {
+        Self {
+            inner: audio_ring::AudioRingBuffer::new(capacity_samples, sample_rate),
+        }
+    }
+
+    #[getter]
+    fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    #[getter]
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn push_bytes(&self, pcm_bytes: &[u8]) {
+        self.inner.push_bytes(pcm_bytes);
+    }
+
+    fn push_samples(&self, samples: Vec<i16>) {
+        self.inner.push_samples(&samples);
+    }
+
+    fn snapshot_last_ms(&self, ms: u32) -> Vec<i16> {
+        self.inner.snapshot_last_ms(ms)
+    }
+
+    fn snapshot_all(&self) -> Vec<i16> {
+        self.inner.snapshot_all()
+    }
+
+    fn snapshot_last_ms_bytes<'py>(&self, py: Python<'py>, ms: u32) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.snapshot_last_ms_bytes(ms))
+    }
+
+    fn snapshot_all_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.snapshot_all_bytes())
+    }
+
+    fn clear(&self) {
+        self.inner.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn __len__(&self) -> usize {
+        self.inner.len()
+    }
+}
+
+#[pyfunction]
+fn rms_level_i16_bytes(pcm_bytes: &[u8]) -> f32 {
+    audio_ring::rms_level_i16_bytes(pcm_bytes)
+}
 
 #[pyfunction]
 #[pyo3(signature = (pcm, sample_rate=16000, channels=1))]
@@ -671,14 +787,19 @@ fn _ima_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(parse_hotkey_tokens, m)?)?;
     m.add_function(wrap_pyfunction!(utf16_key_units, m)?)?;
     m.add_function(wrap_pyfunction!(format_vk_label, m)?)?;
+    m.add_function(wrap_pyfunction!(send_text_batched, m)?)?;
     m.add_function(wrap_pyfunction!(diff_score_gray, m)?)?;
     m.add_function(wrap_pyfunction!(list_windows_zorder, m)?)?;
     m.add_function(wrap_pyfunction!(extract_ui_snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(ocr_image_bgra, m)?)?;
     m.add_function(wrap_pyfunction!(nudge_accessibility, m)?)?;
+    m.add_function(wrap_pyfunction!(capture_region_bgra, m)?)?;
 
     // ima-audio
+    m.add_class::<PyAudioRingBuffer>()?;
     m.add_function(wrap_pyfunction!(pcm16_to_wav, m)?)?;
     m.add_function(wrap_pyfunction!(rms_level_i16, m)?)?;
+    m.add_function(wrap_pyfunction!(rms_level_i16_bytes, m)?)?;
     m.add_function(wrap_pyfunction!(rms_dbfs_i16, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_pcm16_i16, m)?)?;
     m.add_function(wrap_pyfunction!(clean_whisper_text, m)?)?;

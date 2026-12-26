@@ -191,6 +191,122 @@ pub fn utf16_key_units(text: &str) -> Vec<(String, Option<u32>)> {
     out
 }
 
+pub const DEFAULT_TEXT_BATCH_SIZE: usize = 24;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchedKeyEvent {
+    pub vk: u16,
+    pub scan: u16,
+    pub is_unicode: bool,
+    pub is_keyup: bool,
+    pub extra_info: u64,
+}
+
+/// Build tagged keyboard events (down + up) chunked by `chunk_size` logical key units.
+/// Every emitted event is stamped with `IMA_EVENT_TAG` so IMA's takeover hook ignores it.
+pub fn build_batched_text_chunks(text: &str, chunk_size: usize) -> Vec<Vec<BatchedKeyEvent>> {
+    let units = utf16_key_units(text);
+    if units.is_empty() {
+        return Vec::new();
+    }
+    let batch_units = chunk_size.clamp(1, 64);
+    let mut chunks: Vec<Vec<BatchedKeyEvent>> = Vec::new();
+    for unit_slice in units.chunks(batch_units) {
+        let mut events: Vec<BatchedKeyEvent> = Vec::with_capacity(unit_slice.len() * 2);
+        for (unit_str, opt_vk) in unit_slice {
+            if let Some(vk) = opt_vk {
+                events.push(BatchedKeyEvent {
+                    vk: *vk as u16,
+                    scan: 0,
+                    is_unicode: false,
+                    is_keyup: false,
+                    extra_info: IMA_EVENT_TAG,
+                });
+                events.push(BatchedKeyEvent {
+                    vk: *vk as u16,
+                    scan: 0,
+                    is_unicode: false,
+                    is_keyup: true,
+                    extra_info: IMA_EVENT_TAG,
+                });
+            } else {
+                for code_unit in unit_str.encode_utf16() {
+                    events.push(BatchedKeyEvent {
+                        vk: 0,
+                        scan: code_unit,
+                        is_unicode: true,
+                        is_keyup: false,
+                        extra_info: IMA_EVENT_TAG,
+                    });
+                    events.push(BatchedKeyEvent {
+                        vk: 0,
+                        scan: code_unit,
+                        is_unicode: true,
+                        is_keyup: true,
+                        extra_info: IMA_EVENT_TAG,
+                    });
+                }
+            }
+        }
+        if !events.is_empty() {
+            chunks.push(events);
+        }
+    }
+    chunks
+}
+
+/// Send text in batched `SendInput` chunks with `IMA_EVENT_TAG` on every event.
+/// Returns the total number of `INPUT` events accepted by Win32.
+#[cfg(windows)]
+pub fn send_text_batched(text: &str, chunk_size: usize) -> Result<usize, String> {
+    use std::mem::size_of;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    };
+
+    let chunks = build_batched_text_chunks(text, chunk_size);
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+    let mut total_sent: usize = 0;
+    for chunk in chunks {
+        let mut inputs: Vec<INPUT> = Vec::with_capacity(chunk.len());
+        for ev in &chunk {
+            let mut flags: u32 = 0;
+            if ev.is_unicode {
+                flags |= KEYEVENTF_UNICODE;
+            }
+            if ev.is_keyup {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: ev.vk,
+                        wScan: ev.scan,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: ev.extra_info as usize,
+                    },
+                },
+            });
+        }
+        let expected = inputs.len() as u32;
+        let sent = unsafe { SendInput(expected, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+        if sent != expected {
+            return Err(format!("send_input_short_write: sent {sent} of {expected}"));
+        }
+        total_sent += sent as usize;
+    }
+    Ok(total_sent)
+}
+
+#[cfg(not(windows))]
+pub fn send_text_batched(_text: &str, _chunk_size: usize) -> Result<usize, String> {
+    Err("unsupported_platform".to_string())
+}
+
 pub fn format_vk_label(vk: u32) -> String {
     match vk {
         VK_F12 => "F12".to_string(),
@@ -226,5 +342,20 @@ mod tests {
         assert_eq!(units[8], ("😀".into(), None));
         assert_eq!(format_vk_label(VK_F12), "F12");
         assert_eq!(format_vk_label(VK_PAUSE), "Pause");
+    }
+
+    #[test]
+    fn batched_text_chunks_tag_every_event_and_handle_surrogates() {
+        let chunks = build_batched_text_chunks("ab\r\n😀", 2);
+        assert_eq!(chunks.len(), 2);
+        // Chunk 1: 'a', 'b' -> 4 unicode events
+        assert_eq!(chunks[0].len(), 4);
+        assert!(chunks[0].iter().all(|e| e.extra_info == IMA_EVENT_TAG && e.is_unicode));
+        // Chunk 2: '\r\n' (2 VK_RETURN events) + '😀' (2 UTF-16 surrogate units * 2 = 4 unicode events)
+        assert_eq!(chunks[1].len(), 6);
+        assert_eq!(chunks[1][0].vk, VK_RETURN as u16);
+        assert!(!chunks[1][0].is_unicode);
+        assert!(chunks[1][2..].iter().all(|e| e.is_unicode && e.extra_info == IMA_EVENT_TAG));
+        assert!(build_batched_text_chunks("", 24).is_empty());
     }
 }

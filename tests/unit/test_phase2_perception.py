@@ -30,7 +30,7 @@ def test_ui_element_trailing_defaults_and_prompt_state_formatting() -> None:
     table = build_element_table([("Button", "Save", (10, 20, 30, 40))])
     assert table.source == "uia"
     assert table.format_for_prompt() == "#1 [Button] Save"
-    assert "[focused]" not in table.format_for_prompt(include_state=True)
+    assert "*" not in table.format_for_prompt(include_state=True)
 
     el = UIElement(
         id="#1",
@@ -45,8 +45,10 @@ def test_ui_element_trailing_defaults_and_prompt_state_formatting() -> None:
     rich = UIElementTable([el], source="rust_uia")
     assert rich.source == "rust_uia"
     line = rich.format_for_prompt(include_state=True)
-    assert "[focused]" in line and "[text]" in line and "1,2,3,4" in line
-    assert rich.format_for_prompt() == "#1 [Button] Save"
+    assert "*" in line and "[txt]" in line
+    line_coords = rich.format_for_prompt(include_state=True, include_coords=True)
+    assert "@(2,4)" in line_coords
+    assert rich.format_for_prompt(include_state=False) == "#1 [Button] Save"
 
 
 # ------------------------------------------------- Rust extract + fallback ---
@@ -432,11 +434,12 @@ async def test_maybe_refine_gui_proposal_detailed_source_dispatch(
         settings=types.SimpleNamespace(guide_refine_enabled=True, guide_refine_timeout_s=2.0),
         gateway_client=object(),
         _refine_model_call=_model_call,
+        _resolve_inspect_crop=lambda _cid=None: None,
     )
     dummy._lookup_cached_refined_target = lambda _cap, _label, _ctx: None  # type: ignore[attr-defined]
     raw_args = {"point_2d": [400, 350], "label": "Save"}
     raw_ev = {"arguments": raw_args}
-    prop = types.SimpleNamespace(action_type=types.SimpleNamespace(value="right_click"))
+    prop = types.SimpleNamespace(action_type=types.SimpleNamespace(value="right_click"), payload="")
     cap = types.SimpleNamespace(native_image=object())
 
     for source in ("uia", "rust_uia", "ocr"):

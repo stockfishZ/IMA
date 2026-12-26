@@ -12,11 +12,11 @@ Interchangeable model/STT clients under `ima/client/` and the standalone FastAPI
 
 ## Source citations
 
-- OpenAI-compatible / Colab gateway client: `ima/client/gateway_client.py:101` (`validate_gateway_url`), `:127` (`GatewayClient`), `:352` (`health`), `:411` (`transcribe`), `:433` (`stream_chat`; skips Colab default `frequency_penalty=0.3` when `tools` is non-empty)
-- Gemini client: `ima/client/gemini_client.py:36` (`_thinking_config_for_model`; supports explicit `thinking_level` budgets on `gemini-2.5-flash*`), `:103` (`_translate_tools`), `:209` (`_translate_messages`), `:299` (`GeminiClient`), `:491` (`health`), `:525` (`transcribe`), `:586` (`stream_chat`)
+- OpenAI-compatible / Colab gateway client: `ima/client/gateway_client.py:108` (`validate_gateway_url`), `:134` (`GatewayClient`), `:370` (`health`), `:433` (`transcribe`), `:455` (`stream_chat`; skips Colab default `frequency_penalty=0.3` when `tools` is non-empty)
+- Gemini client: `ima/client/gemini_client.py:54` (`_thinking_config_for_model`; supports explicit `thinking_level` budgets on `gemini-2.5-flash*`), `:126` (`_translate_tools`), `:232` (`_translate_messages`), `:322` (`GeminiClient`), `:514` (`health`), `:548` (`transcribe`), `:609` (`stream_chat`)
 - Session health monitor: `ima/client/session_monitor.py:53` (`SessionMonitor`)
-- Backend routing & switching: `ima/controller/backends_mixin.py:252` (`_try_build_fallback_client`), `:276` (`_build_backend_client`), `ima/controller/settings_mixin.py:248` (`_switch_backend_client`), `:403` (`update_gateway`), `:521`–`:581` (Drive sync)
-- Standalone Colab server: `colab/gateway_server.py` (536 lines; separate HTTP/SSE boundary)
+- Backend routing & switching: `ima/controller/backends_mixin.py:250` (`_try_build_fallback_client`), `:274` (`_build_backend_client`), `ima/controller/settings_mixin.py:251` (`_switch_backend_client`), `:414` (`update_gateway`), `:532`–`:592` (Drive sync)
+- Standalone Colab server: `colab/gateway_server.py` (535 lines; separate HTTP/SSE boundary)
 
 ## If you change this
 

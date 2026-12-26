@@ -4,5 +4,6 @@
 //! cleaning + WAV decoding/resampling, and streaming speech filtering.
 
 pub mod recorder;
+pub mod ring_buffer;
 pub mod speech_filter;
 pub mod stt;

@@ -39,6 +39,7 @@ __all__ = [
     "list_windows_zorder",
     "nudge_accessibility",
     "ocr_image_bytes",
+    "ocr_image_spans",
     "screenshot_path_for",
     "window_info_from_hwnd",
     "MAX_EDGE",
@@ -415,19 +416,13 @@ def nudge_accessibility(hwnd: int, *, timeout_ms: int = 100) -> bool:
         return False
 
 
-def ocr_image_bytes(image_bytes: bytes) -> str:
-    """Optional native OCR over encoded screenshot bytes.
-
-    Delegates to the Rust ``ocr_image_bgra`` hook, which is an optional future
-    WinRT OCR binding and is not exported yet, so this currently returns ``""``
-    when the symbol is missing or raises.
-    """
+def _call_rust_ocr(image_bytes: bytes) -> Any:
     if not image_bytes:
-        return ""
+        return None
     rs = rust_module()
     fn = getattr(rs, "ocr_image_bgra", None) if rs is not None else None
     if not callable(fn):
-        return ""
+        return None
     try:
         from PIL import Image
 
@@ -436,15 +431,46 @@ def ocr_image_bytes(image_bytes: bytes) -> str:
             width, height = int(rgba.width), int(rgba.height)
             bgra = rgba.tobytes("raw", "BGRA")
         try:
-            text = fn(bgra, width, height)
+            return fn(bgra, width, height)
         except TypeError:
             try:
-                text = fn(bgra, width=width, height=height)
+                return fn(bgra, width=width, height=height)
             except TypeError:
-                text = fn(bgra)
-        return str(text or "")
+                return fn(bgra)
     except Exception:
+        return None
+
+
+def ocr_image_spans(image_bytes: bytes) -> list[Any]:
+    """Optional native WinRT OCR returning structured spans, or ``[]`` when unavailable."""
+    raw = _call_rust_ocr(image_bytes)
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, tuple):
+        return list(raw)
+    return []
+
+
+def ocr_image_bytes(image_bytes: bytes) -> str:
+    """Optional native OCR over encoded screenshot bytes (returns ``""`` when unavailable)."""
+    raw = _call_rust_ocr(image_bytes)
+    if raw is None:
         return ""
+    if isinstance(raw, (list, tuple)):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, dict):
+                txt = str(item.get("text") or "").strip()
+            elif isinstance(item, (list, tuple)) and item:
+                txt = str(item[0] or "").strip()
+            else:
+                txt = str(item or "").strip()
+            if txt:
+                parts.append(txt)
+        return "\n".join(parts)
+    return str(raw or "")
 
 
 def _desktop_fallback_window() -> WindowInfo | None:
@@ -452,13 +478,19 @@ def _desktop_fallback_window() -> WindowInfo | None:
         return None
     try:
         user32 = ctypes.windll.user32
-        w = int(user32.GetSystemMetrics(0))
-        h = int(user32.GetSystemMetrics(1))
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        if vw <= 0 or vh <= 0:
+            vx, vy = 0, 0
+            vw = int(user32.GetSystemMetrics(0))
+            vh = int(user32.GetSystemMetrics(1))
     except Exception:
         return None
-    if w <= 0 or h <= 0:
+    if vw <= 0 or vh <= 0:
         return None
-    return WindowInfo(hwnd=0, process_name="Desktop", title="Desktop", rect=(0, 0, w, h))
+    return WindowInfo(hwnd=0, process_name="Desktop", title="Desktop", rect=(vx, vy, vx + vw, vy + vh))
 
 
 def _candidate_if_capturable(hwnd: int, own_pid: int) -> WindowInfo | None:
@@ -608,6 +640,79 @@ def extract_ui_for_capture(capture: CaptureResult) -> list[Any] | None:
         return None
 
 
+def _virtual_desktop_bounds() -> tuple[int, int, int, int] | None:
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        if vw <= 0 or vh <= 0:
+            vx, vy = 0, 0
+            vw = int(user32.GetSystemMetrics(0))
+            vh = int(user32.GetSystemMetrics(1))
+    except Exception:
+        return None
+    if vw <= 0 or vh <= 0:
+        return None
+    return (vx, vy, vx + vw, vy + vh)
+
+
+def _should_defer_to_injected_mss(rs: Any) -> bool:
+    if not isinstance(rs, types.ModuleType):
+        return False
+    mss_mod = sys.modules.get("mss")
+    if mss_mod is None:
+        return False
+    return not _is_real_mss_factory(mss_mod, getattr(mss_mod, "mss", None))
+
+
+def _rust_grab_with_rect(
+    rect: tuple[int, int, int, int],
+) -> tuple[Image.Image, tuple[int, int, int, int]] | None:
+    rs = rust_module()
+    if rs is None or _should_defer_to_injected_mss(rs):
+        return None
+    fn = getattr(rs, "capture_region_bgra", None)
+    if not callable(fn):
+        return None
+
+    left, top, right, bottom = rect
+    bounds = _virtual_desktop_bounds()
+    if bounds is not None:
+        v_left, v_top, v_right, v_bottom = bounds
+        c_left = max(int(left), v_left)
+        c_top = max(int(top), v_top)
+        c_right = min(int(right), v_right)
+        c_bottom = min(int(bottom), v_bottom)
+    else:
+        c_left, c_top, c_right, c_bottom = int(left), int(top), int(right), int(bottom)
+
+    cw = c_right - c_left
+    ch = c_bottom - c_top
+    if cw <= 0 or ch <= 0:
+        raise CaptureError("Window lies completely outside desktop capture bounds")
+
+    try:
+        raw = fn(c_left, c_top, cw, ch)
+        expected_len = cw * ch * 4
+        if not isinstance(raw, (bytes, bytearray, memoryview)) or len(raw) != expected_len:
+            return None
+        img = Image.frombuffer("RGB", (cw, ch), raw, "raw", "BGRX", 0, 1)
+        return img, (c_left, c_top, cw, ch)
+    except Exception:
+        return None
+
+
+def _fast_grab_with_rect(rect: tuple[int, int, int, int]) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    rust_res = _rust_grab_with_rect(rect)
+    if rust_res is not None:
+        return rust_res
+    return _mss_grab_with_rect(rect)
+
+
 def _mss_grab(rect: tuple[int, int, int, int]) -> Image.Image:
     image, _ = _mss_grab_with_rect(rect)
     return image
@@ -648,6 +753,16 @@ class ScreenCapturer:
     def get_foreground_window(self) -> WindowInfo:
         return self._window_provider()
 
+    def capture(
+        self,
+        *,
+        save: bool = True,
+        extract_ui: bool = True,
+        max_edge: int | None = None,
+    ) -> CaptureResult:
+        """Capture the foreground window (set ``save=False`` for zero-disk-I/O hot loops)."""
+        return self.capture_foreground(save=save, extract_ui=extract_ui, max_edge=max_edge)
+
     def capture_foreground(
         self,
         save: bool = True,
@@ -663,58 +778,72 @@ class ScreenCapturer:
         if right - left <= 0 or bottom - top <= 0 or left <= -30000 or top <= -30000:  # minimized windows park at -32000
             raise CaptureError(f"Window {window.process_name} has no visible area to capture")
 
-        if self._grab is _mss_grab:
-            image, window_rect = _mss_grab_with_rect(window.rect)
-        else:
-            image = self._grab(window.rect)
-            window_rect = (
-                int(left),
-                int(top),
-                max(1, int(right) - int(left)),
-                max(1, int(bottom) - int(top)),
-            )
-        if self._window_provider is get_foreground_window:
-            same_fg = False
-            if sys.platform == "win32" and window.hwnd:
+        approx_rect = (
+            int(left),
+            int(top),
+            max(1, int(right) - int(left)),
+            max(1, int(bottom) - int(top)),
+        )
+        ui_holder: list[Any] = [None]
+        ui_thread: threading.Thread | None = None
+        should_extract_ui = bool(extract_ui and self._window_provider is get_foreground_window and window.hwnd)
+        if should_extract_ui:
+            def _run_ui() -> None:
                 try:
-                    import win32gui
-
-                    same_fg = int(win32gui.GetForegroundWindow()) == int(window.hwnd)
+                    ui_holder[0] = extract_ui_elements(window.hwnd, window_rect=approx_rect)
                 except Exception:
-                    same_fg = False
-            if not same_fg:
-                try:
-                    post_window = get_foreground_window()
-                except CaptureError:
-                    post_window = None
-                if post_window is not None:
-                    post_blocked, post_reason = self._guard.check_window(post_window)
-                    if post_blocked:
-                        raise PrivacyBlockedError(post_reason or "Privacy Shield blocked capture", post_window)
-                    if post_window.hwnd != window.hwnd:
-                        raise CaptureError("Foreground window changed during capture")
+                    ui_holder[0] = None
 
-        if image.mode != "RGB":
-            image = image.convert("RGB")
-        native_image = image
-        image = self._resize(image, max_edge=max_edge)
-        data, mime = self._encode(image)
+            ui_thread = threading.Thread(target=_run_ui, name="ima-capture-uia", daemon=True)
+            ui_thread.start()
 
-        saved_path: str | None = None
-        if save:
-            self._settings.screenshots_dir.mkdir(parents=True, exist_ok=True)
-            ext = "webp" if mime == "image/webp" else "png"
-            path = self._settings.screenshots_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}-{window.hwnd}.{ext}"
-            path.write_bytes(data)
-            saved_path = str(path)
+        try:
+            if self._grab is _mss_grab:
+                image, window_rect = _fast_grab_with_rect(window.rect)
+            else:
+                image = self._grab(window.rect)
+                window_rect = approx_rect
+            if self._window_provider is get_foreground_window:
+                same_fg = False
+                if sys.platform == "win32" and window.hwnd:
+                    try:
+                        import win32gui
 
-        dpi_scale = _dpi_scale_for_hwnd(window.hwnd)
-        ui_elements = None
-        if extract_ui and self._window_provider is get_foreground_window:
-            try:
-                ui_elements = extract_ui_elements(window.hwnd, window_rect=window_rect)
-            except Exception:
-                ui_elements = None
+                        same_fg = int(win32gui.GetForegroundWindow()) == int(window.hwnd)
+                    except Exception:
+                        same_fg = False
+                if not same_fg:
+                    try:
+                        post_window = get_foreground_window()
+                    except CaptureError:
+                        post_window = None
+                    if post_window is not None:
+                        post_blocked, post_reason = self._guard.check_window(post_window)
+                        if post_blocked:
+                            raise PrivacyBlockedError(post_reason or "Privacy Shield blocked capture", post_window)
+                        if post_window.hwnd != window.hwnd:
+                            raise CaptureError("Foreground window changed during capture")
+
+            if image.mode != "RGB":
+                image = image.convert("RGB")
+            native_image = image
+            image = self._resize(image, max_edge=max_edge)
+            data, mime = self._encode(image)
+
+            saved_path: str | None = None
+            if save:
+                self._settings.screenshots_dir.mkdir(parents=True, exist_ok=True)
+                ext = "webp" if mime == "image/webp" else "png"
+                path = self._settings.screenshots_dir / f"{time.strftime('%Y%m%d-%H%M%S')}-{int(time.time() * 1000) % 1000:03d}-{window.hwnd}.{ext}"
+                path.write_bytes(data)
+                saved_path = str(path)
+
+            dpi_scale = _dpi_scale_for_hwnd(window.hwnd)
+        finally:
+            if ui_thread is not None:
+                ui_thread.join(timeout=1.5)
+
+        ui_elements = ui_holder[0] if should_extract_ui else None
 
         return CaptureResult(
             window=window,

@@ -1479,9 +1479,9 @@ async def test_cached_turn1_refined_target_seeds_turn2_gui_refine(
         with caplog.at_level("INFO", logger="ima.main"):
             reply = await controller.submit_prompt("change that C2 value", capture=cap)
         assert reply is not None
-        assert seen_seed_boxes
-        assert seen_seed_boxes[0] == (355.0, 634.0, 383.0, 641.0)
-        assert any("Seeded refine from cached annotation" in rec.message for rec in caplog.records)
+        # Tier 1 Item 3: verified refine cache hit fast-returns with 0 VLM calls
+        assert seen_seed_boxes == []
+        assert any("Fast-returned verified cached refine hit" in rec.message for rec in caplog.records)
 
         # Changing hwnd clears cache
         other_cap = cap.model_copy(update={"window": _make_win(hwnd=9999)})
@@ -1534,7 +1534,7 @@ async def test_work_mode_requests_high_res_capture_max_edge(qtbot, tmp_path: Pat
     controller.capturer = _SpyCapturer()  # type: ignore[assignment]
     try:
         await controller.submit_prompt("look at schematic", capture_screen=True)
-        assert seen_max_edges and seen_max_edges[0] is not None and seen_max_edges[0] >= 1920
+        assert seen_max_edges and seen_max_edges[0] is not None and seen_max_edges[0] >= 1280
 
         # ScreenCapturer itself respects per-call max_edge override
         settings = _make_settings(tmp_path / "cap", capture_max_edge=1280)

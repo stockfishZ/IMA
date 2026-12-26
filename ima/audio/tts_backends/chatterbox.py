@@ -92,6 +92,7 @@ class ChatterboxBackend:
 
     name = "chatterbox"
     DEFAULT_SAMPLE_RATE = 24000
+    _trims_silence = True
 
     def __init__(
         self,

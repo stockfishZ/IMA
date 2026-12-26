@@ -1,6 +1,6 @@
 # IMA System Map
 
-Citation-only map and architecture contract for the `v2.1.1` codebase. The code in `ima/`, `colab/`, and `tests/` is always the source of truth.
+Citation-only map and architecture contract for the `v3.1.1` codebase. The code in `ima/`, `rust/`, `colab/`, and `tests/` is always the source of truth.
 
 ## Start here
 

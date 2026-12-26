@@ -23,7 +23,9 @@ _SCAN_WINDOW = 1024
 _ENCODING_INIT = (
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); "
     "[Console]::InputEncoding = [Console]::OutputEncoding; "
-    "$OutputEncoding = [Console]::OutputEncoding"
+    "$OutputEncoding = [Console]::OutputEncoding; "
+    "$env:GIT_TERMINAL_PROMPT = '0'; "
+    "$env:GCM_INTERACTIVE = 'never'"
 )
 
 
@@ -85,6 +87,7 @@ class PersistentPowerShellSession:
         self._generation = 0
         self._kill_gen = 0
         self._ack_kill_gen = 0
+        self._in_flight = False
         self._out_buf = bytearray()
         self._err_buf = bytearray()
         self._out_scan = b""
@@ -105,110 +108,115 @@ class PersistentPowerShellSession:
     ) -> tuple[int, str, str, bool]:
         with self._run_lock:
             with self._cond:
+                self._in_flight = True
                 kill_gen = self._kill_gen
-                pending_kill = kill_gen != self._ack_kill_gen
                 self._ack_kill_gen = kill_gen
-            if pending_kill:
-                return 1, "", "", False
             try:
-                proc = self._ensure_started()
-            except OSError as exc:
-                return 1, "", redact_secrets(f"Failed to start PowerShell session: {exc}"), False
+                try:
+                    proc = self._ensure_started()
+                except OSError as exc:
+                    return 1, "", redact_secrets(f"Failed to start PowerShell session: {exc}"), False
 
-            uid = uuid.uuid4().hex
-            out_token = f"__IMA_DONE_{uid}__"
-            err_token = f"__IMA_ERR_DONE_{uid}__"
-            with self._cond:
-                if self._kill_gen != kill_gen:
-                    self._ack_kill_gen = self._kill_gen
-                    pre_aborted = True
-                    gen = 0
-                else:
-                    pre_aborted = False
-                    gen = self._generation
-                    self._out_buf = bytearray()
-                    self._err_buf = bytearray()
-                    self._out_scan = b""
-                    self._err_scan = b""
-                    self._out_code = None
-                    self._err_seen = False
-                    self._out_eof = False
-                    self._err_eof = False
-                    self._out_pat = re.compile(
-                        rb"(?:^|[\r\n])" + re.escape(out_token.encode()) + rb":(-?\d+)\r?\n"
-                    )
-                    self._err_pat = re.compile(
-                        rb"(?:^|[\r\n])" + re.escape(err_token.encode()) + rb"\r?\n"
-                    )
-            if pre_aborted:
-                self._abort_process(proc)
-                return 1, "", "", False
-
-            script = command
-            if working_dir:
-                escaped = working_dir.replace("'", "''")
-                script = f"Set-Location -LiteralPath '{escaped}' -ErrorAction Stop\n{command}"
-            line = self._build_wrapped_line(script, out_token, err_token)
-            try:
-                self._write_all(proc, (line + "\n").encode("utf-8"))
-            except Exception as exc:
+                uid = uuid.uuid4().hex
+                out_token = f"__IMA_DONE_{uid}__"
+                err_token = f"__IMA_ERR_DONE_{uid}__"
                 with self._cond:
                     if self._kill_gen != kill_gen:
                         self._ack_kill_gen = self._kill_gen
-                self._abort_process(proc)
-                return 1, "", redact_secrets(f"Failed to write to PowerShell session: {exc}"), False
+                        pre_aborted = True
+                        gen = 0
+                    else:
+                        pre_aborted = False
+                        gen = self._generation
+                        self._out_buf = bytearray()
+                        self._err_buf = bytearray()
+                        self._out_scan = b""
+                        self._err_scan = b""
+                        self._out_code = None
+                        self._err_seen = False
+                        self._out_eof = False
+                        self._err_eof = False
+                        self._out_pat = re.compile(
+                            rb"(?:^|[\r\n])" + re.escape(out_token.encode()) + rb":(-?\d+)\r?\n"
+                        )
+                        self._err_pat = re.compile(
+                            rb"(?:^|[\r\n])" + re.escape(err_token.encode()) + rb"\r?\n"
+                        )
+                if pre_aborted:
+                    self._abort_process(proc)
+                    return 1, "", "", False
 
-            deadline = time.monotonic() + timeout_s
-            timed_out = False
-            aborted = False
-            with self._cond:
-                while not self._command_finished():
-                    if self._kill_gen != kill_gen:
-                        self._ack_kill_gen = self._kill_gen
-                        aborted = True
-                        break
-                    if self._proc is not proc or self._generation != gen:
-                        aborted = True
-                        break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        timed_out = True
-                        break
-                    self._cond.wait(timeout=min(remaining, 0.1))
-                out_raw = bytes(self._out_buf)
-                err_raw = bytes(self._err_buf)
-                out_code = self._out_code
-                completed = out_code is not None and self._err_seen
-                eof_before_sentinel = self._out_eof and out_code is None
-
-            out_text = _strip_sentinel(_cap_bytes(out_raw, self._output_cap_bytes), out_token)
-            err_text = _strip_sentinel(_cap_bytes(err_raw, self._output_cap_bytes), err_token)
-            out_text = redact_secrets(out_text)
-            err_text = redact_secrets(err_text)
-            if timed_out:
-                self._abort_process(proc)
-                return 1, out_text, err_text, True
-            if aborted:
-                self._abort_process(proc)
-                return 1, out_text, err_text, False
-            if eof_before_sentinel:
+                line = self._build_wrapped_line(
+                    command,
+                    out_token,
+                    err_token,
+                    working_dir=working_dir,
+                )
                 try:
-                    proc.wait(timeout=1.0)
-                except Exception:
-                    pass
-                return_code = proc.returncode if proc.returncode is not None else 0
-                self._abort_process(proc)
-                return int(return_code), out_text, err_text, False
-            if not completed:
-                self._abort_process(proc)
-                return 1, out_text, err_text, False
-            return int(out_code), out_text, err_text, False
+                    self._write_all(proc, (line + "\n").encode("utf-8"))
+                except Exception as exc:
+                    with self._cond:
+                        if self._kill_gen != kill_gen:
+                            self._ack_kill_gen = self._kill_gen
+                    self._abort_process(proc)
+                    return 1, "", redact_secrets(f"Failed to write to PowerShell session: {exc}"), False
+
+                deadline = time.monotonic() + timeout_s
+                timed_out = False
+                aborted = False
+                with self._cond:
+                    while not self._command_finished():
+                        if self._kill_gen != kill_gen:
+                            self._ack_kill_gen = self._kill_gen
+                            aborted = True
+                            break
+                        if self._proc is not proc or self._generation != gen:
+                            aborted = True
+                            break
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out = True
+                            break
+                        self._cond.wait(timeout=min(remaining, 0.1))
+                    out_raw = bytes(self._out_buf)
+                    err_raw = bytes(self._err_buf)
+                    out_code = self._out_code
+                    completed = out_code is not None and self._err_seen
+                    eof_before_sentinel = self._out_eof and out_code is None
+
+                out_text = _strip_sentinel(_cap_bytes(out_raw, self._output_cap_bytes), out_token)
+                err_text = _strip_sentinel(_cap_bytes(err_raw, self._output_cap_bytes), err_token)
+                out_text = redact_secrets(out_text)
+                err_text = redact_secrets(err_text)
+                if timed_out:
+                    self._abort_process(proc)
+                    return 1, out_text, err_text, True
+                if aborted:
+                    self._abort_process(proc)
+                    return 1, out_text, err_text, False
+                if eof_before_sentinel:
+                    try:
+                        proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+                    return_code = proc.returncode if proc.returncode is not None else 0
+                    self._abort_process(proc)
+                    return int(return_code), out_text, err_text, False
+                if not completed:
+                    self._abort_process(proc)
+                    return 1, out_text, err_text, False
+                return int(out_code), out_text, err_text, False
+            finally:
+                with self._cond:
+                    self._in_flight = False
+                    self._ack_kill_gen = self._kill_gen
 
     def kill_active(self) -> None:
         with self._cond:
             proc = self._proc
             self._proc = None
-            self._kill_gen += 1
+            if self._in_flight:
+                self._kill_gen += 1
             self._generation += 1
             self._cond.notify_all()
         if proc is None:
@@ -243,6 +251,12 @@ class PersistentPowerShellSession:
                 self._generation += 1
                 self._close_pipes(proc)
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            env = {
+                **os.environ,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GCM_INTERACTIVE": "never",
+                "PIP_NO_INPUT": "1",
+            }
             proc = subprocess.Popen(
                 [self._executable, "-NoProfile", "-NonInteractive", "-NoLogo", "-Command", "-"],
                 stdin=subprocess.PIPE,
@@ -250,6 +264,7 @@ class PersistentPowerShellSession:
                 stderr=subprocess.PIPE,
                 bufsize=0,
                 shell=False,
+                env=env,
                 creationflags=creationflags,
             )
             self._proc = proc
@@ -375,17 +390,38 @@ class PersistentPowerShellSession:
                 pass
 
     @staticmethod
-    def _build_wrapped_line(script: str, out_token: str, err_token: str) -> str:
+    def _build_wrapped_line(
+        script: str,
+        out_token: str,
+        err_token: str,
+        *,
+        working_dir: str | None = None,
+    ) -> str:
         encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
+        push_prefix = ""
+        if working_dir:
+            wd_encoded = base64.b64encode(working_dir.encode("utf-8")).decode("ascii")
+            push_prefix = (
+                f"$__ima_wd=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{wd_encoded}'));"
+                "Push-Location -LiteralPath $__ima_wd -ErrorAction Stop;"
+                "Remove-Variable __ima_wd -ErrorAction SilentlyContinue;"
+                "$__ima_pushed=$true;"
+            )
         return (
             f"$__ima_c=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'));"
-            "$global:LASTEXITCODE=0;$__ima_ok=$true;"
+            "$global:LASTEXITCODE=0;$__ima_ok=$true;$__ima_pushed=$false;"
             "try{"
+            f"{push_prefix}"
             f"$__ima_sb=[ScriptBlock]::Create($__ima_c + \"`n`$__ima_ok = `$?\");"
             "Remove-Variable __ima_c -ErrorAction SilentlyContinue;"
             ". $__ima_sb;"
-            "}catch{[Console]::Error.WriteLine([string]$_);$__ima_ok=$false};"
-            "Remove-Variable __ima_sb -ErrorAction SilentlyContinue;"
+            "}catch{[Console]::Error.WriteLine([string]$_);$__ima_ok=$false}"
+            "finally{"
+            "$__ima_saved_exit=$LASTEXITCODE;"
+            "if($__ima_pushed){Pop-Location -ErrorAction SilentlyContinue};"
+            "$global:LASTEXITCODE=$__ima_saved_exit;"
+            "Remove-Variable __ima_c,__ima_wd,__ima_sb,__ima_pushed,__ima_saved_exit -ErrorAction SilentlyContinue"
+            "};"
             "if(-not $__ima_ok){$__ima_exit=if($LASTEXITCODE -ne 0){[int]$LASTEXITCODE}else{1}}"
             "elseif($LASTEXITCODE -ne 0){$__ima_exit=[int]$LASTEXITCODE}else{$__ima_exit=0};"
             "[Console]::Out.WriteLine('');"

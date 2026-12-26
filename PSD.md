@@ -1,6 +1,6 @@
 # IMA — Product & System Design Specification (`PSD.md`)
 
-> **Status notice (`v2.1.1`):** Historical v1.0 baseline with partial inline v2.0/v2.1 notes. Current live code, layout, and architecture rules live in [AGENTS.md](AGENTS.md) and [map/architecture.md](map/architecture.md).
+> **Status notice (`v3.1.1`):** Strictly historical v1.0 baseline (with partial v2.0/v2.1 inline notes). **Do NOT treat v1.0 pillars here (Colab-first architecture, Apple Liquid Glass / purple magnifying glass, Ask-Every-Time-only rules, EE-only scope, or Antigravity styling/workflows) as active requirements.** Current positioning, live code, and architecture rules live in [AGENTS.md](AGENTS.md), [README.md](README.md), and [map/architecture.md](map/architecture.md).
 
 **Version:** 1.0 (v2.0.0 & v2.1.0 deltas noted inline)  
 **Status:** Ready for Spec Review  

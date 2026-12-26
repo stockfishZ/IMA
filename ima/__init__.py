@@ -1,3 +1,3 @@
-"""IMA — Private screen-aware Windows 11 desktop AI companion."""
+"""IMA — Privacy-first Windows 11 voice computer operator."""
 
-__version__ = "3.0.0"
+__version__ = "3.1.1"

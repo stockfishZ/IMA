@@ -380,7 +380,7 @@ async def test_adaptive_reasoning_escalates_on_distress_resets_on_progress_and_c
         cap0 = controller.capturer.capture_foreground(save=False, extract_ui=True)
         await controller.submit_prompt("Click controls", capture=cap0)
         levels = [c["thinking_level"] for c in client.calls]
-        assert levels == ["low", "high", "max", "low"]
+        assert levels == ["off", "high", "max", "off"]
     finally:
         await controller.aclose()
 
@@ -417,7 +417,7 @@ async def test_adaptive_reasoning_escalates_on_distress_resets_on_progress_and_c
         cap_b = ctrl_b.capturer.capture_foreground(save=False, extract_ui=True)
         await ctrl_b.submit_prompt("Click alternating", capture=cap_b)
         levels_b = [c["thinking_level"] for c in client_b.calls]
-        assert levels_b == ["low", "high", "low", "high", "low"]
+        assert levels_b == ["off", "high", "off", "high", "off"]
     finally:
         await ctrl_b.aclose()
 
@@ -449,6 +449,9 @@ async def test_uia_delta_diff_same_window_and_full_table_on_window_change(
         ("Button", "Close"),
         ("Edit", "Search"),
         ("CheckBox", "Auto"),
+        ("Button", "Refresh"),
+        ("Button", "Print"),
+        ("Button", "Help"),
     ]
     ui_box["table"] = _make_ui_table(base_controls)
     step = {"n": 0}
@@ -478,7 +481,7 @@ async def test_uia_delta_diff_same_window_and_full_table_on_window_change(
 
         r2_tail = _all_text(client.calls[1]["messages"][-1])
         assert UI_CONTROLS_DIFF_HEADER in r2_tail
-        assert "+ #6 [Button] Export" in r2_tail
+        assert "+ #9 [Button] Export" in r2_tail
         assert "Visible UI controls (untrusted labels):" not in r2_tail
 
         r3_tail = _all_text(client.calls[2]["messages"][-1])
@@ -764,7 +767,7 @@ async def test_mid_loop_compaction_triggers_and_resets_ui_diff_baseline(
         client,
         settings_overrides={"assistant_mode": "work", "agent_max_steps": 5},
     )
-    base_ui = [("Button", f"Btn{i}") for i in range(1, 6)]
+    base_ui = [("Button", f"Btn{i}") for i in range(1, 9)]
     ui_box["table"] = _make_ui_table(base_ui)
 
     def _fake_exec(prop, *a, **kw):

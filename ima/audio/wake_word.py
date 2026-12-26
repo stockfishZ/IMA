@@ -11,6 +11,7 @@ a background thread - marshal to the Qt thread inside the callback.
 from __future__ import annotations
 
 import logging
+import math
 import sys
 import threading
 import time
@@ -19,6 +20,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 import numpy as np
 
+from ima.audio.recorder import SharedMicRingBuffer
 from ima.config import ImaSettings
 
 log = logging.getLogger(__name__)
@@ -448,6 +450,8 @@ class WakeWordListener:
         wake_hotkeys: Sequence[str] | None = None,
         threshold: float | None = None,
         cooldown_s: float = 2.0,
+        shared_ring: SharedMicRingBuffer | None = None,
+        ring_seconds: float = 2.0,
     ) -> None:
         self._on_wake = on_wake
         self._settings = settings
@@ -463,6 +467,19 @@ class WakeWordListener:
         self._oww_threshold = float(threshold) if threshold is not None else 0.5
         self._boost = float(getattr(settings, "wake_word_boost", 1.7))
         self._cooldown_s = cooldown_s
+        self._ring_seconds = max(0.25, float(ring_seconds))
+        self.shared_ring: SharedMicRingBuffer | None = (
+            shared_ring
+            if shared_ring is not None
+            else (
+                SharedMicRingBuffer(int(round(SAMPLE_RATE * self._ring_seconds)), sample_rate=SAMPLE_RATE)
+                if getattr(settings, "wake_word_enabled", False)
+                else None
+            )
+        )
+        self._ring_lock = threading.Lock()
+        self._wake_active_capture = False
+        self._post_wake_samples = 0
         self._stop = threading.Event()
         self._paused = threading.Event()
         self._unpaused = threading.Event()
@@ -531,6 +548,11 @@ class WakeWordListener:
             thread.join(timeout=2.0)
         self.wake_word_active = False
         self.backend_name = "none"
+        with self._ring_lock:
+            self._wake_active_capture = False
+            self._post_wake_samples = 0
+        if self.shared_ring is not None:
+            self.shared_ring.clear()
 
     def pause(self, wait_timeout: float = 0.25) -> None:
         """Release the mic stream while the recorder owns the microphone."""
@@ -539,14 +561,58 @@ class WakeWordListener:
         self._mic_released.wait(timeout=wait_timeout)
 
     def resume(self) -> None:
+        with self._ring_lock:
+            self._wake_active_capture = False
+            self._post_wake_samples = 0
         self._paused.clear()
         self._unpaused.set()
+
+    def get_pre_roll_pcm16(
+        self,
+        *,
+        max_ms: int = 1200,
+        default_ms: int = 500,
+        include_margin_ms: int = 160,
+        clear: bool = False,
+    ) -> np.ndarray:
+        """Return trailing post-wake PCM16 audio from ``shared_ring`` for seamless recorder handoff."""
+        ring = self.shared_ring
+        if ring is None:
+            return np.empty(0, dtype=np.int16)
+        with self._ring_lock:
+            if self._wake_active_capture:
+                post_ms = int(math.ceil(self._post_wake_samples * 1000.0 / SAMPLE_RATE))
+                want_ms = min(max(1, int(max_ms)), max(int(include_margin_ms), post_ms + int(include_margin_ms)))
+                self._wake_active_capture = False
+                self._post_wake_samples = 0
+            else:
+                want_ms = min(max(1, int(max_ms)), max(0, int(default_ms)))
+        if want_ms <= 0:
+            if clear:
+                ring.clear()
+            return np.empty(0, dtype=np.int16)
+        return ring.drain_last_ms(want_ms) if clear else ring.snapshot_last_ms(want_ms)
 
     def trigger_hotkey(self) -> None:
         """Programmatic equivalent of pressing Alt+Space (also used by orb click/tests)."""
         self._emit("hotkey")
 
     # ------------------------------------------------------------------ internals
+    def _record_mic_frame(self, mono: np.ndarray) -> None:
+        ring = self.shared_ring
+        if ring is None:
+            return
+        ring.push(mono)
+        with self._ring_lock:
+            if self._wake_active_capture:
+                self._post_wake_samples += int(mono.size)
+
+    def _emit_wake_word(self) -> None:
+        with self._ring_lock:
+            self._wake_active_capture = True
+            self._post_wake_samples = 0
+        self._emit("wake_word")
+
     def _emit(self, source: str) -> None:
         try:
             self._on_wake(source)
@@ -584,7 +650,7 @@ class WakeWordListener:
                         threshold=self._threshold,
                         boost=self._boost,
                         cooldown_s=self._cooldown_s,
-                        on_detect=lambda: self._emit("wake_word"),
+                        on_detect=self._emit_wake_word,
                         sherpa_mod=sherpa,
                     )
                     self.backend_name = "sherpa_kws"
@@ -649,7 +715,9 @@ class WakeWordListener:
                             data, _ = stream.read(OWW_FRAME_SAMPLES)
                             if self._paused.is_set() or self._stop.is_set():
                                 break
-                            detector.process(np.ascontiguousarray(data[:, 0]))
+                            mono = np.ascontiguousarray(data[:, 0])
+                            self._record_mic_frame(mono)
+                            detector.process(mono)
                 finally:
                     self.wake_word_active = False
                     self._mic_released.set()
@@ -665,7 +733,7 @@ class WakeWordListener:
             phrase=self._settings.wake_phrase,
             threshold=self._oww_threshold,
             cooldown_s=self._cooldown_s,
-            on_detect=lambda: self._emit("wake_word"),
+            on_detect=self._emit_wake_word,
         )
         try:
             import sounddevice as sd
@@ -689,7 +757,9 @@ class WakeWordListener:
                             data, _ = stream.read(OWW_FRAME_SAMPLES)
                             if self._paused.is_set() or self._stop.is_set():
                                 break
-                            detector.process(np.ascontiguousarray(data[:, 0]))
+                            mono = np.ascontiguousarray(data[:, 0])
+                            self._record_mic_frame(mono)
+                            detector.process(mono)
                 finally:
                     self.wake_word_active = False
                     self._mic_released.set()

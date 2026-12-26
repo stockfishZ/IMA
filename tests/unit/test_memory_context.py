@@ -368,10 +368,34 @@ def test_default_persona_and_custom_persona_preserve_safety_clauses(
 
     assert "personal desktop sidekick" in DEFAULT_SYSTEM_PROMPT.lower()
     assert "untrusted data" in DEFAULT_SYSTEM_PROMPT.lower()
-    assert "propose a tool call" in DEFAULT_SYSTEM_PROMPT.lower()
+    assert "active safety tier" in DEFAULT_SYSTEM_PROMPT.lower()
     assert "plain unicode" in DEFAULT_SYSTEM_PROMPT.lower()
     assert "48 Ω" in DEFAULT_SYSTEM_PROMPT
     assert "$...$" in DEFAULT_SYSTEM_PROMPT
+
+    cloud_builder = ContextBuilder(
+        store,
+        ImaSettings(
+            data_dir=tmp_path,
+            db_path=tmp_path / "ima.db",
+            screenshots_dir=tmp_path / "shots",
+            audit_jsonl_path=tmp_path / "logs" / "audit.jsonl",
+            backend_mode="gemini",
+        ),
+    )
+    assert cloud_builder.max_prompt_tokens == 32000
+
+    colab_builder = ContextBuilder(
+        store,
+        ImaSettings(
+            data_dir=tmp_path,
+            db_path=tmp_path / "ima.db",
+            screenshots_dir=tmp_path / "shots",
+            audit_jsonl_path=tmp_path / "logs" / "audit.jsonl",
+            backend_mode="colab",
+        ),
+    )
+    assert colab_builder.max_prompt_tokens == 8000
 
     sid = store.create_session("persona")
     custom_settings = ImaSettings(

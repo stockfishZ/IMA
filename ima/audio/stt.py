@@ -289,14 +289,23 @@ class LocalSherpaSTT:
         with self._lock:
             self._recognizer = None
 
-    def transcribe_pcm16(self, samples: np.ndarray, sample_rate: int = 16000) -> str:
-        """Transcribe mono PCM16 or float32 samples synchronously."""
-        arr = np.asarray(samples)
+    def transcribe_pcm16(
+        self,
+        pcm16: np.ndarray | None = None,
+        sample_rate: int = 16000,
+        *,
+        samples: np.ndarray | None = None,
+    ) -> str:
+        """Transcribe mono PCM16 or float32 samples directly without WAV encode/decode."""
+        raw_input = pcm16 if pcm16 is not None else samples
+        if raw_input is None:
+            return ""
+        arr = np.asarray(raw_input)
         if arr.size == 0:
             return ""
         if arr.dtype != np.float32:
             if np.issubdtype(arr.dtype, np.integer):
-                arr = arr.astype(np.float32) / 32768.0
+                arr = arr.astype(np.float32) * (1.0 / 32768.0)
             else:
                 arr = arr.astype(np.float32)
         if arr.ndim > 1:

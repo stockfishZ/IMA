@@ -281,11 +281,11 @@ def test_should_attach_screenshot_names_first_policy() -> None:
     assert should_attach_screenshot(
         is_first_round=False, window_changed=False, ui_control_count=20, force_visual=True
     ) is True
-    # Canvas apps (< 4 UIA controls) always attach pixels
+    # Canvas apps (< 8 UIA controls) always attach pixels
     assert should_attach_screenshot(is_first_round=False, window_changed=False, ui_control_count=0) is True
-    assert should_attach_screenshot(is_first_round=False, window_changed=False, ui_control_count=3) is True
-    # Rich UIA (>= 4 controls) on same window skips pixels (names-first!)
-    assert should_attach_screenshot(is_first_round=False, window_changed=False, ui_control_count=4) is False
+    assert should_attach_screenshot(is_first_round=False, window_changed=False, ui_control_count=7) is True
+    # Rich UIA (>= 8 controls) on same window skips pixels (names-first!)
+    assert should_attach_screenshot(is_first_round=False, window_changed=False, ui_control_count=8) is False
     assert should_attach_screenshot(is_first_round=False, window_changed=False, ui_control_count=40) is False
 
 
@@ -391,17 +391,17 @@ async def test_work_mode_names_first_uia_refresh_skips_redundant_image_and_fixes
     )
     try:
         step = {"n": 0}
-        ui_box["table"] = _make_ui_elements("Initial", 5)
+        ui_box["table"] = _make_ui_elements("Initial", 8)
 
         def _fake_exec(prop, *args, **kwargs):
             step["n"] += 1
             if step["n"] == 1:
-                # Visual pixel change + rich UIA tree, SAME window -> names-first omits pixels!
+                # Visual pixel change + rich UIA tree (>=8 controls), SAME window -> names-first omits pixels!
                 color_box["color"] = (180, 50, 90)
-                ui_box["table"] = _make_ui_elements("AfterChanged", 5)
+                ui_box["table"] = _make_ui_elements("AfterChanged", 8)
             else:
                 # NO visual pixel change, SAME window, fresh UIA controls -> still gives fresh #id list!
-                ui_box["table"] = _make_ui_elements("AfterUnchanged", 5)
+                ui_box["table"] = _make_ui_elements("AfterUnchanged", 8)
             return ActionResult(proposal_id=prop.id, ok=True, decision="executed", output=f"Clicked step {step['n']}.")
 
         monkeypatch.setattr(controller, "_exec_proposal_sync", _fake_exec)
@@ -410,23 +410,23 @@ async def test_work_mode_names_first_uia_refresh_skips_redundant_image_and_fixes
         assert reply is not None
         assert reply.text == "Switched tabs."
 
-        # Round 2 (index 1): changed pixels + same window + 5 UIA controls -> text-only refresh + sole image kept
+        # Round 2 (index 1): changed pixels + same window + 8 UIA controls -> text-only refresh + sole image kept
         r2_msgs = client.seen_messages[1]
         assert _image_part_count(r2_msgs) == 1
         assert "#1 [Button] Initial 1" not in _all_text(r2_msgs[1])
         r2_tail = _all_text(r2_msgs[-1])
         assert "names-first UIA refresh" in r2_tail
-        assert "#5 [Button] AfterChanged 5" in r2_tail
+        assert "#8 [Button] AfterChanged 8" in r2_tail
         assert "[TASK STATE]" in r2_tail
         assert "ok (changed)" in r2_tail
 
-        # Round 3 (index 2): unchanged pixels + same window + 5 UIA controls -> fresh UIA still sent!
+        # Round 3 (index 2): unchanged pixels + same window + 8 UIA controls -> fresh UIA still sent!
         r3_msgs = client.seen_messages[2]
         assert _image_part_count(r3_msgs) == 1
         r3_tail = _all_text(r3_msgs[-1])
         assert "Screen unchanged after last action" in r3_tail
-        assert "#5 [Button] AfterUnchanged 5" in r3_tail
-        assert "#5 [Button] AfterChanged 5" not in r3_tail
+        assert "#8 [Button] AfterUnchanged 8" in r3_tail
+        assert "#8 [Button] AfterChanged 8" not in r3_tail
         assert "ok (no visual change)" in r3_tail
         assert r3_tail.count("[TASK STATE]") == 1
     finally:

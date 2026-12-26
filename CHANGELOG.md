@@ -2,6 +2,37 @@
 
 All notable changes to **IMA** are documented in this file.
 
+## [3.1.1] - 2026-12-26
+
+Branch: `v3.1.1` (forked from `origin/main` `fdbda54`) · Rust tests: `43 passed` (`ima-audio` 10, `ima-core` 12, `ima-win32` 21) · Python tests: `1,124 passed, 1 skipped` (`IMA_DISABLE_RUST=1` fallback: `217 passed`)
+
+### Added
+- **Tier 3 Native Speed, Instant Controls & Direct Browser Channel:**
+  - **Opt-In Loopback Chromium CDP (`ima/actions/browser_cdp.py`):** Loopback-only (`127.0.0.1:9222`) `browser_tabs`, `browser_navigate`, `browser_read_dom`, and `browser_act` with `PrivacyGuard` URL/title checks, password/cookie/storage hard-blanking, `SafetySheet` gating, and automatic UIA/vision fallback when closed.
+  - **Expanded Zero-AI Instant Router & Direct UIA Button Binding (`ima/actions/instant.py`, `ima/actions/desktop_tools.py`):** `<50 ms` local routing for browser tabs, navigation, scroll, edit/zoom/media hotkeys, `window_control` (minimize/maximize/restore/snap/close), and unambiguous 1-match `"click <button>"` UIA binding (skipping screenshot capture on non-visual commands).
+  - **Rust `AudioRingBuffer` & Native BGRA Capture (`rust/crates/ima-audio/src/ring_buffer.rs`, `rust/crates/ima-win32/src/capture_fast.rs`):** 2-second lock-free wake pre-roll ring buffer + zero-copy `rms_level_i16_bytes` (`~2 µs/call`), plus GIL-released Win32 BGRA capture (`~7–22 ms`) with automatic `mss` fallback.
+  - **Mid-Stream Speculative Tier-0 Dispatch (`ima/client/gateway_client.py`, `ima/controller/tool_dispatch.py`):** Launches strictly Tier-0 read-only tool calls while SSE streaming finishes (`tool_call_ready`).
+- **Tier 2 Grounded Perception v2, Inline Power Tools, Working Memory & Live Work Thoughts:**
+  - **Persistent Rust UIA STA Worker + Local WinRT OCR (`rust/crates/ima-win32/src/perception.rs`, `ima/vision/ui_elements.py`):** Cached server-side `OrCondition` filtering (`~69 ms` warm), compact control state (`*` focused, `[x]` checked, `[dis]` disabled, redacted `val`), salience ranking, `(role, name)` stale-`#id` auto-rebind, and local `~4 ms` `Windows.Media.Ocr` (`ocr_image_bgra`) auto-merged when native UIA finds `<8` controls.
+  - **Inline Power Tools, Safe Micro-Batching & Fast Text Entry (`ima/controller/tool_dispatch.py`, `ima/actions/gui_executor.py`, `ima/actions/input_win32.py`):** Promoted shell/file/URL/clipboard tools to inline Work-loop execution, added safe target-less `click → type → Enter` micro-batching, atomic `type_text` target+clear+batched `SendInput` (`132–148×` faster), and per-app Playbooks injected strictly in dynamic user context (100% KV-cache invariant).
+  - **Structured Working Memory & 3-Rung Self-Correction (`ima/controller/task_state.py`, `ima/controller/post_action_verify.py`):** Bounded `<=120`-token `TaskStateLedger` v2 (`Plan` + `Sticky Facts` + `Avoid`), read-only FTS5 `search_memory`, 3/4-step zero-progress & oscillation circuit breakers, `<=60`-token `[OBSERVATION]` with `200×200 px` local ROI MAD, and 3-rung distress ladder.
+  - **Live Text "Think-Out-Loud" Work Feed (`ima/ui/hud_window.py`):** Silent, click-through, non-focus-stealing redacted thought ticker inside the floating Work pill (zero TTS).
+- **Tier 1 Speed, Reliability & Any-Model Resilience:**
+  - Eliminated double post-VAD Whisper runs (`last_partial_matches_voiced()` + `transcribe_pcm16`), lowered `vad_silence_ms` to `700 ms`, defaulted `tts_provider="auto"`, enabled HTTP/2 (`h2`) + wake TLS `prewarm()`, RAM-only hot capture (`save=False`), Step-1 `thinking_level="off"` (DeepSeek `thinking: {"type": "disabled"}` + Gemini `thinkingBudget: 0`), refine reasoning-starvation auto-retry (`256 → 768`), deterministic JSON tool-arg repair (incl. Windows `\` paths), and live salvage/execution of DeepSeek `<｜DSML｜invoke>`, Qwen `<tool_call>`, and Anthropic `<invoke>` leaks.
+  - Fixed 6 critical reliability bugs: `ChangeGate` 2 s heartbeat decoupled from `pixel_changed`, automatic `focus_window_hardened` before keyboard/pointer actions (fixing unfocused `Ctrl+T`), `IMA_EVENT_TAG` on `send_ctrl_v`, non-text clipboard protection, idle-`F12` shell isolation + `release_all_inputs()`, virtual-desktop bounds validation, per-monitor `QScreen` DPI mapping, and strict Anthropic message-role alternation.
+- **Phase 3 Desktop & Power-Channel Tools (`ima/actions/desktop_tools.py`, `ima/actions/shell_session.py`, `ima/controller/tools.py`):** Added `list_windows`, `focus_window`, `read_clipboard`, `wait`, `patch_file`, and `grep_files`, a stateful `PersistentPowerShellSession`, verified click echo, slow-UIA backoff guard, and instant `switch to` / `focus` / `wait` / `grep` local routing.
+- **Phase 2 Native Rust UIA & Z-Order Perception (`rust/crates/ima-win32/src/perception.rs`):** Added native Rust Z-order window listing, Chromium/Electron accessibility nudging, high-coverage UIA snapshots, and refine-skip when UIA grounding is already exact.
+- **Phase 1 Token & Loop Efficiency:** Compacted tool schemas, added KV-cache prefix guards, UIA delta diffs (`diff_ui_tables`), adaptive reasoning escalation, mid-loop compaction (`128k` context budget), oscillation tracking, and cached proxy-password redaction.
+- **v3.1 Voice & Floating Glass UX (on `main` `fdbda54`):** Floating obsidian/frosted pill & HUD, 2-pane Settings with Geist fonts, screen-edge focus aura (`ima/ui/skydive_aura.py`), RoomEar dynamic ambient-noise VAD + incomplete-sentence endpointing (`ima/audio/speech_endpoint.py`), live partial voice transcript pill, `Strict` / `Balanced` / `Turbo` security tiers, rolling `[TASK STATE]` ledger, Windows app discovery, and cross-window Work history isolation.
+
+### Changed
+- **Monolith Refactors:** Split `ima/actions/executor.py` (`2,189 → 565` lines) into `gui_executor.py` + `file_and_shell_executor.py`, and split `ima/controller/turn_loop_mixin.py` (`2,144 → 955` lines) into `tool_dispatch.py` + `post_action_verify.py`, preserving all facade exports and loggers.
+- **Refocused Product Identity & Agent Docs:** Realigned `README.md`, `pyproject.toml`, `ima/__init__.py`, `ima/main.py`, `AGENTS.md`, `PSD.md` banner, and `map/` around IMA's core positioning as a **privacy-first Windows 11 voice computer operator** (autonomous Work Mode + visual Guide Mode), removing stale v1 Colab-first, EE-only, and Antigravity-styling directives.
+- **Prompt, Token Cap & Tray Cleanup:** Updated `_SAFETY_CLAUSE` and default system prompts in `ima/memory/context_builder.py` (mode-scoped frozen tool lists, lean Work Mode static prompt, app-neutral grounding); lifted `ContextBuilder`'s default initial prompt budget from `8,000` to `32,000` for cloud backends (keeping `8,000` for Colab); made tray status labels and `"Launch Colab Notebook"` visibility backend-aware; updated `OrbWindow` initial check for configured Gemini keys; removed competitor brand copy from Settings.
+- **Phase 0 Cleanup:** Removed broken `opencode_client.py` (385 lines), raised `agent_max_steps` from `15` to `35`, tightened policy defaults, and wired remaining Rust exports.
+
+---
+
 ## [3.0.0] - 2026-12-22
 
 Branch: `main` (promoted from `v3`) · Tag: `v3.0.0` · Rust tests: `22 passed` (`ima-core` 12, `ima-win32` 5, `ima-audio` 5) · Python tests: `734 passed, 1 skipped` (`USING_RUST = True`)

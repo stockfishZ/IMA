@@ -168,6 +168,7 @@ class ImaSettings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_stt_model: str = "gemini-3.5-flash-lite"
+    escalation_model: str = ""
     openai_stt_model: str = "whisper-large-v3-turbo"
     stt_provider: Literal["auto", "local", "gemini", "openai_compatible"] = "auto"
     local_stt_model: Literal["auto", "base.en", "tiny.en"] = "auto"
@@ -183,7 +184,7 @@ class ImaSettings(BaseSettings):
     wake_chime_enabled: bool = True
     mic_device: str = ""
     tts_enabled: bool = True
-    tts_provider: str = "chatterbox"
+    tts_provider: str = "auto"
     tts_voice: str = "af_heart"
     pocket_tts_voice: str = "alba"
     edge_tts_voice: str = "en-US-AvaMultilingualNeural"
@@ -197,6 +198,7 @@ class ImaSettings(BaseSettings):
     tts_speed: float = 1.0
     assistant_persona: str = ""
     assistant_mode: Literal["buddy", "work"] = "buddy"
+    work_live_thoughts: bool = True
     security_tier: SecurityTier = "balanced"
     agent_tier1_auto: bool = True
     agent_max_steps: int = 35
@@ -214,7 +216,7 @@ class ImaSettings(BaseSettings):
     guide_refine_timeout_s: float = 8.0
     instant_commands_enabled: bool = True
     vad_noise_escape_enabled: bool = False
-    vad_silence_ms: int = 1200
+    vad_silence_ms: int = 700
     vad_adaptive_silence_ms: int = 1000
     vad_smart_endpoint_enabled: bool = True
     vad_unfinished_silence_ms: int = 2200

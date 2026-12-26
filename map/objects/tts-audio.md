@@ -19,9 +19,9 @@ Speech output (`ima/audio/tts.py` orchestrator + `ima/audio/tts_backends/` + `ch
   - `ima/audio/tts_backends/local_light.py:52` (`KokoroBackend`), `:196` (`PiperBackend`), `:250` (`SapiBackend`), `:295` (`PocketTTSBackend`)
   - `ima/audio/tts_backends/chatterbox.py:53` (`_find_chatterbox_worker_python`), `:70` (`_chatterbox_worker_script`), `:90` (`ChatterboxBackend`)
 - Chatterbox worker: `ima/audio/chatterbox_worker.py` (220 lines)
-- Local STT: `ima/audio/stt.py:60` (`discover_local_stt_model`), `:103` (`decode_wav_to_float32`), `:139` (`clean_whisper_text`), `:149` (`LocalSherpaSTT`)
-- Wake word & mic: `ima/audio/wake_word.py` (700 lines), `ima/audio/recorder.py` (347 lines), `ima/audio/speech_filter.py` (518 lines)
-- Defaults: `ima/config.py:175` (`stt_provider`), `:189` (`tts_provider="chatterbox"`)
+- Local STT: `ima/audio/stt.py:62` (`discover_local_stt_model`), `:105` (`decode_wav_to_float32`), `:145` (`clean_whisper_text`), `:158` (`LocalSherpaSTT`)
+- Wake word, mic, shared ring & RoomEar VAD: `ima/audio/wake_word.py` (`WakeWordListener` w/ `shared_ring`, `get_pre_roll_pcm16`), `ima/audio/recorder.py` (`SharedMicRingBuffer`, `rms_level` via `_ima_rust.rms_level_i16_bytes`, `AudioRecorder`, `record_until_silence(..., pre_roll_pcm16=...)`), `rust/crates/ima-audio/src/ring_buffer.rs` (`AudioRingBuffer`, `rms_level_i16_bytes`), `ima/audio/speech_endpoint.py` (`RoomEar`, `incomplete_pause_seconds`, `is_stop_phrase`, `is_too_short_click`), `ima/audio/speech_filter.py`
+- Defaults: `ima/config.py:172` (`stt_provider`), `:186` (`tts_provider="chatterbox"`)
 
 ## Known traps
 
@@ -30,5 +30,5 @@ Speech output (`ima/audio/tts.py` orchestrator + `ima/audio/tts_backends/` + `ch
 
 ## If you change this
 
-- **Hits:** `ima/controller/backends_mixin.py:84`, `:154`, `ima/controller/settings_mixin.py:270`, `:370`, `ima/ui/settings_dialog.py:77`, `tests/unit/test_chatterbox_tts.py`, `tests/unit/test_edge_tts_fixes.py`, `tests/unit/test_audio_pipeline.py`, `tests/unit/test_recorder_vad_escape.py`, `tests/unit/test_speech_filter.py`, `tests/unit/test_egress.py`
+- **Hits:** `ima/controller/backends_mixin.py:82`, `:152`, `ima/controller/settings_mixin.py:273`, `:381`, `ima/controller/turn_loop_mixin.py`, `ima/ui/settings_dialog.py:137`, `tests/unit/test_tier3_voice_ring_and_tools.py`, `tests/unit/test_tier3_rust_audio_capture.py`, `tests/unit/test_chatterbox_tts.py`, `tests/unit/test_edge_tts_fixes.py`, `tests/unit/test_audio_pipeline.py`, `tests/unit/test_speech_endpoint.py`, `tests/unit/test_recorder_vad_escape.py`, `tests/unit/test_speech_filter.py`, `tests/unit/test_egress.py`
 - **Does not hit:** `ima/vision/`, `ima/actions/input_win32.py`, `colab/gateway_server.py`

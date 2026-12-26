@@ -173,7 +173,7 @@ class SettingsDialog(QDialog):
         self._switch_cards: list[QFrame] = []
         self._section_captions: list[QLabel] = []
 
-        self.setWindowTitle("IMA · Desktop Companion Settings")
+        self.setWindowTitle("IMA · Settings")
         self.setWindowFlags(
             Qt.WindowType.Dialog
             | Qt.WindowType.FramelessWindowHint
@@ -950,7 +950,7 @@ class SettingsDialog(QDialog):
         self.theme_hint = QLabel("Appearance", self._theme_card)
         self.theme_hint.setFont(ui_font(9, QFont.Weight.DemiBold))
         theme_col.addWidget(self.theme_hint)
-        self._theme_sub = QLabel("Switch between Skydive Obsidian dark and light.", self._theme_card)
+        self._theme_sub = QLabel("Switch between Obsidian dark and Frosted light.", self._theme_card)
         self._theme_sub.setFont(ui_font(8, QFont.Weight.Normal))
         theme_col.addWidget(self._theme_sub)
         theme_row.addLayout(theme_col, 1)

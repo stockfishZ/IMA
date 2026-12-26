@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import logging
+import math
 import os
 import sys
 import threading
@@ -960,6 +961,14 @@ class Win32InputDriver:
     def move_to(self, x: int, y: int) -> None:
         """Move the cursor to physical virtual-desktop coordinates ``(x, y)``."""
         vx, vy, vw, vh = self._virtual_bounds_fn()
+        if vw <= 0 or vh <= 0:
+            raise SendInputError(
+                sent=0,
+                expected=1,
+                last_error=int(self._get_last_error_fn()),
+                likely_uipi=False,
+                message=f"Invalid virtual desktop bounds: ({vx}, {vy}, {vw}, {vh})",
+            )
         nx, ny = normalize_virtual_desktop(x, y, vx, vy, vw, vh)
         self._send([
             _mouse_event(
@@ -1012,10 +1021,11 @@ class Win32InputDriver:
         y2: int,
         *,
         button: str = "left",
-        steps: int = 8,
+        steps: int | None = None,
+        step_delay_s: float = 0.006,
         abort_event: object | None = None,
     ) -> bool:
-        """Drag from ``(x1, y1)`` to ``(x2, y2)``.
+        """Drag from ``(x1, y1)`` to ``(x2, y2)`` using distance-scaled smooth steps.
 
         On abort, moves back to ``(x1, y1)`` before releasing the button so
         mouse-up never clicks an unintended target. Always releases in ``finally``.
@@ -1023,7 +1033,12 @@ class Win32InputDriver:
         key = button.lower()
         if key not in _MOUSE_BUTTON_FLAGS:
             raise ValueError(f"Unsupported mouse button: {button!r}")
-        step_count = max(1, int(steps))
+        if steps is None:
+            dist = math.hypot(x2 - x1, y2 - y1)
+            step_count = max(3, min(6, int(round(dist / 160.0)) + 3))
+        else:
+            step_count = max(1, int(steps))
+        delay = max(0.0, float(step_delay_s))
         if _is_aborted(abort_event):
             return False
 
@@ -1034,7 +1049,7 @@ class Win32InputDriver:
         try:
             self._send([_mouse_event(flags=down_flag)])
             pressed = True
-            self._sleep_fn(0.05)
+            self._sleep_fn(0.02)
             for step in range(1, step_count + 1):
                 if _is_aborted(abort_event):
                     self.move_to(x1, y1)
@@ -1043,8 +1058,8 @@ class Win32InputDriver:
                 xi = round(x1 + (x2 - x1) * t)
                 yi = round(y1 + (y2 - y1) * t)
                 self.move_to(xi, yi)
-                if step < step_count:
-                    self._sleep_fn(0.015)
+                if step < step_count and delay > 0.0:
+                    self._sleep_fn(delay)
             if _is_aborted(abort_event):
                 self.move_to(x1, y1)
                 return False
@@ -1076,13 +1091,16 @@ class Win32InputDriver:
         text: str,
         *,
         abort_event: object | None = None,
-        gap_s: float = 0.015,
+        gap_s: float = 0.002,
         max_chars: int = 1000,
         expected_hwnd: int | None = None,
+        chunk_size: int | None = None,
     ) -> int:
-        """Type text one char (or surrogate pair) per ``SendInput`` call.
+        """Type text using batched ``SendInput`` chunks stamped with ``IMA_EVENT_TAG``.
 
-        Stops immediately on ``abort_event`` or foreground HWND drift.
+        Stops immediately before any batch on ``abort_event`` or foreground HWND drift.
+        For strings of 8+ units (or whenever ``chunk_size`` is set), batches up to
+        24 units per ``SendInput`` call with a <=2 ms inter-chunk yield.
         Returns the number of typing units successfully sent.
         """
         if max_chars < 0:
@@ -1091,25 +1109,53 @@ class Win32InputDriver:
             return 0
         gap = max(0.0, float(gap_s))
         units = utf16_key_units(text[: max_chars * 2])[:max_chars]
+        if chunk_size is not None:
+            eff_chunk = max(1, min(32, int(chunk_size)))
+        else:
+            eff_chunk = 24 if len(units) >= 8 else 1
+
+        batches: list[list[tuple[str, int | None]]] = []
+        if eff_chunk == 1:
+            batches = [[u] for u in units]
+        else:
+            cur: list[tuple[str, int | None]] = []
+            for unit in units:
+                _, vk = unit
+                if vk is not None:
+                    if cur:
+                        batches.append(cur)
+                        cur = []
+                    batches.append([unit])
+                else:
+                    cur.append(unit)
+                    if len(cur) >= eff_chunk:
+                        batches.append(cur)
+                        cur = []
+            if cur:
+                batches.append(cur)
 
         sent_units = 0
-        for idx, (chunk, vk) in enumerate(units):
+        for b_idx, batch in enumerate(batches):
             if _is_aborted(abort_event):
                 break
             if expected_hwnd is not None and expected_hwnd != 0:
                 if self._foreground_fn() != expected_hwnd:
                     break
-            if vk is not None:
-                events = [_key_event(vk=vk), _key_event(vk=vk, keyup=True)]
-            else:
-                raw = chunk.encode("utf-16-le")
-                code_units = [int.from_bytes(raw[i : i + 2], "little") for i in range(0, len(raw), 2)]
-                events = [_unicode_event(cu) for cu in code_units] + [
-                    _unicode_event(cu, keyup=True) for cu in code_units
-                ]
+            events: list[_INPUT] = []
+            for chunk, vk in batch:
+                if vk is not None:
+                    events.extend((_key_event(vk=vk), _key_event(vk=vk, keyup=True)))
+                else:
+                    raw = chunk.encode("utf-16-le")
+                    code_units = [
+                        int.from_bytes(raw[i : i + 2], "little")
+                        for i in range(0, len(raw), 2)
+                    ]
+                    events.extend(_unicode_event(cu) for cu in code_units)
+                    events.extend(_unicode_event(cu, keyup=True) for cu in code_units)
             self._send(events)
-            sent_units += 1
-            if gap > 0.0 and idx + 1 < len(units):
+            sent_units += len(batch)
+            if gap > 0.0 and b_idx + 1 < len(batches):
                 self._sleep_fn(gap)
         return sent_units
 

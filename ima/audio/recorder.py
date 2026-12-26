@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
+from collections import deque
 import io
 import logging
 import math
 import threading
 import wave
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 
 import numpy as np
 
@@ -49,9 +50,193 @@ def rms_level(frame: np.ndarray) -> float:
         return 0.0
     rs = rust_module()
     if rs is not None:
-        return rs.rms_level_i16(np.ascontiguousarray(frame, dtype=np.int16).ravel().tolist())
+        arr = np.ascontiguousarray(frame, dtype="<i2").ravel()
+        fn_bytes = getattr(rs, "rms_level_i16_bytes", None)
+        if fn_bytes is not None:
+            return float(fn_bytes(arr.tobytes()))
+        return float(rs.rms_level_i16(arr.tolist()))
     samples = frame.astype(np.float64) / 32768.0
     return float(np.sqrt(np.mean(samples * samples)))
+
+
+class SharedMicRingBuffer:
+    """Thread-safe rolling PCM16 mic ring buffer (Rust-backed with pure-Python deque fallback)."""
+
+    def __init__(
+        self,
+        capacity_samples: int = DEFAULT_SAMPLE_RATE * 2,
+        *,
+        sample_rate: int = DEFAULT_SAMPLE_RATE,
+    ) -> None:
+        self.sample_rate = max(1, int(sample_rate))
+        self.capacity_samples = max(1, int(capacity_samples))
+        self._lock = threading.Lock()
+        self._chunks: deque[np.ndarray] = deque()
+        self._total_samples: int = 0
+        self._rust: Any | None = None
+        rs = rust_module()
+        if rs is not None and hasattr(rs, "AudioRingBuffer"):
+            try:
+                self._rust = rs.AudioRingBuffer(self.capacity_samples, self.sample_rate)
+            except TypeError:
+                try:
+                    self._rust = rs.AudioRingBuffer(self.capacity_samples)
+                except TypeError:
+                    try:
+                        self._rust = rs.AudioRingBuffer()
+                    except Exception:
+                        self._rust = None
+            except Exception:
+                self._rust = None
+
+    @property
+    def using_rust(self) -> bool:
+        return self._rust is not None
+
+    @staticmethod
+    def _coerce_rust_pcm(raw: Any) -> np.ndarray:
+        if raw is None:
+            return np.empty(0, dtype=np.int16)
+        if isinstance(raw, (bytes, bytearray, memoryview)):
+            buf = bytes(raw)
+            even = (len(buf) // 2) * 2
+            if even <= 0:
+                return np.empty(0, dtype=np.int16)
+            return np.frombuffer(buf[:even], dtype="<i2").copy()
+        return np.ascontiguousarray(raw, dtype=np.int16).ravel()
+
+    def push_bytes(self, pcm_bytes: bytes | bytearray | memoryview) -> None:
+        raw = bytes(pcm_bytes)
+        even = (len(raw) // 2) * 2
+        if even <= 0:
+            return
+        if even != len(raw):
+            raw = raw[:even]
+        if self._rust is not None:
+            fn = getattr(self._rust, "push_bytes", None)
+            if fn is not None:
+                fn(raw)
+                return
+            arr = np.frombuffer(raw, dtype="<i2")
+            self._rust.push_samples(arr.tolist())
+            return
+        arr = np.frombuffer(raw, dtype="<i2").copy()
+        self._push_py_array(arr)
+
+    def push_samples(self, samples: np.ndarray | Sequence[int]) -> None:
+        arr = np.ascontiguousarray(samples, dtype="<i2").ravel()
+        if arr.size == 0:
+            return
+        if self._rust is not None:
+            fn_bytes = getattr(self._rust, "push_bytes", None)
+            if fn_bytes is not None:
+                fn_bytes(arr.tobytes())
+                return
+            self._rust.push_samples(arr.tolist())
+            return
+        self._push_py_array(arr.copy())
+
+    def push(self, frame: np.ndarray | bytes | bytearray | memoryview) -> None:
+        if isinstance(frame, (bytes, bytearray, memoryview)):
+            self.push_bytes(frame)
+            return
+        self.push_samples(frame)
+
+    def _push_py_array(self, arr: np.ndarray) -> None:
+        if arr.size == 0:
+            return
+        if arr.size > self.capacity_samples:
+            arr = arr[-self.capacity_samples :].copy()
+        with self._lock:
+            self._chunks.append(arr)
+            self._total_samples += int(arr.size)
+            excess = self._total_samples - self.capacity_samples
+            while excess > 0 and self._chunks:
+                head = self._chunks[0]
+                if head.size <= excess:
+                    self._chunks.popleft()
+                    self._total_samples -= int(head.size)
+                    excess -= int(head.size)
+                else:
+                    self._chunks[0] = head[excess:]
+                    self._total_samples -= excess
+                    excess = 0
+
+    def snapshot_all(self) -> np.ndarray:
+        if self._rust is not None:
+            fn_bytes = getattr(self._rust, "snapshot_all_bytes", None)
+            if callable(fn_bytes):
+                return self._coerce_rust_pcm(fn_bytes())
+            return self._coerce_rust_pcm(self._rust.snapshot_all())
+        with self._lock:
+            if not self._chunks:
+                return np.empty(0, dtype=np.int16)
+            if len(self._chunks) == 1:
+                return self._chunks[0].copy()
+            return np.concatenate(list(self._chunks))
+
+    def snapshot_last_ms(self, ms: int) -> np.ndarray:
+        ms_int = int(ms)
+        if ms_int <= 0:
+            return np.empty(0, dtype=np.int16)
+        want = min(self.capacity_samples, max(1, int(round(ms_int * self.sample_rate / 1000.0))))
+        if self._rust is not None:
+            fn_bytes = getattr(self._rust, "snapshot_last_ms_bytes", None)
+            if callable(fn_bytes):
+                try:
+                    return self._coerce_rust_pcm(fn_bytes(ms_int))
+                except TypeError:
+                    pass
+            if hasattr(self._rust, "snapshot_last_ms"):
+                try:
+                    return self._coerce_rust_pcm(self._rust.snapshot_last_ms(ms_int))
+                except TypeError:
+                    pass
+            all_pcm = self.snapshot_all()
+            if all_pcm.size <= want:
+                return all_pcm
+            return all_pcm[-want:].copy()
+        all_pcm = self.snapshot_all()
+        if all_pcm.size <= want:
+            return all_pcm
+        return all_pcm[-want:].copy()
+
+    def drain_last_ms(self, ms: int) -> np.ndarray:
+        if self._rust is not None:
+            out = self.snapshot_last_ms(ms)
+            self.clear()
+            return out
+        ms_int = int(ms)
+        if ms_int <= 0:
+            self.clear()
+            return np.empty(0, dtype=np.int16)
+        want = min(self.capacity_samples, max(1, int(round(ms_int * self.sample_rate / 1000.0))))
+        with self._lock:
+            if not self._chunks:
+                return np.empty(0, dtype=np.int16)
+            combined = self._chunks[0].copy() if len(self._chunks) == 1 else np.concatenate(list(self._chunks))
+            self._chunks.clear()
+            self._total_samples = 0
+        if combined.size <= want:
+            return combined
+        return combined[-want:].copy()
+
+    def clear(self) -> None:
+        if self._rust is not None:
+            self._rust.clear()
+            return
+        with self._lock:
+            self._chunks.clear()
+            self._total_samples = 0
+
+    def __len__(self) -> int:
+        if self._rust is not None:
+            fn = getattr(self._rust, "len", None)
+            if callable(fn):
+                return int(fn())
+            return len(self._rust)
+        with self._lock:
+            return self._total_samples
 
 
 def rms_dbfs(frame: np.ndarray) -> float:
@@ -205,7 +390,8 @@ class AudioRecorder:
         short_app_silence_ms: int = 600,
         min_speech_ms: int = 150,
         partial_check_ms: int = 350,
-        mid_speech_peek_ms: int = 600,
+        mid_speech_peek_ms: int = 0,
+        shared_ring: SharedMicRingBuffer | None = None,
     ) -> None:
         self.sample_rate = sample_rate
         self.frame_ms = frame_ms
@@ -232,8 +418,23 @@ class AudioRecorder:
         self.partial_check_ms = max(0, int(partial_check_ms))
         self.mid_speech_peek_ms = max(0, int(mid_speech_peek_ms))
         self.last_partial_text: str = ""
+        self.last_partial_pause_gen: int = -1
+        self.last_partial_voiced_frames: int = 0
+        self.last_pause_gen: int = 0
+        self.last_voiced_frames: int = 0
+        self.last_pcm16: np.ndarray | None = None
         self.last_error: str | None = None
+        self.shared_ring: SharedMicRingBuffer | None = shared_ring
         self._frame_source: FrameSource = frame_source or _sounddevice_frames(sample_rate, device=self.device)
+
+    def last_partial_matches_voiced(self) -> bool:
+        """Return True when ``last_partial_text`` already covers all voiced frames of the finished utterance."""
+        return (
+            bool((self.last_partial_text or "").strip())
+            and self.last_voiced_frames > 0
+            and self.last_partial_pause_gen == self.last_pause_gen
+            and self.last_partial_voiced_frames == self.last_voiced_frames
+        )
 
     @property
     def frame_len(self) -> int:
@@ -245,24 +446,42 @@ class AudioRecorder:
         cancel_event: threading.Event | None = None,
         *,
         partial_stt_fn: Callable[[bytes], str] | None = None,
+        partial_pcm_stt_fn: Callable[[np.ndarray, int], str] | None = None,
+        pre_roll_pcm16: np.ndarray | bytes | bytearray | memoryview | None = None,
+        shared_ring: SharedMicRingBuffer | None = None,
+        pre_roll_ring_ms: int | None = None,
     ) -> bytes:
         self.last_error = None
         self.last_partial_text = ""
+        self.last_partial_pause_gen = -1
+        self.last_partial_voiced_frames = 0
+        self.last_pause_gen = 0
+        self.last_voiced_frames = 0
+        self.last_pcm16 = None
         frame_len = self.frame_len
         frame_s = self.frame_ms / 1000.0
         max_frames = max(1, int(max_seconds * 1000 / self.frame_ms))
         effective_base_s = max(frame_s, self.silence_ms / 1000.0)
         no_speech_frames = max(1, int(self.no_speech_timeout_s * 1000 / self.frame_ms))
         pre_roll_frames = max(0, int(self.pre_roll_ms / self.frame_ms))
+
+        supplied_pre_roll = self._resolve_pre_roll_pcm16(
+            pre_roll_pcm16=pre_roll_pcm16,
+            shared_ring=shared_ring if shared_ring is not None else self.shared_ring,
+            pre_roll_ring_ms=pre_roll_ring_ms,
+        )
+        has_supplied_pre_roll = supplied_pre_roll.size > 0
         ignore_leading_frames = (
-            max(0, int(self.ignore_leading_ms / self.frame_ms)) if self.ignore_leading_ms > 0 else 0
+            0
+            if has_supplied_pre_roll
+            else (max(0, int(self.ignore_leading_ms / self.frame_ms)) if self.ignore_leading_ms > 0 else 0)
         )
         adaptive_frames_needed = (
             max(1, int(self.adaptive_silence_ms / self.frame_ms))
             if self.adaptive_silence_ms is not None and self.adaptive_silence_ms > 0
             else None
         )
-        adaptive_min_speech_frames = max(1, int(1800 / self.frame_ms))
+        adaptive_min_speech_frames = max(1, int(450 / self.frame_ms))
         escape_frames_needed = (
             max(1, int(self.noise_escape_ms / self.frame_ms))
             if self.noise_escape_enabled and self.noise_escape_ms > 0
@@ -278,8 +497,9 @@ class AudioRecorder:
         on_partial = self.on_partial
         use_room_ear = self.use_room_ear
         ear = RoomEar(min_start_thresh=self.energy_threshold) if use_room_ear else None
-        smart_enabled = self.smart_endpoint_enabled and partial_stt_fn is not None
-        mid_peek_enabled = mid_peek_s > 0 and partial_stt_fn is not None and on_partial is not None
+        has_partial_stt = partial_pcm_stt_fn is not None or partial_stt_fn is not None
+        smart_enabled = self.smart_endpoint_enabled and has_partial_stt
+        mid_peek_enabled = mid_peek_s > 0 and has_partial_stt and on_partial is not None
 
         def cancelled() -> bool:
             return cancel_event is not None and cancel_event.is_set()
@@ -323,9 +543,10 @@ class AudioRecorder:
             is_mid_speech: bool,
             seq_id: int,
             talk_gen_id: int,
+            voiced_frames_snapshot: int,
         ) -> None:
             nonlocal partial_in_flight
-            assert partial_stt_fn is not None
+            assert partial_pcm_stt_fn is not None or partial_stt_fn is not None
 
             def _worker() -> None:
                 nonlocal dynamic_silence_s, stop_on_partial, partial_in_flight, latest_emitted_seq
@@ -339,9 +560,13 @@ class AudioRecorder:
                         if not is_mid_speech and gen_id != pause_gen:
                             return
                     combined_part = normalize_pcm16(np.concatenate(frames_copy))
-                    pcm_part = combined_part.astype("<i2", copy=False).tobytes()
-                    wav_part = pcm16_to_wav(pcm_part, self.sample_rate)
-                    text = partial_stt_fn(wav_part)
+                    if partial_pcm_stt_fn is not None:
+                        text = partial_pcm_stt_fn(combined_part, self.sample_rate)
+                    else:
+                        assert partial_stt_fn is not None
+                        pcm_part = combined_part.astype("<i2", copy=False).tobytes()
+                        wav_part = pcm16_to_wav(pcm_part, self.sample_rate)
+                        text = partial_stt_fn(wav_part)
                     if not isinstance(text, str):
                         text = "" if text is None else str(text)
                     clean = text.strip()
@@ -355,11 +580,15 @@ class AudioRecorder:
                                 ):
                                     latest_emitted_seq = seq_id
                                     self.last_partial_text = clean
+                                    self.last_partial_pause_gen = gen_id
+                                    self.last_partial_voiced_frames = voiced_frames_snapshot
                                     emit_text = clean
                     elif is_stop_phrase(text):
                         with state_lock:
                             if not recording_done and talk_gen_id == talk_gen and gen_id == pause_gen:
                                 self.last_partial_text = text
+                                self.last_partial_pause_gen = gen_id
+                                self.last_partial_voiced_frames = voiced_frames_snapshot
                                 stop_on_partial = True
                                 if not cancelled() and clean and seq_id > latest_emitted_seq:
                                     latest_emitted_seq = seq_id
@@ -375,6 +604,8 @@ class AudioRecorder:
                         with state_lock:
                             if not recording_done and talk_gen_id == talk_gen and gen_id == pause_gen:
                                 self.last_partial_text = text
+                                self.last_partial_pause_gen = gen_id
+                                self.last_partial_voiced_frames = voiced_frames_snapshot
                                 dynamic_silence_s = next_silence_s
                                 if not cancelled() and clean and seq_id > latest_emitted_seq:
                                     latest_emitted_seq = seq_id
@@ -401,8 +632,19 @@ class AudioRecorder:
                     partial_in_flight = False
                 log.debug("Failed to start partial STT thread: %s", exc)
 
+        def _iter_frames() -> Iterator[tuple[np.ndarray, bool]]:
+            if has_supplied_pre_roll:
+                total = int(supplied_pre_roll.size)
+                offset = 0
+                while offset < total:
+                    end = min(total, offset + frame_len)
+                    yield np.ascontiguousarray(supplied_pre_roll[offset:end], dtype=np.int16), True
+                    offset = end
+            for live_frame in self._frame_source(frame_len, cancel_event):
+                yield live_frame, False
+
         try:
-            for frame in self._frame_source(frame_len, cancel_event):
+            for frame, is_pre_roll_frame in _iter_frames():
                 if cancelled():
                     return b""
                 level = rms_level(frame)
@@ -412,10 +654,12 @@ class AudioRecorder:
                     except Exception:
                         pass
                 db = 20.0 * math.log10(level) if level > 0.0 else -120.0
+                chunk_s = max(1, int(frame.size)) / float(self.sample_rate)
 
                 if not speaking:
-                    pre_seen += 1
-                    if pre_seen <= ignore_leading_frames:
+                    if not is_pre_roll_frame:
+                        pre_seen += 1
+                    if not is_pre_roll_frame and pre_seen <= ignore_leading_frames:
                         pre_roll.append(frame)
                         if pre_roll_frames and len(pre_roll) > pre_roll_frames:
                             del pre_roll[: len(pre_roll) - pre_roll_frames]
@@ -428,7 +672,7 @@ class AudioRecorder:
                     if ear is not None:
                         start_thresh = ear.threshold(voiced=False)
                         loud = level >= start_thresh
-                        event = ear.feed(level, frame_s)
+                        event = ear.feed(level, chunk_s)
                         current_floor = ear.floor
                         onset_ready = event == "began" or (max_frames == 1 and loud)
                     else:
@@ -464,7 +708,7 @@ class AudioRecorder:
                             del pre_roll[: len(pre_roll) - pre_roll_frames]
                         elif pre_roll_frames == 0:
                             pre_roll.clear()
-                        if pre_seen >= no_speech_frames:
+                        if not is_pre_roll_frame and pre_seen >= no_speech_frames:
                             return b""
                     if speech_frames >= max_frames:
                         break
@@ -472,7 +716,7 @@ class AudioRecorder:
                     if ear is not None:
                         sustain_thresh = ear.threshold(voiced=True)
                         loud = level >= sustain_thresh
-                        ear.feed(level, frame_s)
+                        ear.feed(level, chunk_s)
                         current_floor = ear.floor
                     else:
                         sustain_thresh = max(self.energy_threshold * 0.65, noise_floor * 1.8)
@@ -524,6 +768,7 @@ class AudioRecorder:
                                     is_mid_speech=True,
                                     seq_id=my_seq,
                                     talk_gen_id=my_talk_gen,
+                                    voiced_frames_snapshot=active_speech_frames,
                                 )
                     else:
                         steady_frames = 0
@@ -583,25 +828,18 @@ class AudioRecorder:
                                     is_mid_speech=False,
                                     seq_id=my_seq,
                                     talk_gen_id=my_talk_gen,
+                                    voiced_frames_snapshot=active_speech_frames,
                                 )
 
                     with state_lock:
                         cur_dynamic_silence_s = dynamic_silence_s
                         cur_stop_on_partial = stop_on_partial
-                        cur_partial_in_flight = partial_in_flight
 
                     quiet_s = trailing_silence * frame_s
-                    # Never cut off early while local Whisper is actively checking
-                    # whether the sentence ended on an unfinished word like "and"/"um".
-                    effective_silence_stop_s = (
-                        cur_dynamic_silence_s + 0.45
-                        if (smart_enabled and cur_partial_in_flight)
-                        else cur_dynamic_silence_s
-                    )
+                    effective_silence_stop_s = cur_dynamic_silence_s
                     silence_stop = quiet_s >= effective_silence_stop_s - 1e-9
                     adaptive_stop = (
                         adaptive_frames_needed is not None
-                        and not (smart_enabled and cur_partial_in_flight)
                         and active_speech_frames >= adaptive_min_speech_frames
                         and clean_silence_frames >= adaptive_frames_needed
                         and cur_dynamic_silence_s <= effective_base_s + 1e-9
@@ -615,6 +853,8 @@ class AudioRecorder:
             return b""
         finally:
             with state_lock:
+                self.last_pause_gen = pause_gen
+                self.last_voiced_frames = active_speech_frames
                 recording_done = True
 
         if cancelled() or not captured:
@@ -625,5 +865,27 @@ class AudioRecorder:
             if 0 < drop_tail < len(captured):
                 del captured[-drop_tail:]
         combined = normalize_pcm16(np.concatenate(captured))
+        self.last_pcm16 = combined
         pcm = combined.astype("<i2", copy=False).tobytes()
         return pcm16_to_wav(pcm, self.sample_rate)
+
+    def _resolve_pre_roll_pcm16(
+        self,
+        *,
+        pre_roll_pcm16: np.ndarray | bytes | bytearray | memoryview | None,
+        shared_ring: SharedMicRingBuffer | None,
+        pre_roll_ring_ms: int | None,
+    ) -> np.ndarray:
+        if pre_roll_pcm16 is not None:
+            if isinstance(pre_roll_pcm16, (bytes, bytearray, memoryview)):
+                raw = bytes(pre_roll_pcm16)
+                even = (len(raw) // 2) * 2
+                if even <= 0:
+                    return np.empty(0, dtype=np.int16)
+                return np.frombuffer(raw[:even], dtype="<i2").copy()
+            return np.ascontiguousarray(pre_roll_pcm16, dtype=np.int16).ravel()
+        if shared_ring is not None:
+            ring_ms = self.pre_roll_ms if pre_roll_ring_ms is None else max(0, int(pre_roll_ring_ms))
+            if ring_ms > 0 and len(shared_ring) > 0:
+                return shared_ring.snapshot_last_ms(ring_ms)
+        return np.empty(0, dtype=np.int16)

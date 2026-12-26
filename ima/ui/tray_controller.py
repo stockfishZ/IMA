@@ -67,16 +67,17 @@ class TrayController(QObject):
         self._security_tier_menu: QMenu | None = None
         self._security_tier_group: QActionGroup | None = None
         self._security_tier_actions: dict[str, QAction] = {}
+        self._launch_colab_action: QAction | None = None
         self._privacy_action: QAction | None = None
         self._autostart_action: QAction | None = None
 
         if QSystemTrayIcon.isSystemTrayAvailable():
             icon = QIcon(render_mascot_pixmap(MascotExpression.NEUTRAL, size=32))
             self._tray = QSystemTrayIcon(icon, self)
-            self._tray.setToolTip("IMA · Desktop Companion")
+            self._tray.setToolTip("IMA · Voice Desktop Operator")
             self._menu = QMenu()
 
-            self._uptime_action = self._menu.addAction("Colab Session: Offline (00:00)")
+            self._uptime_action = self._menu.addAction(self._offline_status_label())
             self._uptime_action.setEnabled(False)
             self._hotkey_action = self._menu.addAction("Hotkeys: —")
             self._hotkey_action.setEnabled(False)
@@ -118,6 +119,8 @@ class TrayController(QObject):
 
             launch_act = self._menu.addAction("Launch Colab Notebook")
             launch_act.triggered.connect(self.colab_launch_requested.emit)
+            launch_act.setVisible(self._is_colab_mode())
+            self._launch_colab_action = launch_act
 
             history_act = self._menu.addAction("History & Pinned Screens")
             history_act.triggered.connect(self.history_requested.emit)
@@ -216,9 +219,19 @@ class TrayController(QObject):
             self._autostart_action.setChecked(bool(enabled))
             self._autostart_action.blockSignals(False)
 
+    def _is_colab_mode(self) -> bool:
+        try:
+            return self._settings.effective_backend_mode() == "colab"
+        except Exception:
+            return False
+
+    def _offline_status_label(self) -> str:
+        return "Colab Session: Offline (00:00)" if self._is_colab_mode() else "AI Backend: Offline"
+
     def show_connected_toast(self, gpu_name: str = "") -> None:
         if self._tray is not None:
-            detail = f"GPU ready ({gpu_name})" if gpu_name else "Colab GPU gateway is online."
+            fallback = "Colab GPU gateway is online." if self._is_colab_mode() else "AI backend is online."
+            detail = f"Ready ({gpu_name})" if gpu_name else fallback
             self._tray.showMessage(
                 "IMA · Connected",
                 detail,
@@ -242,7 +255,7 @@ class TrayController(QObject):
         if self._hotkey_action is not None:
             self._hotkey_action.setText(status_text)
         if self._tray is not None:
-            self._tray.setToolTip(f"IMA · Desktop Companion\n{status_text}")
+            self._tray.setToolTip(f"IMA · Voice Desktop Operator\n{status_text}")
 
     def cleanup(self) -> None:
         self.hide()
@@ -274,15 +287,23 @@ class TrayController(QObject):
 
     def set_connected(self, connected: bool, gpu_name: str = "") -> None:
         self._dialog.set_connected(connected, gpu_name)
-        if self._uptime_action is not None and not connected:
-            self._uptime_action.setText("Colab Session: Offline (00:00)")
+        is_colab = self._is_colab_mode()
+        if self._launch_colab_action is not None:
+            self._launch_colab_action.setVisible(is_colab)
+        if self._uptime_action is not None:
+            if not connected:
+                self._uptime_action.setText(self._offline_status_label())
+            elif not is_colab:
+                label = f"AI Backend: {gpu_name}" if gpu_name else "AI Backend: Connected"
+                self._uptime_action.setText(label)
 
     def update_uptime(self, seconds: int) -> None:
         self._dialog.update_uptime(seconds)
         if self._uptime_action is not None:
             mins, _ = divmod(max(0, seconds), 60)
             hours, mins = divmod(mins, 60)
-            self._uptime_action.setText(f"Colab Session: {hours:02d}:{mins:02d}")
+            prefix = "Colab Session" if self._is_colab_mode() else "Session"
+            self._uptime_action.setText(f"{prefix}: {hours:02d}:{mins:02d}")
 
     def show_ccu_warning(self, idle_minutes: int = 20) -> None:
         if self._tray is not None:

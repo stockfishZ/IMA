@@ -114,6 +114,11 @@ class ActionType(str, Enum):
     PRESS_KEY = "press_key"
     UI_PRESS = "ui_press"
     UI_SET_VALUE = "ui_set_value"
+    WINDOW_CONTROL = "window_control"
+    BROWSER_TABS = "browser_tabs"
+    BROWSER_NAVIGATE = "browser_navigate"
+    BROWSER_READ_DOM = "browser_read_dom"
+    BROWSER_ACT = "browser_act"
 
 
 class ActionProposal(BaseModel):

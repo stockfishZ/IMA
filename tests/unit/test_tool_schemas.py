@@ -14,6 +14,7 @@ _EXPECTED_REQUIRED: dict[str, list[str] | None] = {
     ActionType.LIST_DIRECTORY.value: ["path"],
     ActionType.SEARCH_FILES.value: ["root_dir", "pattern"],
     ActionType.GREP_FILES.value: ["root_dir", "pattern"],
+    "search_memory": ["query"],
     ActionType.WRITE_FILE.value: ["path", "content"],
     ActionType.PATCH_FILE.value: ["path", "old_text", "new_text"],
     ActionType.OPEN_APP.value: ["app"],
@@ -44,6 +45,7 @@ _EXPECTED_PROPS: dict[str, set[str]] = {
     ActionType.LIST_DIRECTORY.value: {"path"},
     ActionType.SEARCH_FILES.value: {"root_dir", "pattern"},
     ActionType.GREP_FILES.value: {"root_dir", "pattern", "glob", "case_sensitive"},
+    "search_memory": {"query", "limit"},
     ActionType.WRITE_FILE.value: {"path", "content", "label"},
     ActionType.PATCH_FILE.value: {"path", "old_text", "new_text", "replace_all"},
     ActionType.OPEN_APP.value: {"app", "label"},
@@ -53,19 +55,19 @@ _EXPECTED_PROPS: dict[str, set[str]] = {
     ActionType.COPY_TO_CLIPBOARD.value: {"payload", "label"},
     "annotate_screen": {"annotations"},
     "inspect_region": {"box_2d", "reason"},
-    ActionType.CLICK.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "x", "y", "button", "prefer_uia", "label"},
-    ActionType.DOUBLE_CLICK.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "x", "y", "button", "label"},
-    ActionType.RIGHT_CLICK.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "x", "y", "label"},
-    ActionType.MOVE_MOUSE.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "x", "y", "label"},
+    ActionType.CLICK.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "button", "prefer_uia", "label"},
+    ActionType.DOUBLE_CLICK.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "button", "label"},
+    ActionType.RIGHT_CLICK.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "label"},
+    ActionType.MOVE_MOUSE.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "label"},
     ActionType.DRAG.value: {
         "element_id", "point_2d", "to_point_2d", "box_2d", "to_box_2d",
-        "zoom_relative", "x", "y", "x1", "y1", "x2", "y2", "button", "label",
+        "zoom_relative", "button", "label",
     },
-    ActionType.SCROLL.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "x", "y", "dx", "dy", "label"},
-    ActionType.TYPE_TEXT.value: {"text", "element_id", "point_2d", "box_2d", "x", "y", "label"},
+    ActionType.SCROLL.value: {"element_id", "point_2d", "box_2d", "zoom_relative", "dx", "dy", "label"},
+    ActionType.TYPE_TEXT.value: {"text", "clear_first", "element_id", "point_2d", "box_2d", "label"},
     ActionType.PRESS_KEY.value: {"keys", "label"},
-    ActionType.UI_PRESS.value: {"element_id", "element_name", "element_role", "point_2d", "box_2d", "x", "y", "label"},
-    ActionType.UI_SET_VALUE.value: {"value", "element_id", "element_name", "element_role", "point_2d", "box_2d", "x", "y", "label"},
+    ActionType.UI_PRESS.value: {"element_id", "element_name", "element_role", "point_2d", "box_2d", "label"},
+    ActionType.UI_SET_VALUE.value: {"value", "element_id", "element_name", "element_role", "point_2d", "box_2d", "label"},
     ActionType.LIST_WINDOWS.value: {"max_windows"},
     ActionType.FOCUS_WINDOW.value: {"target"},
     ActionType.READ_CLIPBOARD.value: set(),
@@ -92,8 +94,8 @@ def _iter_containers(obj: Any) -> list[Any]:
 
 def test_tool_count_names_and_compact_size() -> None:
     names = [tool["function"]["name"] for tool in IMA_TOOLS]
-    assert len(names) == 27
-    assert len(set(names)) == 27
+    assert len(names) == 28
+    assert len(set(names)) == 28
     assert set(names) == set(_EXPECTED_REQUIRED)
 
     compact_bytes = len(json.dumps(IMA_TOOLS, separators=(",", ":")))

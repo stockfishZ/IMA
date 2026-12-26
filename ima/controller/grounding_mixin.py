@@ -23,6 +23,7 @@ from ima.vision.change_gate import (
 )
 from ima.vision.grounding_refine import (
     RefineOutcome,
+    _parse_refine_status,
     apply_zoom_relative_payload,
     box_around_point,
     is_canvas_dismiss_label,
@@ -48,23 +49,130 @@ log = logging.getLogger("ima.main")
 
 _REFINED_TARGET_CACHE_MAX = 16
 _REFINED_TARGET_TTL_S = 90.0
-_REFINED_TARGET_MAX_MAD = 15.0
+_REFINED_TARGET_MAX_MAD = 3.0
 _REFINED_WINDOW_SHIFT_FRAC = 0.10
+_REFINE_MAX_TOKENS = 256
+_REFINE_REASONING_RETRY_MAX_TOKENS = 768
+_REFINE_DEFAULT_TIMEOUT_S = 2.5
+_INSPECT_CROP_CACHE_MAX = 16
+_INSPECT_MAX_AREA_FRAC = 0.80
+
+
+def _usage_indicates_reasoning_or_starvation(
+    usage: Any,
+    *,
+    max_tokens: int | None,
+    text: str,
+) -> bool:
+    """Return True when token usage signals reasoning-token consumption or output budget exhaustion."""
+    if not isinstance(usage, dict):
+        return False
+    details = usage.get("completion_tokens_details")
+    if isinstance(details, dict):
+        try:
+            if int(details.get("reasoning_tokens") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    try:
+        if int(usage.get("thoughtsTokenCount") or 0) > 0:
+            return True
+    except (TypeError, ValueError):
+        pass
+    if max_tokens is not None and max_tokens > 0 and not (text or "").strip():
+        try:
+            comp = int(usage.get("completion_tokens") or usage.get("candidatesTokenCount") or 0)
+            if comp >= max_tokens:
+                return True
+        except (TypeError, ValueError):
+            pass
+    return False
+
+
+def _mark_proposal_refine_fallback(prop: ActionProposal) -> ActionProposal:
+    """Annotate a GUI ActionProposal JSON payload with ``refine_fallback=True``."""
+    raw = (prop.payload or "").strip()
+    if not raw.startswith("{"):
+        return prop
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return prop
+    if not isinstance(data, dict):
+        return prop
+    data["refine_fallback"] = True
+    return prop.model_copy(update={"payload": json.dumps(data, ensure_ascii=False)})
 
 
 class GroundingMixin:
     """Annotation/GUI target refinement, cache, and inspect_region mixin."""
 
-    async def _refine_model_call(self, messages: list[dict[str, Any]]) -> str:
-        """Issue one tool-less refinement request through the active backend client."""
+    def _inspect_crop_store(self) -> dict[str, tuple[tuple[int, int, int, int], tuple[int, int]]]:
+        store = getattr(self, "_inspect_crops", None)
+        if not isinstance(store, dict):
+            store = {}
+            self._inspect_crops = store
+        return store
+
+    def _register_inspect_crop(
+        self,
+        crop_meta: tuple[tuple[int, int, int, int], tuple[int, int]],
+        *,
+        crop_id: str | None = None,
+    ) -> str:
+        """Store an inspect_region crop under a unique ``crop_id`` while preserving ``_last_inspect_crop``."""
+        store = self._inspect_crop_store()
+        key = str(crop_id or "").strip()
+        if not key:
+            (cx0, cy0, cx1, cy1), _ = crop_meta
+            key = f"crop_{cx0}_{cy0}_{cx1}_{cy1}"
+        store.pop(key, None)
+        store[key] = crop_meta
+        while len(store) > _INSPECT_CROP_CACHE_MAX:
+            oldest = next(iter(store))
+            store.pop(oldest, None)
+        self._last_inspect_crop = crop_meta
+        return key
+
+    def _resolve_inspect_crop(
+        self,
+        crop_id: str | None = None,
+    ) -> tuple[tuple[int, int, int, int], tuple[int, int]] | None:
+        """Look up a crop by ``crop_id``, falling back to ``_last_inspect_crop``."""
+        key = str(crop_id or "").strip()
+        if key:
+            found = self._inspect_crop_store().get(key)
+            if found is not None:
+                return found
+        return getattr(self, "_last_inspect_crop", None)
+
+    async def _refine_model_call(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        timeout: float | None = None,
+    ) -> str:
+        """Issue one bounded, tool-less refinement request through the active backend client."""
         client = self.gateway_client
         if client is None:
             return ""
         kwargs: dict[str, Any] = {"tools": None}
         if isinstance(client, GeminiClient):
-            kwargs.update({"temperature": 0.0, "max_tokens": 1024, "thinking_level": "low"})
+            kwargs.update(
+                {
+                    "temperature": 0.0,
+                    "max_tokens": _REFINE_MAX_TOKENS,
+                    "thinking_level": "off",
+                }
+            )
         elif isinstance(client, GatewayClient):
-            kwargs.update({"temperature": 0.0, "max_tokens": 256})
+            kwargs.update(
+                {
+                    "temperature": 0.0,
+                    "max_tokens": _REFINE_MAX_TOKENS,
+                    "thinking_level": "off",
+                }
+            )
         else:
             try:
                 sig = inspect.signature(client.stream_chat)
@@ -72,23 +180,81 @@ class GroundingMixin:
                 if has_var_kw or "temperature" in sig.parameters:
                     kwargs["temperature"] = 0.0
                 if has_var_kw or "max_tokens" in sig.parameters:
-                    kwargs["max_tokens"] = 256
+                    kwargs["max_tokens"] = _REFINE_MAX_TOKENS
                 if has_var_kw or "thinking_level" in sig.parameters:
-                    kwargs["thinking_level"] = "low"
+                    kwargs["thinking_level"] = "off"
             except (TypeError, ValueError):
                 pass
-        chunks: list[str] = []
-        async for ev in client.stream_chat(messages, **kwargs):
-            ev_type = ev.get("type")
-            if ev_type == "delta":
-                chunks.append(str(ev.get("content") or ""))
-            elif ev_type == "error":
-                return ""
-            elif ev_type == "done":
-                if self._active_turn_clock is not None:
-                    self._active_turn_clock.add_usage(ev.get("usage"), model=_client_model_name(client))
-                break
-        return "".join(chunks)
+        eff_timeout = (
+            min(_REFINE_DEFAULT_TIMEOUT_S, max(0.05, float(timeout)))
+            if timeout is not None
+            else _REFINE_DEFAULT_TIMEOUT_S
+        )
+
+        async def _consume(call_kwargs: dict[str, Any]) -> tuple[str, bool, str]:
+            chunks: list[str] = []
+            saw_reasoning_or_trunc = False
+            finish_reason = ""
+            async for ev in client.stream_chat(messages, **call_kwargs):
+                ev_type = ev.get("type")
+                if ev_type == "delta":
+                    chunks.append(str(ev.get("content") or ""))
+                elif ev_type == "error":
+                    return "", False, "error"
+                elif ev_type == "done":
+                    finish_reason = str(ev.get("finish_reason") or "").strip().lower()
+                    usage = ev.get("usage")
+                    if self._active_turn_clock is not None:
+                        self._active_turn_clock.add_usage(usage, model=_client_model_name(client))
+                    if (
+                        finish_reason in ("length", "max_tokens")
+                        or bool(ev.get("saw_reasoning"))
+                        or bool(getattr(client, "_last_stream_saw_reasoning", False))
+                    ):
+                        saw_reasoning_or_trunc = True
+                    elif _usage_indicates_reasoning_or_starvation(
+                        usage,
+                        max_tokens=call_kwargs.get("max_tokens"),
+                        text="".join(chunks),
+                    ):
+                        saw_reasoning_or_trunc = True
+                    break
+            return "".join(chunks), saw_reasoning_or_trunc, finish_reason
+
+        started = time.monotonic()
+        try:
+            text, saw_reasoning_or_trunc, finish_reason = await asyncio.wait_for(
+                _consume(kwargs), timeout=eff_timeout
+            )
+        except asyncio.TimeoutError:
+            log.debug("Grounding refine model call timed out after %.2fs", eff_timeout)
+            return ""
+
+        crop_box, is_explicit_null = _parse_refine_status(text)
+        if (
+            crop_box is None
+            and not is_explicit_null
+            and saw_reasoning_or_trunc
+            and "max_tokens" in kwargs
+            and int(kwargs.get("max_tokens") or 0) < _REFINE_REASONING_RETRY_MAX_TOKENS
+        ):
+            remaining = eff_timeout - (time.monotonic() - started)
+            if remaining > 0.1:
+                retry_kwargs = {**kwargs, "max_tokens": _REFINE_REASONING_RETRY_MAX_TOKENS}
+                log.info(
+                    "Grounding refine reply empty/unparseable after reasoning/truncation (finish=%s); retrying once with max_tokens=%d",
+                    finish_reason or "unknown",
+                    _REFINE_REASONING_RETRY_MAX_TOKENS,
+                )
+                try:
+                    retry_text, _, _ = await asyncio.wait_for(
+                        _consume(retry_kwargs), timeout=remaining
+                    )
+                    if retry_text:
+                        return retry_text
+                except asyncio.TimeoutError:
+                    log.debug("Grounding refine reasoning retry timed out after %.2fs", remaining)
+        return text
 
     async def _maybe_refine_annotate_payload(
         self,
@@ -112,11 +278,15 @@ class GroundingMixin:
         if not decision.allowed or decision.requires_approval:
             return prop
         try:
+            eff_timeout = min(
+                float(getattr(self.settings, "guide_refine_timeout_s", _REFINE_DEFAULT_TIMEOUT_S) or _REFINE_DEFAULT_TIMEOUT_S),
+                _REFINE_DEFAULT_TIMEOUT_S,
+            )
             new_payload, outcomes = await refine_annotation_payload(
                 prop.payload,
                 native_img,
                 self._refine_model_call,
-                timeout=self.settings.guide_refine_timeout_s,
+                timeout=eff_timeout,
                 context=context,
                 max_concurrency=3,
             )
@@ -141,25 +311,31 @@ class GroundingMixin:
         ][-_REFINED_TARGET_CACHE_MAX:]
 
     def _sync_refined_cache_window(self, cap: CaptureResult | None) -> bool:
-        """Clear refined target & inspect-crop caches when hwnd changes or size shifts >10%."""
+        """Clear refined target & inspect-crop caches when hwnd/title changes or size shifts >10%."""
         if cap is None or cap.window is None:
             return False
         hwnd = int(cap.window.hwnd)
+        title = str(getattr(cap.window, "title", "") or "")
         win_rect = _capture_window_rect(cap)
         if win_rect is not None:
             w, h = int(win_rect[2]), int(win_rect[3])
         else:
             w, h = int(getattr(cap, "width", 0) or 0), int(getattr(cap, "height", 0) or 0)
-        new_state = (hwnd, w, h)
+        new_state = (hwnd, w, h, title)
         cleared = False
         prev_state = self._last_refined_window_state
         if prev_state is not None:
-            prev_hwnd, prev_w, prev_h = prev_state
+            prev_hwnd = int(prev_state[0])
+            prev_w = int(prev_state[1])
+            prev_h = int(prev_state[2])
+            prev_title = str(prev_state[3]) if len(prev_state) >= 4 else ""
             hwnd_changed = hwnd != prev_hwnd
+            title_changed = bool(prev_title != title)
             w_shifted = prev_w > 0 and w > 0 and (abs(w - prev_w) / float(prev_w)) > _REFINED_WINDOW_SHIFT_FRAC
             h_shifted = prev_h > 0 and h > 0 and (abs(h - prev_h) / float(prev_h)) > _REFINED_WINDOW_SHIFT_FRAC
-            if hwnd_changed or w_shifted or h_shifted:
-                if self._last_refined_targets or self._last_inspect_crop is not None:
+            if hwnd_changed or title_changed or w_shifted or h_shifted:
+                store = getattr(self, "_inspect_crops", None)
+                if self._last_refined_targets or self._last_inspect_crop is not None or store:
                     log.info(
                         "Cleared refined target cache (window state %s -> %s)",
                         prev_state,
@@ -167,6 +343,8 @@ class GroundingMixin:
                     )
                 self._last_refined_targets.clear()
                 self._last_inspect_crop = None
+                if isinstance(store, dict):
+                    store.clear()
                 cleared = True
         self._last_refined_window_state = new_state
         return cleared
@@ -313,53 +491,93 @@ class GroundingMixin:
         raw_label = str(raw_args.get("label") or "").strip()
         if raw_label and is_canvas_dismiss_label(raw_label):
             return prop, None
-        if (
-            normalize_box_2d(raw_args.get("box_2d")) is None
-            and box_around_point(raw_args.get("point_2d") or raw_args.get("start_point_2d")) is None
-        ):
+        orig_box = normalize_box_2d(raw_args.get("box_2d")) or box_around_point(
+            raw_args.get("point_2d") or raw_args.get("start_point_2d")
+        )
+        if orig_box is None:
             return prop, None
 
-        seed_override: tuple[float, float, float, float] | None = None
+        crop_id = str(raw_args.get("crop_id") or "").strip() or None
+        resolved_crop = self._resolve_inspect_crop(crop_id)
+
         cached = self._lookup_cached_refined_target(cap, raw_label, context)
         if cached is not None:
             raw_norm = cached.get("norm_box")
             if isinstance(raw_norm, (tuple, list)) and len(raw_norm) == 4:
-                seed_override = (float(raw_norm[0]), float(raw_norm[1]), float(raw_norm[2]), float(raw_norm[3]))
+                cached_box = (
+                    float(raw_norm[0]),
+                    float(raw_norm[1]),
+                    float(raw_norm[2]),
+                    float(raw_norm[3]),
+                )
+                updated_cached = dict(raw_args)
+                if "box_2d" in raw_args:
+                    updated_cached["box_2d"] = [round(v) for v in cached_box]
+                else:
+                    cy = round((cached_box[0] + cached_box[2]) * 0.5)
+                    cx = round((cached_box[1] + cached_box[3]) * 0.5)
+                    if "start_point_2d" in raw_args:
+                        updated_cached["start_point_2d"] = [cy, cx]
+                    else:
+                        updated_cached["point_2d"] = [cy, cx]
                 log.info(
-                    "Seeded refine from cached annotation: target=%r cached_label=%r norm_box=%s",
+                    "Fast-returned verified cached refine hit (0 VLM calls): target=%r cached_label=%r norm_box=%s",
                     raw_label or context[:60],
                     cached.get("label"),
-                    [round(v) for v in seed_override],
+                    [round(v) for v in cached_box],
+                )
+                self._last_refine_fallback = False
+                rebuilt_cached = _build_action_proposal(
+                    {**raw_ev, "arguments": updated_cached},
+                    cap,
+                    inspect_crop=resolved_crop,
+                )
+                return (
+                    (rebuilt_cached if rebuilt_cached is not None else prop),
+                    RefineOutcome(
+                        index=0,
+                        target=str(cached.get("label") or raw_label),
+                        original=orig_box,
+                        refined=cached_box,
+                        stage="cache_hit",
+                    ),
                 )
         try:
             refine_kwargs: dict[str, Any] = {}
             if source == "pixel":
                 refine_kwargs["tight_only"] = True
+            eff_timeout = min(
+                float(getattr(self.settings, "guide_refine_timeout_s", _REFINE_DEFAULT_TIMEOUT_S) or _REFINE_DEFAULT_TIMEOUT_S),
+                _REFINE_DEFAULT_TIMEOUT_S,
+            )
             updated_args, outcome = await refine_gui_target(
                 prop.action_type.value,
                 raw_args,
                 native_img,
                 self._refine_model_call,
-                timeout=self.settings.guide_refine_timeout_s,
+                timeout=eff_timeout,
                 context=context,
-                seed_box_override=seed_override,
                 **refine_kwargs,
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             log.debug("GUI grounding refine hook skipped: %s", exc)
-            return prop, None
+            self._last_refine_fallback = True
+            return _mark_proposal_refine_fallback(prop), None
         if outcome is not None and outcome.not_found:
+            self._last_refine_fallback = False
             return prop, outcome
         if updated_args is raw_args:
-            return prop, None
+            self._last_refine_fallback = True
+            return _mark_proposal_refine_fallback(prop), None
+        self._last_refine_fallback = False
         if outcome is not None:
             self._record_refined_target(cap, outcome.target or raw_label, outcome.refined)
         rebuilt = _build_action_proposal(
             {**raw_ev, "arguments": updated_args},
             cap,
-            inspect_crop=self._last_inspect_crop,
+            inspect_crop=resolved_crop,
         )
         return (rebuilt if rebuilt is not None else prop), outcome
 
@@ -403,8 +621,21 @@ class GroundingMixin:
             return f"Blocked by local safety policy: {decision.reason}"
 
         effective_payload = prop.payload
-        if self._last_inspect_crop is not None:
-            crop_rect, crop_img_size = self._last_inspect_crop
+        requested_crop_id: str | None = None
+        try:
+            parsed_raw = json.loads(prop.payload or "")
+            if isinstance(parsed_raw, dict):
+                requested_crop_id = str(parsed_raw.get("crop_id") or "").strip() or None
+                if not requested_crop_id and isinstance(parsed_raw.get("annotations"), list):
+                    for ann_it in parsed_raw["annotations"]:
+                        if isinstance(ann_it, dict) and ann_it.get("crop_id"):
+                            requested_crop_id = str(ann_it["crop_id"]).strip() or None
+                            break
+        except ValueError:
+            pass
+        resolved_crop = self._resolve_inspect_crop(requested_crop_id)
+        if resolved_crop is not None:
+            crop_rect, crop_img_size = resolved_crop
             effective_payload = apply_zoom_relative_payload(effective_payload, crop_rect, crop_img_size)
         else:
             effective_payload = apply_zoom_relative_payload(effective_payload, None, None)
@@ -502,6 +733,14 @@ class GroundingMixin:
 
         ymin, ymax = sorted((max(0.0, min(1000.0, y0)), max(0.0, min(1000.0, y1))))
         xmin, xmax = sorted((max(0.0, min(1000.0, x0)), max(0.0, min(1000.0, x1))))
+        area_frac = ((ymax - ymin) * (xmax - xmin)) / (1000.0 * 1000.0)
+        if area_frac >= _INSPECT_MAX_AREA_FRAC:
+            return (
+                "Box covers almost the entire screen; zoom into a specific quadrant or region (<=50% area) instead.",
+                None,
+                None,
+                None,
+            )
         # Add 15% contextual padding around requested crop
         pad_y = max(20.0, (ymax - ymin) * 0.15)
         pad_x = max(20.0, (xmax - xmin) * 0.15)
@@ -545,11 +784,12 @@ class GroundingMixin:
             mime = "image/png"
         uri = f"data:{mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
         box_norm = [pymin, pxmin, pymax, pxmax]
+        crop_id = str(args.get("crop_id") or "").strip() or f"crop_{pymin}_{pxmin}_{pymax}_{pxmax}"
         return (
-            f"Zoomed native crop ready covering full-window box_2d={box_norm}. "
+            f"Zoomed native crop (crop_id={crop_id}) ready covering full-window box_2d={box_norm}. "
             "Use this zoomed image to verify the exact target before calling annotate_screen or "
             "GUI actions (click, double_click, right_click, move_mouse, drag) — you may pass "
-            "zoom_relative: true with coordinates relative to this crop.",
+            f"zoom_relative: true (and crop_id: '{crop_id}') with coordinates relative to this crop.",
             (uri, box_norm),
             ((cx0, cy0, cx1, cy1), (w, h)),
             f"box_2d={box_norm}",
@@ -580,7 +820,17 @@ class GroundingMixin:
 
         out_txt, zoom_info, crop_meta, audit_payload = self._prepare_inspect_region(prop, cap)
         if crop_meta is not None:
-            self._last_inspect_crop = crop_meta
+            crop_id: str | None = None
+            if zoom_info is not None and len(zoom_info) >= 2 and isinstance(zoom_info[1], list) and len(zoom_info[1]) == 4:
+                b = zoom_info[1]
+                crop_id = f"crop_{b[0]}_{b[1]}_{b[2]}_{b[3]}"
+            try:
+                raw_args = json.loads(prop.payload or "{}")
+                if isinstance(raw_args, dict) and raw_args.get("crop_id"):
+                    crop_id = str(raw_args["crop_id"]).strip() or crop_id
+            except ValueError:
+                pass
+            self._register_inspect_crop(crop_meta, crop_id=crop_id)
         if audit_payload is not None:
             self.audit.record(
                 self.audit.make_record(

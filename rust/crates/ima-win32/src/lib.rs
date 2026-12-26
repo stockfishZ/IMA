@@ -4,6 +4,7 @@
 //! specs, hotkey formatting, and visual ChangeGate diffing.
 
 pub mod acting_lock;
+pub mod capture_fast;
 pub mod change_gate;
 pub mod input_win32;
 pub mod perception;

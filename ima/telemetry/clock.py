@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import math
 import threading
@@ -57,11 +58,49 @@ def _default_telemetry_path() -> Path:
     return Path(ImaSettings().data_dir) / "logs" / "telemetry.jsonl"
 
 
+_SAFE_TELEMETRY_KEYS = frozenset(
+    {
+        "type",
+        "turn_id",
+        "session_id",
+        "ts",
+        "capture_ms",
+        "stt_ms",
+        "transport_ms",
+        "inference_ms",
+        "dispatch_ms",
+        "tts_first_audio_ms",
+        "total_ms",
+        "fast_path",
+        "screen_changed",
+        "prompt_tokens",
+        "cached_tokens",
+        "completion_tokens",
+        "thinking_tokens",
+        "total_tokens",
+        "llm_calls",
+        "model",
+        "extra",
+    }
+)
+
+
 def _scrub(value: Any, extra_secrets: tuple[str, ...]) -> Any:
     if isinstance(value, str):
+        if not value or (value == "turn" and "turn" not in extra_secrets):
+            return value
         return redact_secrets(value, extra_secrets=extra_secrets)
     if isinstance(value, dict):
-        return {_scrub(str(k), extra_secrets): _scrub(v, extra_secrets) for k, v in value.items()}
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            sk = (
+                ks
+                if (ks in _SAFE_TELEMETRY_KEYS and not any(s in ks for s in extra_secrets))
+                else _scrub(ks, extra_secrets)
+            )
+            out[sk] = _scrub(v, extra_secrets)
+        return out
     if isinstance(value, (list, tuple)):
         return [_scrub(item, extra_secrets) for item in value]
     return value
@@ -360,6 +399,19 @@ class TelemetryLogger:
         self.enabled = enabled
         self._extra_secrets = tuple(s for s in extra_secrets if isinstance(s, str) and s)
         self._lock = threading.Lock()
+        self._fh: Any = None
+        atexit.register(self.close)
+
+    def close(self) -> None:
+        """Close the cached append handle cleanly."""
+        with self._lock:
+            fh = self._fh
+            self._fh = None
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
 
     def _write_record(self, payload: dict[str, Any]) -> dict[str, Any] | None:
         scrubbed = _scrub(payload, self._extra_secrets)
@@ -367,10 +419,11 @@ class TelemetryLogger:
             return scrubbed
         line = json.dumps(scrubbed, ensure_ascii=False, default=str)
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
-                fh.flush()
+            if self._fh is None or self._fh.closed:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._fh = self.path.open("a", encoding="utf-8")
+            self._fh.write(line + "\n")
+            self._fh.flush()
         return scrubbed
 
     def record(self, turn: TurnClock | dict[str, Any], **extra: Any) -> dict[str, Any] | None:
@@ -392,9 +445,6 @@ class TelemetryLogger:
         """Scrub and append a generic telemetry event record."""
         payload = {"type": str(event_type), "ts": round(time.time(), 3), **fields}
         return self._write_record(payload)
-
-    def close(self) -> None:
-        """No-op handle hook kept for context-manager compatibility."""
 
     def __enter__(self) -> "TelemetryLogger":
         return self

@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import difflib
 import inspect
 import json
 import logging
+import math
 import ntpath
 import os
 import re
 import sys
 import uuid
+from collections.abc import Sequence
 from pathlib import (
     Path,
     PurePosixPath,
@@ -337,6 +340,8 @@ def _build_gui_payload(
         gui_data["prefer_uia"] = bool(args.get("prefer_uia"))
     if action_type == ActionType.TYPE_TEXT:
         gui_data["text"] = str(args.get("text") if "text" in args else args.get("payload") or "")
+        if "clear_first" in args and args.get("clear_first") is not None:
+            gui_data["clear_first"] = _as_bool(args.get("clear_first"))
     elif action_type == ActionType.UI_SET_VALUE:
         if "value" in args:
             gui_data["value"] = str(args.get("value") or "")
@@ -941,6 +946,237 @@ def compact_loop_messages(
     return [messages[0], checkpoint_msg, *messages[tail_start:]]
 
 
+OBSERVATION_HEADER = "[OBSERVATION]"
+DEFAULT_OBSERVATION_MAX_TOKENS = 60
+
+TOOL_NAME_ALIASES: dict[str, str] = {
+    "click_element": ActionType.CLICK.value,
+    "click_at": ActionType.CLICK.value,
+    "left_click": ActionType.CLICK.value,
+    "mouse_click": ActionType.CLICK.value,
+    "tap": ActionType.CLICK.value,
+    "dblclick": ActionType.DOUBLE_CLICK.value,
+    "doubleclick": ActionType.DOUBLE_CLICK.value,
+    "context_click": ActionType.RIGHT_CLICK.value,
+    "rclick": ActionType.RIGHT_CLICK.value,
+    "hover": ActionType.MOVE_MOUSE.value,
+    "mouse_move": ActionType.MOVE_MOUSE.value,
+    "move_cursor": ActionType.MOVE_MOUSE.value,
+    "drag_and_drop": ActionType.DRAG.value,
+    "mouse_drag": ActionType.DRAG.value,
+    "scroll_down": ActionType.SCROLL.value,
+    "scroll_up": ActionType.SCROLL.value,
+    "mouse_scroll": ActionType.SCROLL.value,
+    "wheel": ActionType.SCROLL.value,
+    "type": ActionType.TYPE_TEXT.value,
+    "input_text": ActionType.TYPE_TEXT.value,
+    "enter_text": ActionType.TYPE_TEXT.value,
+    "send_text": ActionType.TYPE_TEXT.value,
+    "keyboard_type": ActionType.TYPE_TEXT.value,
+    "hotkey": ActionType.PRESS_KEY.value,
+    "press_hotkey": ActionType.PRESS_KEY.value,
+    "key_press": ActionType.PRESS_KEY.value,
+    "send_keys": ActionType.PRESS_KEY.value,
+    "shortcut": ActionType.PRESS_KEY.value,
+    "press_keys": ActionType.PRESS_KEY.value,
+    "shell": ActionType.RUN_SHELL_COMMAND.value,
+    "run_command": ActionType.RUN_SHELL_COMMAND.value,
+    "run_shell": ActionType.RUN_SHELL_COMMAND.value,
+    "powershell": ActionType.RUN_SHELL_COMMAND.value,
+    "exec_command": ActionType.RUN_SHELL_COMMAND.value,
+    "bash": ActionType.RUN_SHELL_COMMAND.value,
+    "execute_command": ActionType.RUN_SHELL_COMMAND.value,
+    "open": ActionType.OPEN_APP.value,
+    "launch_app": ActionType.OPEN_APP.value,
+    "start_app": ActionType.OPEN_APP.value,
+    "run_app": ActionType.OPEN_APP.value,
+    "browse": ActionType.OPEN_URL.value,
+    "navigate": ActionType.OPEN_URL.value,
+    "open_link": ActionType.OPEN_URL.value,
+    "goto_url": ActionType.OPEN_URL.value,
+    "read": ActionType.READ_FILE.value,
+    "cat_file": ActionType.READ_FILE.value,
+    "view_file": ActionType.READ_FILE.value,
+    "write": ActionType.WRITE_FILE.value,
+    "save_file": ActionType.WRITE_FILE.value,
+    "create_file": ActionType.WRITE_FILE.value,
+    "edit_file": ActionType.PATCH_FILE.value,
+    "replace_in_file": ActionType.PATCH_FILE.value,
+    "patch": ActionType.PATCH_FILE.value,
+    "list_dir": ActionType.LIST_DIRECTORY.value,
+    "ls": ActionType.LIST_DIRECTORY.value,
+    "dir": ActionType.LIST_DIRECTORY.value,
+    "find_files": ActionType.SEARCH_FILES.value,
+    "glob_files": ActionType.SEARCH_FILES.value,
+    "grep": ActionType.GREP_FILES.value,
+    "search_in_files": ActionType.GREP_FILES.value,
+    "search_content": ActionType.GREP_FILES.value,
+    "memory_search": "search_memory",
+    "recall": "search_memory",
+    "search_history": "search_memory",
+    "switch_window": ActionType.FOCUS_WINDOW.value,
+    "activate_window": ActionType.FOCUS_WINDOW.value,
+    "windows": ActionType.LIST_WINDOWS.value,
+    "get_windows": ActionType.LIST_WINDOWS.value,
+    "snap_window": ActionType.WINDOW_CONTROL.value,
+    "close_window": ActionType.WINDOW_CONTROL.value,
+    "minimize_window": ActionType.WINDOW_CONTROL.value,
+    "maximize_window": ActionType.WINDOW_CONTROL.value,
+    "restore_window": ActionType.WINDOW_CONTROL.value,
+    "resize_window": ActionType.WINDOW_CONTROL.value,
+    "list_tabs": ActionType.BROWSER_TABS.value,
+    "new_tab": ActionType.BROWSER_TABS.value,
+    "switch_tab": ActionType.BROWSER_TABS.value,
+    "close_tab": ActionType.BROWSER_TABS.value,
+    "read_dom": ActionType.BROWSER_READ_DOM.value,
+    "get_dom": ActionType.BROWSER_READ_DOM.value,
+    "dom_act": ActionType.BROWSER_ACT.value,
+    "browser_click": ActionType.BROWSER_ACT.value,
+    "get_clipboard": ActionType.READ_CLIPBOARD.value,
+    "clipboard_read": ActionType.READ_CLIPBOARD.value,
+    "set_clipboard": ActionType.COPY_TO_CLIPBOARD.value,
+    "copy": ActionType.COPY_TO_CLIPBOARD.value,
+    "paste": ActionType.PASTE_TO_ACTIVE_WINDOW.value,
+    "sleep": ActionType.WAIT.value,
+    "pause": ActionType.WAIT.value,
+    "zoom": ActionType.INSPECT_REGION.value,
+    "zoom_region": ActionType.INSPECT_REGION.value,
+    "crop_region": ActionType.INSPECT_REGION.value,
+    "annotate": ActionType.ANNOTATE_SCREEN.value,
+    "highlight": ActionType.ANNOTATE_SCREEN.value,
+    "draw_guide": ActionType.ANNOTATE_SCREEN.value,
+    "invoke_ui": ActionType.UI_PRESS.value,
+    "click_ui": ActionType.UI_PRESS.value,
+    "set_value": ActionType.UI_SET_VALUE.value,
+    "fill_input": ActionType.UI_SET_VALUE.value,
+}
+
+_CANONICAL_TOOL_NAMES: tuple[str, ...] = tuple(
+    [a.value for a in ActionType] + ["search_memory"]
+)
+
+
+def resolve_tool_alias(raw_name: str | None) -> str:
+    """Resolve common small-model hallucinated tool names to canonical IMA tool names."""
+    clean = str(raw_name or "").strip().lower()
+    if not clean:
+        return ""
+    return TOOL_NAME_ALIASES.get(clean, clean)
+
+
+def format_tool_validation_error(
+    raw_name: str,
+    reason: str,
+    *,
+    valid_tools: Sequence[str] | None = None,
+    suggested_tool: str | None = None,
+) -> str:
+    """Build a concise structured tool-error string so models self-correct instead of aborting."""
+    name = " ".join(str(raw_name or "unknown").split())[:40]
+    clean_reason = " ".join(str(reason or "invalid tool call").split())[:120]
+    pool = tuple(valid_tools) if valid_tools else _CANONICAL_TOOL_NAMES
+    hint = suggested_tool
+    if not hint and name:
+        resolved = resolve_tool_alias(name)
+        if resolved != name.lower() and resolved in pool:
+            hint = resolved
+        else:
+            matches = difflib.get_close_matches(name.lower(), list(pool), n=1, cutoff=0.6)
+            if matches:
+                hint = matches[0]
+    parts = [f"Tool error ({name}): {clean_reason}."]
+    if hint:
+        parts.append(f"Use '{hint}' instead.")
+    elif valid_tools:
+        sample = ", ".join(list(pool)[:8])
+        parts.append(f"Valid tools include: {sample}.")
+    return " ".join(parts)
+
+
+def format_observation_block(
+    *,
+    focus_before: str = "",
+    focus_after: str = "",
+    window_before: str = "",
+    window_after: str = "",
+    ui_added: int = 0,
+    ui_removed: int = 0,
+    ui_reindexed: int = 0,
+    local_mad: float | None = None,
+    global_mad: float | None = None,
+    local_changed: bool | None = None,
+    pixel_changed: bool | None = None,
+    click_expected: str = "",
+    click_actual: str = "",
+    occluded_by: str = "",
+    max_tokens: int = DEFAULT_OBSERVATION_MAX_TOKENS,
+) -> str:
+    """Render a compact <=60-token ``[OBSERVATION]`` post-action diff block."""
+    def _clip(text: str, limit: int) -> str:
+        c = " ".join(str(text or "").split())
+        return c if len(c) <= limit else c[: max(1, limit - 1)].rstrip() + "…"
+
+    cap_tokens = max(16, int(max_tokens))
+    char_cap = cap_tokens * 4
+    segments: list[str] = []
+
+    if occluded_by:
+        segments.append(f'ClickVerify: OCCLUDED by "{_clip(occluded_by, 32)}"')
+    elif click_expected or click_actual:
+        exp_c = _clip(click_expected, 24)
+        act_c = _clip(click_actual, 24)
+        if exp_c and act_c and exp_c.lower() != act_c.lower():
+            segments.append(f'ClickVerify: MISMATCH expected="{exp_c}" actual="{act_c}"')
+        else:
+            segments.append("ClickVerify: OK")
+
+    fb = _clip(focus_before, 24)
+    fa = _clip(focus_after, 24)
+    if fa and fa != fb:
+        segments.append(f"Focus: {fb or 'none'}->{fa}")
+    elif fa:
+        segments.append(f"Focus: {fa}")
+
+    wb = _clip(window_before, 28)
+    wa = _clip(window_after, 28)
+    if wa and wa != wb:
+        segments.append(f'Win: "{wa}"')
+
+    if ui_added or ui_removed or ui_reindexed:
+        ui_txt = f"UI: +{int(ui_added)}/-{int(ui_removed)}"
+        if ui_reindexed:
+            ui_txt += f"/~{int(ui_reindexed)}"
+        segments.append(ui_txt)
+    elif ui_added == 0 and ui_removed == 0 and (pixel_changed is not None or local_changed is not None):
+        segments.append("UI: same")
+
+    vis_parts: list[str] = []
+    if local_mad is not None:
+        vis_parts.append(f"local={float(local_mad):.1f}")
+    elif local_changed is not None:
+        vis_parts.append("local=chg" if local_changed else "local=0")
+    if global_mad is not None:
+        vis_parts.append(f"global={float(global_mad):.1f}")
+    elif pixel_changed is not None:
+        vis_parts.append("global=chg" if pixel_changed else "global=0")
+    if vis_parts:
+        segments.append("Visual: " + ",".join(vis_parts))
+
+    if not segments:
+        return f"{OBSERVATION_HEADER} ok"
+
+    # Assemble within strict <= max_tokens budget, prioritizing earlier high-signal segments.
+    chosen: list[str] = []
+    for seg in segments:
+        candidate = f"{OBSERVATION_HEADER} " + " | ".join([*chosen, seg])
+        if math.ceil(len(candidate) / 4) <= cap_tokens:
+            chosen.append(seg)
+    if not chosen:
+        raw = f"{OBSERVATION_HEADER} {segments[0]}"
+        return raw[: max(1, char_cap - 1)].rstrip() + "…"
+    return f"{OBSERVATION_HEADER} " + " | ".join(chosen)
+
+
 def _build_action_proposal(
     tool_event: dict[str, Any],
     capture: CaptureResult | None,
@@ -948,16 +1184,27 @@ def _build_action_proposal(
     inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None,
 ) -> ActionProposal | None:
     """Convert a parsed GatewayClient tool_call event into an ActionProposal."""
-    raw_name = str(tool_event.get("name") or "").strip()
+    orig_name = str(tool_event.get("name") or "").strip()
+    raw_name = resolve_tool_alias(orig_name)
     try:
         action_type = ActionType(raw_name)
     except ValueError:
-        log.warning("Ignoring unknown tool call %r from gateway", raw_name)
+        log.warning("Ignoring unknown tool call %r from gateway", orig_name)
         return None
 
     args = tool_event.get("arguments") or {}
     if not isinstance(args, dict):
         return None
+    orig_low = orig_name.lower()
+    if orig_low in ("scroll_down", "scroll_up") and "dy" not in args and "amount" not in args:
+        args = {**args, "dy": -3 if orig_low == "scroll_down" else 3}
+    elif orig_low in ("close_window", "minimize_window", "maximize_window", "restore_window") and "op" not in args:
+        args = {**args, "op": orig_low.removesuffix("_window")}
+    elif orig_low in ("list_tabs", "new_tab", "switch_tab", "close_tab") and "action" not in args:
+        tab_act = "list" if orig_low == "list_tabs" else orig_low.removesuffix("_tab")
+        args = {**args, "action": tab_act}
+    elif orig_low == "browser_click" and "action" not in args:
+        args = {**args, "action": "click"}
 
     target_window = capture.window if capture is not None else None
     working_dir: str | None = None
@@ -1022,6 +1269,72 @@ def _build_action_proposal(
         payload = json.dumps({"target": target}, ensure_ascii=False)
         default_label = f"Focus {target or 'window'}"
         nominal_tier = PermissionTier.LOW_IMPACT
+    elif action_type == ActionType.WINDOW_CONTROL:
+        op = str(args.get("op") or args.get("operation") or args.get("action") or args.get("payload") or "").strip().lower()
+        wc_data: dict[str, Any] = {"op": op}
+        raw_target = args.get("target") or args.get("window")
+        if raw_target not in (None, ""):
+            wc_data["target"] = str(raw_target).strip()
+        if args.get("hwnd") is not None:
+            hwnd_int = _coerce_int(args.get("hwnd"))
+            if hwnd_int is not None:
+                wc_data["hwnd"] = hwnd_int
+        payload = json.dumps(wc_data, ensure_ascii=False)
+        op_title = op.replace("_", " ").capitalize() if op else "Control"
+        default_label = f"{op_title} {wc_data.get('target') or 'window'}"
+        nominal_tier = PermissionTier.STATE_CHANGING if op == "close" else PermissionTier.LOW_IMPACT
+    elif action_type == ActionType.BROWSER_TABS:
+        tab_act = str(args.get("action") or args.get("op") or "list").strip().lower() or "list"
+        bt_data: dict[str, Any] = {"action": tab_act}
+        for key in ("tab_id", "url", "port"):
+            if args.get(key) not in (None, ""):
+                bt_data[key] = args[key]
+        payload = json.dumps(bt_data, ensure_ascii=False)
+        default_label = "List browser tabs" if tab_act == "list" else f"Browser tab ({tab_act})"
+        nominal_tier = (
+            PermissionTier.READ_ONLY
+            if tab_act == "list"
+            else (PermissionTier.STATE_CHANGING if tab_act == "close" else PermissionTier.LOW_IMPACT)
+        )
+    elif action_type == ActionType.BROWSER_NAVIGATE:
+        nav_url = str(args.get("url") or args.get("payload") or "").strip()
+        bn_data: dict[str, Any] = {"url": nav_url}
+        for key in ("tab_id", "port"):
+            if args.get(key) not in (None, ""):
+                bn_data[key] = args[key]
+        payload = json.dumps(bn_data, ensure_ascii=False)
+        default_label = f"Navigate to {nav_url[:40]}" if nav_url else "Navigate browser"
+        nominal_tier = PermissionTier.STATE_CHANGING
+    elif action_type == ActionType.BROWSER_READ_DOM:
+        bd_data: dict[str, Any] = {}
+        for key in ("tab_id", "max_elements", "max_text_chars", "port"):
+            if args.get(key) not in (None, ""):
+                bd_data[key] = args[key]
+        payload = json.dumps(bd_data, ensure_ascii=False)
+        default_label = "Read browser DOM"
+        nominal_tier = PermissionTier.READ_ONLY
+    elif action_type == ActionType.BROWSER_ACT:
+        b_act = str(args.get("action") or args.get("op") or "").strip().lower()
+        b_sel = str(
+            args.get("selector_or_id")
+            or args.get("selector")
+            or args.get("element_id")
+            or args.get("target")
+            or ""
+        ).strip()
+        ba_data: dict[str, Any] = {"action": b_act, "selector_or_id": b_sel}
+        if args.get("value") not in (None, ""):
+            ba_data["value"] = str(args["value"])
+        for key in ("tab_id", "port", "label"):
+            if args.get(key) not in (None, ""):
+                ba_data[key] = args[key]
+        payload = json.dumps(ba_data, ensure_ascii=False)
+        default_label = f"Browser {b_act} {b_sel}".strip() if b_act else "Browser action"
+        nominal_tier = (
+            PermissionTier.STATE_CHANGING
+            if b_act in ("fill", "submit", "select")
+            else PermissionTier.LOW_IMPACT
+        )
     elif action_type == ActionType.READ_CLIPBOARD:
         payload = ""
         default_label = "Read clipboard"
@@ -1074,6 +1387,10 @@ def _build_action_proposal(
 
     label = str(args.get("label") or "").strip() or default_label
     proposal_id = str(tool_event.get("id") or "").strip() or uuid.uuid4().hex
+    is_browser_list = (
+        action_type == ActionType.BROWSER_TABS
+        and str(args.get("action") or args.get("op") or "list").strip().lower() == "list"
+    )
     req_approval = action_type not in (
         ActionType.READ_FILE,
         ActionType.LIST_DIRECTORY,
@@ -1084,7 +1401,8 @@ def _build_action_proposal(
         ActionType.WAIT,
         ActionType.ANNOTATE_SCREEN,
         ActionType.INSPECT_REGION,
-    )
+        ActionType.BROWSER_READ_DOM,
+    ) and not is_browser_list
 
     return ActionProposal(
         id=proposal_id,
@@ -1094,7 +1412,13 @@ def _build_action_proposal(
         label=label,
         target_window=(
             target_window
-            if action_type in (ActionType.PASTE_TO_ACTIVE_WINDOW, ActionType.ANNOTATE_SCREEN, ActionType.INSPECT_REGION)
+            if action_type
+            in (
+                ActionType.PASTE_TO_ACTIVE_WINDOW,
+                ActionType.ANNOTATE_SCREEN,
+                ActionType.INSPECT_REGION,
+                ActionType.WINDOW_CONTROL,
+            )
             or action_type in _GUI_ACTIONS
             else None
         ),
@@ -1231,7 +1555,7 @@ _MOD_NOREPEAT = 0x4000
 
 
 _UI_EXTRACT_CUE_RE = re.compile(
-    r"\b(?:where|click|button|find|point|show|highlight|box|arrow|guide|"
+    r"\b(?:where|click|press|hit|button|find|point|show|highlight|box|arrow|guide|"
     r"icon|tab|menu|field|settings?|screen|this|that|here)\b",
     re.IGNORECASE,
 )

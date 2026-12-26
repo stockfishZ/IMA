@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 
 from ima.formatting import has_wide_markdown, render_markdown_html
 from ima.models import ActionProposal, AssistantReply, GlassTheme
+from ima.security.redact import redact_secrets
 from ima.ui import mascot_assets
 from ima.ui.mascot_assets import (
     CORAL_PUNCH,
@@ -588,6 +589,9 @@ class HudWindow(QWidget):
         self._transcript_is_placeholder = True
         self._assistant_mode: str = "buddy"
         self._live_mic_active: bool = False
+        self._work_thought_text: str = ""
+        self._work_thoughts: list[str] = []
+        self._work_thought_expanded: bool = False
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -780,6 +784,16 @@ class HudWindow(QWidget):
 
         listen_header.addStretch(1)
 
+        self.thought_expand_btn = QPushButton("▾", self._listen_page)
+        self.thought_expand_btn.setFixedSize(22, 22)
+        self.thought_expand_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.thought_expand_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.thought_expand_btn.setToolTip("Expand or collapse live Work thoughts")
+        self.thought_expand_btn.setAccessibleName("Toggle Work thought details")
+        self.thought_expand_btn.setVisible(False)
+        self.thought_expand_btn.clicked.connect(self._on_toggle_work_thought_expanded)
+        listen_header.addWidget(self.thought_expand_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
         self.pill_mic_btn = QPushButton(self._listen_page)
         self.pill_mic_btn.setFixedSize(28, 28)
         self.pill_mic_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -808,6 +822,20 @@ class HudWindow(QWidget):
         )
         self.transcript_label.setFont(answer_font)
         listen_outer.addWidget(self.transcript_label)
+
+        self.work_thought_label = QLabel("", self._listen_page)
+        self.work_thought_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.work_thought_label.setWordWrap(True)
+        self.work_thought_label.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.work_thought_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.work_thought_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.work_thought_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding,
+            QSizePolicy.Policy.Preferred,
+        )
+        self.work_thought_label.setFont(ui_font(9))
+        self.work_thought_label.setVisible(False)
+        listen_outer.addWidget(self.work_thought_label)
         self._stack.addWidget(self._listen_page)
 
         self._copy_reset_timer = QTimer(self)
@@ -902,25 +930,57 @@ class HudWindow(QWidget):
     def _compute_pill_size(self) -> tuple[int, int]:
         text = self.transcript_label.text()
         has_text = (not self.transcript_label.isHidden()) and bool(text)
-        if not has_text:
+        thought = self.work_thought_label.text()
+        has_thought = (not self.work_thought_label.isHidden()) and bool(thought)
+        if not has_text and not has_thought:
             self.transcript_label.setMinimumHeight(0)
             self.transcript_label.setMaximumHeight(16777215)
+            self.work_thought_label.setMinimumHeight(0)
+            self.work_thought_label.setMaximumHeight(16777215)
             return (260, 48)
         fm = self.transcript_label.fontMetrics()
-        ideal_text_w = fm.horizontalAdvance(text) + 10
+        tfm = self.work_thought_label.fontMetrics()
+        ideal_text_w = fm.horizontalAdvance(text) + 10 if has_text else 0
+        ideal_thought_w = (
+            max((tfm.horizontalAdvance(line) for line in thought.splitlines()), default=0) + 12
+            if has_thought
+            else 0
+        )
         margins = self._root_layout.contentsMargins()
         outer_pad = margins.left() + margins.right() + 16
-        target_w = max(296, min(480, ideal_text_w + outer_pad))
+        target_w = max(296, min(480, max(ideal_text_w, ideal_thought_w) + outer_pad))
         inner_text_w = max(220, target_w - outer_pad)
-        self.transcript_label.setMinimumWidth(0)
-        self.transcript_label.setMaximumWidth(inner_text_w)
-        rect = fm.boundingRect(0, 0, inner_text_w, 1000, Qt.TextFlag.TextWordWrap, text)
-        wrapped_h = max(fm.lineSpacing(), rect.height() + 6)
-        wrapped_h = min(140, wrapped_h)
-        self.transcript_label.setMinimumHeight(wrapped_h)
-        self.transcript_label.setMaximumHeight(140)
-        target_h = margins.top() + margins.bottom() + 4 + 28 + 6 + wrapped_h + 6
-        return (target_w, max(48, min(230, target_h)))
+
+        wrapped_h = 0
+        if has_text:
+            self.transcript_label.setMinimumWidth(0)
+            self.transcript_label.setMaximumWidth(inner_text_w)
+            rect = fm.boundingRect(0, 0, inner_text_w, 1000, Qt.TextFlag.TextWordWrap, text)
+            wrapped_h = min(140, max(fm.lineSpacing(), rect.height() + 6))
+            self.transcript_label.setMinimumHeight(wrapped_h)
+            self.transcript_label.setMaximumHeight(140)
+        else:
+            self.transcript_label.setMinimumHeight(0)
+            self.transcript_label.setMaximumHeight(16777215)
+
+        thought_h = 0
+        if has_thought:
+            self.work_thought_label.setMinimumWidth(0)
+            self.work_thought_label.setMaximumWidth(inner_text_w)
+            max_lines = 6 if self._work_thought_expanded else 3
+            max_thought_h = max(36, tfm.lineSpacing() * max_lines + 8)
+            trect = tfm.boundingRect(0, 0, inner_text_w, 1000, Qt.TextFlag.TextWordWrap, thought)
+            thought_h = min(max_thought_h, max(tfm.lineSpacing() + 4, trect.height() + 6))
+            self.work_thought_label.setMinimumHeight(thought_h)
+            self.work_thought_label.setMaximumHeight(max_thought_h)
+        else:
+            self.work_thought_label.setMinimumHeight(0)
+            self.work_thought_label.setMaximumHeight(16777215)
+
+        extra_gap = 6 if (has_text and has_thought) else 0
+        target_h = margins.top() + margins.bottom() + 4 + 28 + 6 + wrapped_h + extra_gap + thought_h + 6
+        max_pill_h = 310 if self._work_thought_expanded else 240
+        return (target_w, max(48, min(max_pill_h, target_h)))
 
     def _fit_and_anchor_pill(self) -> None:
         self._apply_mode_geometry(qa=False)
@@ -1028,6 +1088,105 @@ class HudWindow(QWidget):
         """Return whether continuous live microphone mode is currently active."""
         return self._live_mic_active
 
+    @property
+    def work_thought_text(self) -> str:
+        """Return currently displayed redacted live Work-mode thought text."""
+        return self._work_thought_text
+
+    @property
+    def work_thought_expanded(self) -> bool:
+        """Return whether the live Work-mode thought ticker is expanded."""
+        return self._work_thought_expanded
+
+    def set_work_thought_expanded(self, expanded: bool) -> None:
+        """Toggle compact (1–3 line) vs expanded live Work-mode thought display."""
+        self._work_thought_expanded = bool(expanded)
+        self.thought_expand_btn.setText("▴" if self._work_thought_expanded else "▾")
+        if self._work_thoughts:
+            self._apply_work_thought_display()
+            if self._stack.currentWidget() is self._listen_page and self._capsule_mode == "working":
+                self._fit_and_anchor_pill()
+                self.update()
+
+    def _on_toggle_work_thought_expanded(self) -> None:
+        self.set_work_thought_expanded(not self._work_thought_expanded)
+
+    def clear_work_thought(self) -> None:
+        """Clear and hide the live Work-mode thought ticker."""
+        self._work_thoughts.clear()
+        self._work_thought_text = ""
+        self._work_thought_expanded = False
+        self.work_thought_label.setText("")
+        self.work_thought_label.setVisible(False)
+        self.thought_expand_btn.setText("▾")
+        self.thought_expand_btn.setVisible(False)
+
+    def _apply_work_thought_display(self) -> None:
+        max_lines = 5 if self._work_thought_expanded else 3
+        max_chars = 480 if self._work_thought_expanded else 210
+        joined = "\n".join(self._work_thoughts[-max_lines:])
+        if len(joined) > max_chars:
+            joined = joined[: max_chars - 1].rstrip() + "…"
+        self._work_thought_text = joined
+        self.work_thought_label.setText(joined)
+        has_thought = bool(joined)
+        self.work_thought_label.setVisible(has_thought)
+        can_expand = has_thought and (
+            len(self._work_thoughts) > 1 or len(" ".join(self._work_thoughts)) > 90
+        )
+        self.thought_expand_btn.setVisible(can_expand and self._capsule_mode == "working")
+        self.thought_expand_btn.setText("▴" if self._work_thought_expanded else "▾")
+
+    def set_work_thought(
+        self,
+        thought: str,
+        action_label: str = "",
+        *,
+        anchor_center: QPoint | None = None,
+        append: bool = False,
+    ) -> None:
+        """Show redacted live model thoughts + optional next action inside the floating Work pill.
+
+        Strictly silent (zero TTS), non-focus-stealing, and click-through safe.
+        """
+        if anchor_center is not None:
+            self._anchor_center = anchor_center
+        safe_thought = " ".join(redact_secrets(str(thought or "")).split())
+        safe_action = " ".join(redact_secrets(str(action_label or "")).split())
+        if not safe_thought and not safe_action:
+            self.clear_work_thought()
+            if self.isVisible() and self._capsule_mode == "working":
+                self._fit_and_anchor_pill()
+                self.update()
+            return
+
+        self._capsule_mode = "working"
+        pal = get_palette(self._theme, self._reduce_transparency)
+        self._refresh_capsule_style(pal=pal)
+
+        if safe_action:
+            self.transcript_label.setText(safe_action)
+            self.transcript_label.setStyleSheet(f"color: {pal.ink}; background: transparent;")
+            self.transcript_label.setVisible(True)
+            self.transcript_label.setWordWrap(len(safe_action) > 38)
+
+        if safe_thought:
+            if append:
+                if not self._work_thoughts or self._work_thoughts[-1] != safe_thought:
+                    self._work_thoughts.append(safe_thought)
+                    if len(self._work_thoughts) > 5:
+                        del self._work_thoughts[:-5]
+            else:
+                self._work_thoughts = [safe_thought]
+            self._apply_work_thought_display()
+        else:
+            self.clear_work_thought()
+
+        self._fit_and_anchor_pill()
+        self._set_capsule_anim_active(True)
+        self._reveal()
+        self.update()
+
     def set_live_mic_active(self, active: bool) -> None:
         """Toggle glowing cobalt continuous-mic indicator on HUD and pill mic buttons."""
         self._live_mic_active = bool(active)
@@ -1128,6 +1287,7 @@ class HudWindow(QWidget):
         greeting: str = "Hey! Type a message below or tap the mic to talk.",
     ) -> None:
         """Open HUD directly in focused text-chat mode."""
+        self.clear_work_thought()
         self._set_capsule_anim_active(False)
         self.flush_stream()
         if anchor_center is not None:
@@ -1161,6 +1321,7 @@ class HudWindow(QWidget):
         anchor_center: QPoint | None = None,
     ) -> None:
         """Display the Skydive Dynamic-Island listening pill."""
+        self.clear_work_thought()
         already_listening = (
             self.isVisible()
             and self._capsule_mode == "listening"
@@ -1218,6 +1379,7 @@ class HudWindow(QWidget):
         anchor_center: QPoint | None = None,
     ) -> None:
         """Display the compact Thinking/Transcribing pill clearly distinct from Listening."""
+        self.clear_work_thought()
         self._capsule_mode = "thinking"
         pal = get_palette(self._theme, self._reduce_transparency)
         self._refresh_capsule_style(pal=pal)
@@ -1251,7 +1413,10 @@ class HudWindow(QWidget):
         anchor_center: QPoint | None = None,
     ) -> None:
         """Display a compact top-center Work-mode status pill without opening the Q&A card."""
+        prev_mode = self._capsule_mode
         self._capsule_mode = "work_done" if done else "working"
+        if done or prev_mode != "working":
+            self.clear_work_thought()
         pal = get_palette(self._theme, self._reduce_transparency)
         self._refresh_capsule_style(pal=pal)
         if anchor_center is not None:
@@ -1274,6 +1439,7 @@ class HudWindow(QWidget):
         anchor_center: QPoint | None = None,
     ) -> None:
         """Populate the frosted glass Screen Q&A card and position it."""
+        self.clear_work_thought()
         self._set_capsule_anim_active(False)
         self._stream_flush_timer.stop()
         self._stream_dirty = False
@@ -1316,6 +1482,7 @@ class HudWindow(QWidget):
 
     def hide_animated(self) -> None:
         """Collapse HUD cleanly and flush any pending streamed tokens."""
+        self.clear_work_thought()
         self._reveal_group.stop()
         self._set_capsule_anim_active(False)
         self._copy_reset_timer.stop()
@@ -1516,8 +1683,21 @@ class HudWindow(QWidget):
             f"color: {pill_fg}; background: {pill_bg}; "
             f"border: 1px solid {pill_border}; border-radius: 11px; padding: 0px 9px;"
         )
+        thought_fg = pal.ink_3 if dark else pal.ink_2
+        thought_bg = "rgba(15, 23, 42, 0.36)" if dark else "rgba(15, 23, 42, 0.05)"
+        thought_border = "rgba(96, 165, 250, 0.22)" if dark else "rgba(37, 99, 235, 0.16)"
+        self.work_thought_label.setStyleSheet(
+            f"color: {thought_fg}; background: {thought_bg}; "
+            f"border-left: 2px solid {thought_border}; border-radius: 6px; padding: 3px 7px;"
+        )
+        self.thought_expand_btn.setStyleSheet(
+            f"QPushButton {{ color: {pal.ink_3}; background: transparent; border: none; border-radius: 11px; }}"
+            f"QPushButton:hover {{ color: {pal.ink}; background: {thought_bg}; }}"
+        )
         self.pill_mic_btn.setVisible(self._live_mic_active and mode == "listening")
         self.switch_to_chat_btn.setVisible(mode == "listening")
+        if mode != "working":
+            self.thought_expand_btn.setVisible(False)
 
     def _resolve_skydive_fill(self, *, pill: bool) -> QColor:
         dark = self._theme == GlassTheme.DARK

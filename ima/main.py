@@ -1,4 +1,4 @@
-"""IMA v1 Desktop Companion — Async PySide6 + qasync orchestrator and entrypoint."""
+"""IMA Desktop Operator — Async PySide6 + qasync orchestrator and entrypoint."""
 
 from __future__ import annotations
 
@@ -274,6 +274,12 @@ class ImaController(
                 model_name=self.settings.local_stt_model,
             )
         )
+        self.wake_word = wake_word or WakeWordListener(
+            self._on_wake_from_thread,
+            self.settings,
+            wake_hotkeys=self.settings.wake_hotkeys,
+            threshold=self.settings.wake_word_threshold,
+        )
         self.recorder = recorder or AudioRecorder(
             device=self.settings.mic_device or None,
             noise_escape_enabled=self.settings.vad_noise_escape_enabled,
@@ -283,6 +289,7 @@ class ImaController(
             unfinished_silence_ms=self.settings.vad_unfinished_silence_ms,
             on_rms=self._on_audio_rms_from_thread,
             on_partial=self._on_partial_text_from_thread,
+            shared_ring=getattr(self.wake_word, "shared_ring", None),
         )
         self.tts = tts or LocalTTS(
             enabled=self.settings.tts_enabled,
@@ -302,12 +309,6 @@ class ImaController(
             chatterbox_device=self.settings.chatterbox_device,
             chatterbox_exaggeration=self.settings.chatterbox_exaggeration,
             chatterbox_cfg_weight=self.settings.chatterbox_cfg_weight,
-        )
-        self.wake_word = wake_word or WakeWordListener(
-            self._on_wake_from_thread,
-            self.settings,
-            wake_hotkeys=self.settings.wake_hotkeys,
-            threshold=self.settings.wake_word_threshold,
         )
 
         # Kill Switch (F12)
@@ -364,6 +365,7 @@ class ImaController(
         self._safety_waiter: asyncio.Future[bool] | None = None
         self._safety_waiter_proposal_id: str | None = None
         self._last_capture: CaptureResult | None = None
+        self._last_foreground_window: Any = None
         self._last_inspect_crop: tuple[tuple[int, int, int, int], tuple[int, int]] | None = None
         self._last_refined_targets: list[dict[str, Any]] = []
         self._last_refined_window_state: tuple[int, int, int] | None = None
@@ -375,6 +377,7 @@ class ImaController(
         self._was_connected: bool = False
         self._live_mic_wait_task: asyncio.Task[Any] | None = None
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._capture_excluded_hwnds: set[int] = set()
 
         # Timers
         self._uptime_timer = QTimer(self)
@@ -478,6 +481,9 @@ class ImaController(
         self._stopped = False
         self.orb.show()
         self.tray.show()
+        self._ensure_non_guide_capture_excluded()
+        if self.assistant_mode == AssistantMode.WORK and hasattr(self.executor, "prewarm_shell_async"):
+            self.executor.prewarm_shell_async()
         self.wake_word.start()
         self._last_wake_hotkey_label = getattr(self.wake_word, "active_hotkey", None)
         self._refresh_hotkey_status()
@@ -628,6 +634,9 @@ class ImaController(
         self.history_drawer.hide()
         self.tray.cleanup()
         self.orb.hide()
+        close_telem = getattr(self.telemetry, "close", None)
+        if callable(close_telem):
+            close_telem()
         self.store.close()
 
     async def aclose(self) -> None:
@@ -878,6 +887,12 @@ class ImaController(
         self._set_takeover_armed(False)
         self._acting_lock.release()
         self.executor.kill_active()
+        if self._has_real_pointer:
+            threading.Thread(
+                target=input_win32.Win32InputDriver().release_all_inputs,
+                name="ima-kill-release-inputs",
+                daemon=True,
+            ).start()
 
         if self.gateway_client is not None:
             self.gateway_client.abort()
@@ -950,6 +965,8 @@ class ImaController(
         resolved = _parse_assistant_mode(mode)
         self.assistant_mode = resolved
         self.settings.assistant_mode = resolved.value
+        if resolved == AssistantMode.WORK and hasattr(self.executor, "prewarm_shell_async"):
+            self.executor.prewarm_shell_async()
         if hasattr(self.hud, "set_assistant_mode"):
             self.hud.set_assistant_mode(resolved.value)
         if hasattr(self.tray, "set_assistant_mode"):
@@ -1134,6 +1151,7 @@ class ImaController(
     def _on_wake_qt(self, source: str) -> None:
         # Instant barge-in on wake word / Alt+Space / orb click
         self._work_pill_hide_timer.stop()
+        self._maybe_prewarm_client()
         if self._live_mic_wait_task is not None and not self._live_mic_wait_task.done():
             self._live_mic_wait_task.cancel()
         self._live_mic_wait_task = None
@@ -1203,17 +1221,8 @@ class ImaController(
         self._last_reply = reply
         self.hud.show_reply(reply, anchor_center=self.orb.center_point())
 
-    async def _capture_screen_safe(
-        self,
-        *,
-        turn_clock: TurnClock | None = None,
-        extract_ui: bool = True,
-        check_change_gate: bool = True,
-        max_edge: int | None = None,
-        save: bool = True,
-    ) -> tuple[CaptureResult | None, bool]:
-        """Capture foreground window after privacy check. Returns (capture, blocked)."""
-        hidden_hwnds: list[int] = []
+    def _ensure_non_guide_capture_excluded(self) -> None:
+        """Permanently apply WDA_EXCLUDEFROMCAPTURE to the 6 non-guide Qt windows (GuideOverlay stays toggleable)."""
         for win in (
             self.orb,
             self.hud,
@@ -1224,9 +1233,22 @@ class ImaController(
         ):
             if win is not None and win.isVisible():
                 hwnd = int(win.winId())
-                if hwnd:
-                    exclude_window_from_capture(hwnd, True)
-                    hidden_hwnds.append(hwnd)
+                if hwnd and hwnd not in self._capture_excluded_hwnds:
+                    if exclude_window_from_capture(hwnd, True):
+                        self._capture_excluded_hwnds.add(hwnd)
+
+    async def _capture_screen_safe(
+        self,
+        *,
+        turn_clock: TurnClock | None = None,
+        extract_ui: bool = True,
+        check_change_gate: bool = True,
+        max_edge: int | None = None,
+        save: bool = True,
+    ) -> tuple[CaptureResult | None, bool]:
+        """Capture foreground window after privacy check. Returns (capture, blocked)."""
+        self._ensure_non_guide_capture_excluded()
+        hidden_hwnds: list[int] = []
         if self.guide_overlay is not None and self.guide_overlay.isVisible():
             g_hwnd = int(self.guide_overlay.winId())
             if g_hwnd:

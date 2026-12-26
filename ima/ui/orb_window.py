@@ -80,7 +80,9 @@ class OrbWindow(QWidget):
         super().__init__(parent)
         self._settings = settings or ImaSettings()
         self._theme = self._settings.glass_theme
-        self._gpu_connected = bool(self._settings.gateway_url)
+        self._gpu_connected = bool(
+            self._settings.gateway_url or (self._settings.gemini_api_key or "").strip()
+        )
         self._state = ImaState.IDLE if self._gpu_connected else ImaState.OFFLINE
         self._expression = (
             MascotExpression.NEUTRAL if self._gpu_connected else MascotExpression.TIRED

@@ -39,7 +39,7 @@ def _wav_duration_ms(wav_bytes: bytes) -> float:
 def test_config_vad_defaults_match_osmodive_spec(tmp_path) -> None:
     s = ImaSettings(data_dir=tmp_path)
     assert s.vad_noise_escape_enabled is False
-    assert s.vad_silence_ms == 1200
+    assert s.vad_silence_ms == 700
     assert s.vad_adaptive_silence_ms == 1000
     assert s.vad_smart_endpoint_enabled is True
     assert s.vad_unfinished_silence_ms == 2200

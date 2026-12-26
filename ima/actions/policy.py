@@ -469,6 +469,15 @@ _SAFE_NAV_HOTKEYS = frozenset(
         "ctrl+f",
         "ctrl+tab",
         "ctrl+shift+tab",
+        "ctrl+home",
+        "ctrl+end",
+        "ctrl+=",
+        "ctrl+-",
+        "ctrl+0",
+        "media_play_pause",
+        "volume_up",
+        "volume_down",
+        "volume_mute",
     }
 )
 
@@ -529,6 +538,46 @@ _TURBO_GATED_APP_EXTENSIONS = frozenset(
     }
 )
 
+_BROWSER_ACTIONS = frozenset(
+    {
+        ActionType.BROWSER_TABS,
+        ActionType.BROWSER_NAVIGATE,
+        ActionType.BROWSER_READ_DOM,
+        ActionType.BROWSER_ACT,
+    }
+)
+
+_WINDOW_CONTROL_TIER1_OPS = frozenset(
+    {"minimize", "min", "maximize", "max", "restore", "unmaximize", "snap_left", "snapleft", "left", "snap_right", "snapright", "right"}
+)
+
+_SENSITIVE_BROWSER_URL_PREFIXES = (
+    "chrome://settings/passwords",
+    "chrome://password-manager",
+    "edge://settings/passwords",
+    "edge://wallet",
+    "brave://settings/passwords",
+    "brave://password-manager",
+    "opera://settings/passwords",
+    "chrome://flags",
+    "chrome://extensions",
+    "chrome://inspect",
+    "edge://extensions",
+    "edge://flags",
+    "about:config",
+    "about:logins",
+)
+
+_BLOCKED_BROWSER_SCHEMES = frozenset(
+    {"javascript", "file", "data", "vbscript", "blob", "chrome-extension", "edge-extension"}
+)
+
+_LOOPBACK_CDP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+_BROWSER_PASSWORD_SELECTOR_RE = re.compile(
+    r"(?:type\s*=\s*['\"]?password['\"]?|\b(?:password|passwd|passcode|passphrase|cvv|otp|2fa)\b)",
+    re.IGNORECASE,
+)
 _GUI_ACTIONS = frozenset(
     {
         ActionType.CLICK,
@@ -1181,6 +1230,12 @@ class ActionPolicy:
                 reason="Read-only Guide Mode screen annotation",
             )
 
+        if action == ActionType.WINDOW_CONTROL:
+            return self._evaluate_window_control(proposal)
+
+        if action in _BROWSER_ACTIONS:
+            return self._evaluate_browser_cdp(proposal)
+
         if action in _GUI_ACTIONS:
             return self._evaluate_gui(proposal)
 
@@ -1189,6 +1244,353 @@ class ActionPolicy:
             tier=PermissionTier.HARD_BLOCKED,
             requires_approval=False,
             reason=f"Unsupported action type: {action}",
+        )
+
+    def _evaluate_window_control(self, proposal: ActionProposal) -> PolicyDecision:
+        if self._privacy.manual_shield:
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason="Privacy Shield is enabled",
+            )
+        data = _parse_gui_payload(proposal.payload)
+        target_window = proposal.target_window
+        if target_window is not None:
+            blocked, privacy_reason = self._privacy.check_window(target_window)
+            if blocked:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason=privacy_reason or "Target window is privacy-blocked",
+                )
+            if _is_admin_console_exe(target_window.process_name):
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason=f"Tier-3 hard block (admin console {target_window.process_name!r})",
+                )
+        raw_target = str(data.get("target") or data.get("process_name") or "").strip()
+        if raw_target and _is_admin_console_exe(raw_target):
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason=f"Tier-3 hard block (admin console {raw_target!r})",
+            )
+        if bool(data.get("target_elevated")):
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason="Tier-3 hard block (elevated/UIPI target window)",
+            )
+
+        raw_op = str(data.get("op") or data.get("action") or ("" if data else (proposal.payload or ""))).strip().lower()
+        norm_op = re.sub(r"[\s-]+", "_", raw_op)
+        if norm_op in _WINDOW_CONTROL_TIER1_OPS:
+            auto = self._security_tier != "strict" and self._agent_tier1_auto
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.LOW_IMPACT,
+                requires_approval=not auto,
+                reason=(
+                    f"Auto-approved Tier-1 window control ({norm_op})"
+                    if auto
+                    else f"Window control ({norm_op}) awaiting user approval"
+                ),
+            )
+        if norm_op == "close":
+            is_risky = _is_risky_control_label(proposal.label or "") or _is_risky_control_label(raw_target)
+            is_term = (
+                (target_window is not None and _is_terminal_window(target_window))
+                or _title_indicates_terminal(raw_target)
+                or ntpath.basename(raw_target.replace("/", "\\")).lower() in _TERMINAL_PROCESSES
+            )
+            if is_risky or is_term:
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=True,
+                    reason="Closing risky or terminal window awaiting user approval",
+                )
+            if self._security_tier == "turbo":
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=False,
+                    reason="Turbo mode: auto-approved non-risky window close",
+                )
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.STATE_CHANGING,
+                requires_approval=True,
+                reason="Closing window awaiting user approval",
+            )
+        return PolicyDecision(
+            allowed=False,
+            tier=PermissionTier.LOW_IMPACT,
+            requires_approval=False,
+            reason=f"Unsupported window_control operation: {raw_op!r}",
+        )
+
+    def _check_browser_url_policy(self, url: str, *, require_http: bool = False) -> str | None:
+        raw = (url or "").strip()
+        if not raw:
+            return "Empty browser URL" if require_http else None
+        if "\\" in raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+            return "Malformed or unsafe browser URL"
+        low = raw.lower()
+        for prefix in _SENSITIVE_BROWSER_URL_PREFIXES:
+            if low.startswith(prefix):
+                return f"Tier-3 hard block (sensitive browser URL {prefix})"
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "").lower()
+        if scheme in _BLOCKED_BROWSER_SCHEMES:
+            return f"Tier-3 hard block (blocked URL scheme {scheme}:)"
+        if require_http and (scheme not in ("http", "https") or not parsed.netloc):
+            return f"Only http/https URLs with a valid host are allowed (got {scheme or 'none'!r})"
+        return None
+
+    def _check_browser_privacy(self, proposal: ActionProposal, data: dict[str, Any]) -> str | None:
+        if self._privacy.manual_shield:
+            return "Privacy Shield is enabled"
+        if proposal.target_window is not None:
+            blocked, reason = self._privacy.check_window(proposal.target_window)
+            if blocked:
+                return reason or "Target browser window is privacy-blocked"
+        tab_title = str(data.get("tab_title") or data.get("title") or "").strip()
+        tab_url = str(data.get("tab_url") or data.get("url") or "").strip()
+        if not tab_url and not data and proposal.action_type == ActionType.BROWSER_NAVIGATE:
+            tab_url = (proposal.payload or "").strip()
+        combined = " ".join(part for part in (tab_title, tab_url) if part)
+        if combined:
+            syn_win = WindowInfo(hwnd=0, process_name="chrome.exe", title=combined, rect=(0, 0, 0, 0))
+            blocked, reason = self._privacy.check_window(syn_win)
+            if blocked:
+                return reason or "Browser tab/URL is privacy-blocked"
+        return None
+
+    def _evaluate_browser_cdp(self, proposal: ActionProposal) -> PolicyDecision:
+        action = proposal.action_type
+        data = _parse_gui_payload(proposal.payload)
+
+        # Enforce loopback-only CDP host if specified in payload
+        raw_host = str(data.get("host") or "").strip().lower().strip("[]")
+        if raw_host and raw_host not in _LOOPBACK_CDP_HOSTS:
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason=f"Tier-3 hard block (non-loopback CDP host {raw_host!r})",
+            )
+
+        priv_reason = self._check_browser_privacy(proposal, data)
+        if priv_reason:
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason=priv_reason,
+            )
+
+        # Check active tab URL if provided
+        tab_url = str(data.get("tab_url") or "").strip()
+        if tab_url:
+            url_err = self._check_browser_url_policy(tab_url, require_http=False)
+            if url_err:
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED,
+                    requires_approval=False,
+                    reason=url_err,
+                )
+
+        if action == ActionType.BROWSER_READ_DOM:
+            page_url = str(data.get("url") or "").strip()
+            if page_url:
+                url_err = self._check_browser_url_policy(page_url, require_http=False)
+                if url_err:
+                    return PolicyDecision(
+                        allowed=False,
+                        tier=PermissionTier.HARD_BLOCKED,
+                        requires_approval=False,
+                        reason=url_err,
+                    )
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.READ_ONLY,
+                requires_approval=False,
+                reason="Read-only browser DOM inspection (auto_read)",
+            )
+
+        if action == ActionType.BROWSER_TABS:
+            op = str(data.get("action") or data.get("op") or "list").strip().lower()
+            if op == "activate":
+                op = "switch"
+            if op == "list":
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.READ_ONLY,
+                    requires_approval=False,
+                    reason="Read-only browser tab listing (auto_read)",
+                )
+            if op in ("new", "switch"):
+                new_url = str(data.get("url") or "").strip()
+                if op == "new" and new_url:
+                    url_err = self._check_browser_url_policy(new_url, require_http=True)
+                    if url_err:
+                        return PolicyDecision(
+                            allowed=False,
+                            tier=PermissionTier.HARD_BLOCKED,
+                            requires_approval=False,
+                            reason=url_err,
+                        )
+                auto = self._security_tier != "strict" and self._agent_tier1_auto
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.LOW_IMPACT,
+                    requires_approval=not auto,
+                    reason=(
+                        f"Auto-approved Tier-1 browser_tabs({op})"
+                        if auto
+                        else f"browser_tabs({op}) awaiting user approval"
+                    ),
+                )
+            if op == "close":
+                candidates = (str(data.get("tab_title") or ""), str(data.get("label") or ""), proposal.label or "")
+                if any(c and _is_risky_control_label(c) for c in candidates):
+                    return PolicyDecision(
+                        allowed=True,
+                        tier=PermissionTier.STATE_CHANGING,
+                        requires_approval=True,
+                        reason="Closing risky browser tab awaiting user approval",
+                    )
+                if self._security_tier == "turbo":
+                    return PolicyDecision(
+                        allowed=True,
+                        tier=PermissionTier.STATE_CHANGING,
+                        requires_approval=False,
+                        reason="Turbo mode: auto-approved browser_tabs(close)",
+                    )
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=True,
+                    reason="browser_tabs(close) awaiting user approval",
+                )
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.LOW_IMPACT,
+                requires_approval=False,
+                reason=f"Unsupported browser_tabs action: {op!r}",
+            )
+
+        if action == ActionType.BROWSER_NAVIGATE:
+            nav_url = str(data.get("url") or ("" if data else (proposal.payload or ""))).strip()
+            url_err = self._check_browser_url_policy(nav_url, require_http=True)
+            if url_err:
+                is_hard = url_err.startswith("Tier-3")
+                return PolicyDecision(
+                    allowed=False,
+                    tier=PermissionTier.HARD_BLOCKED if is_hard else PermissionTier.LOW_IMPACT,
+                    requires_approval=False,
+                    reason=url_err,
+                )
+            if _is_risky_control_label(proposal.label or "") or _is_risky_control_label(str(data.get("label") or "")):
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.STATE_CHANGING,
+                    requires_approval=True,
+                    reason="Risky browser navigation awaiting user approval",
+                )
+            if self._security_tier == "turbo":
+                return PolicyDecision(
+                    allowed=True,
+                    tier=PermissionTier.LOW_IMPACT,
+                    requires_approval=False,
+                    reason="Turbo mode: auto-approved browser navigation",
+                )
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.LOW_IMPACT,
+                requires_approval=True,
+                reason="Browser navigation awaiting user approval",
+            )
+
+        # ActionType.BROWSER_ACT
+        act_op = str(data.get("action") or data.get("op") or "").strip().lower()
+        if act_op not in ("click", "fill", "select", "submit", "scroll"):
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.STATE_CHANGING,
+                requires_approval=False,
+                reason=f"Unsupported browser_act action: {act_op!r}",
+            )
+
+        selector = str(data.get("selector_or_id") or data.get("selector") or "").strip()
+        element_name = str(data.get("element_name") or data.get("target_label") or "").strip()
+        element_role = str(data.get("element_role") or data.get("input_type") or "").strip()
+        field_label = str(data.get("field_name") or data.get("label") or "").strip()
+        proposal_label = str(proposal.label or "").strip()
+
+        if (
+            bool(data.get("is_password"))
+            or "password" in element_role.lower()
+            or (act_op != "scroll" and bool(_BROWSER_PASSWORD_SELECTOR_RE.search(selector)))
+            or any(
+                text and _is_password_field_label(text)
+                for text in (element_name, field_label)
+            )
+            or any(
+                text and asks_for_secret(text)
+                for text in (element_name, field_label, proposal_label)
+            )
+        ):
+            return PolicyDecision(
+                allowed=False,
+                tier=PermissionTier.HARD_BLOCKED,
+                requires_approval=False,
+                reason="Tier-3 hard block (password or secret browser input target)",
+            )
+
+        risky_candidates = (element_name, field_label, proposal_label, selector)
+        if act_op == "submit" or any(c and _is_risky_control_label(c) for c in risky_candidates):
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.STATE_CHANGING,
+                requires_approval=True,
+                reason="Risky browser DOM action awaiting user approval via SafetySheet",
+            )
+
+        if act_op in ("click", "scroll"):
+            auto = self._security_tier != "strict" and self._agent_tier1_auto
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.LOW_IMPACT,
+                requires_approval=not auto,
+                reason=(
+                    f"Auto-approved Tier-1 browser_act({act_op})"
+                    if auto
+                    else f"browser_act({act_op}) awaiting user approval"
+                ),
+            )
+
+        # fill / select
+        if self._security_tier == "turbo":
+            return PolicyDecision(
+                allowed=True,
+                tier=PermissionTier.STATE_CHANGING,
+                requires_approval=False,
+                reason=f"Turbo mode: auto-approved non-password browser_act({act_op})",
+            )
+        return PolicyDecision(
+            allowed=True,
+            tier=PermissionTier.STATE_CHANGING,
+            requires_approval=True,
+            reason=f"browser_act({act_op}) awaiting user approval",
         )
 
     def _evaluate_gui(self, proposal: ActionProposal) -> PolicyDecision:

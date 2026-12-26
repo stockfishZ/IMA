@@ -615,7 +615,11 @@ async def test_work_mode_unchanged_screen_skips_duplicate_and_keeps_sole_image(
         qtbot,
         tmp_path,
         client,
-        settings_overrides={"assistant_mode": "work", "guide_refine_enabled": False},
+        settings_overrides={
+            "assistant_mode": "work",
+            "guide_refine_enabled": False,
+            "instant_commands_enabled": False,
+        },
     )
     try:
         controller.assistant_mode = AssistantMode.WORK

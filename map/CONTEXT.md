@@ -1,20 +1,21 @@
 # How to Walk & Maintain This Map
 
-**Ground-truth branch:** `main` (`origin/main`, promoted from `v3.0.0`).
+**Ground-truth branch:** `main` (`origin/main`) or active release branch forked from latest `origin/main` (`v3.1.1`).
 
 ## Universe tags
 
-- **live:** Active on `v2.1.1`. Read, edit, and cite directly.
+- **live:** Active on `v3.1.1`. Read, edit, and cite directly.
 - **leftover:** Still present, partially out of date. Code wins on any conflict.
 - **ghost:** Historical or fallback-only. Do not implement new features against it.
 
 ## Known drift & traps (do not get misled)
 
 - Follow [architecture.md](architecture.md) when adding features — never add new logic to compatibility shims (`ima/ui/guide_grammar.py`, `ima/ui/tray_settings.py`) or bloat `ima/main.py` / `ima/audio/tts.py`.
-- `PSD.md` is a historical v1.0 base with partial inline v2.0/v2.1 notes; it omits `chatterbox`, `pocket-tts`, `edge-tts`, DeepSeek preset, and security tiers.
+- `PSD.md` is a strictly historical v1.0 base with partial inline v2.0/v2.1 notes; it predates the Rust engine, floating obsidian/frosted UI, RoomEar VAD, `Strict`/`Balanced`/`Turbo` tiers, and Phase 0–3 desktop/shell/perception tools.
+- Legacy code comments referencing `"Antigravity"` (`ima/ui/mascot_assets.py`, `ima/vision/guide_grammar.py`) or `"Colab-first"` are historical palette/migration artifacts — do **not** treat them as active styling or architecture mandates (see [AGENTS.md](../AGENTS.md)).
 - `openwakeword` (`pyproject.toml:34`, `ima/audio/wake_word.py`) is a lazy fallback behind `sherpa_onnx` KWS despite older docstrings calling it primary.
 - `chatterbox-tts` runs in an isolated worker venv (see `ima/audio/chatterbox_worker.py`), so it is intentionally commented in `pyproject.toml:35` instead of pinned in `[voice]`.
-- `SECURITY_TIER_PRESETS["turbo"]` in `ima/config.py:77-86` matches `"balanced"`; real `turbo` behavior lives in `ima/actions/policy.py` (see `_evaluate_gui` and IDE/browser terminal split).
+- `SECURITY_TIER_PRESETS["turbo"]` in `ima/config.py:81-85` matches `"balanced"`; real `turbo` behavior lives in `ima/actions/policy.py` (see `_evaluate_gui` and IDE/browser terminal split).
 
 ## End-of-task sync checklist
 

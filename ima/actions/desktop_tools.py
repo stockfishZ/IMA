@@ -21,7 +21,9 @@ from ima.security.redact import redact_secrets
 
 __all__ = [
     "list_windows_text",
+    "focus_window_hardened",
     "focus_window_by_target",
+    "window_control_action",
     "read_clipboard_text",
     "wait_seconds",
     "patch_file_exact",
@@ -33,7 +35,15 @@ __all__ = [
 _SKIP_SEARCH_DIRS = frozenset(
     {".git", "node_modules", ".venv", "__pycache__", "AppData", "$RECYCLE.BIN"}
 )
+_SW_MAXIMIZE = 3
+_SW_MINIMIZE = 6
 _SW_RESTORE = 9
+_WM_CLOSE = 0x0010
+_SPI_GETWORKAREA = 0x0030
+_MONITOR_DEFAULTTONEAREST = 2
+_SWP_NOZORDER = 0x0004
+_SWP_NOACTIVATE = 0x0010
+_SWP_SHOWWINDOW = 0x0040
 _WAIT_MIN_SECONDS = 0.1
 _WAIT_MAX_SECONDS = 10.0
 _WAIT_SLICE_SECONDS = 0.05
@@ -84,14 +94,126 @@ def list_windows_text(
     return "\n".join(lines)
 
 
+_ASFW_ANY = 0xFFFFFFFF
+
+
+def focus_window_hardened(
+    hwnd: int,
+    timeout_ms: int = 150,
+    *,
+    user32: Any = None,
+    kernel32: Any = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+) -> bool:
+    """Bring ``hwnd`` to foreground with ``SW_RESTORE``, ``AttachThreadInput`` fallback, and verification poll."""
+    try:
+        target = int(hwnd or 0)
+    except (TypeError, ValueError):
+        return False
+    if target <= 0:
+        return False
+    if user32 is None:
+        if sys.platform != "win32":
+            return False
+        user32 = ctypes.windll.user32
+    if kernel32 is None and sys.platform == "win32":
+        kernel32 = ctypes.windll.kernel32
+
+    is_mock = user32 is not getattr(ctypes, "windll", None) and (
+        sys.platform != "win32" or user32 is not ctypes.windll.user32
+    )
+    h_arg: Any = target if is_mock else ctypes.c_void_p(target)
+
+    def _fg() -> int:
+        try:
+            return int(user32.GetForegroundWindow() or 0)
+        except Exception:
+            return 0
+
+    if _fg() == target:
+        return True
+
+    deadline = monotonic_fn() + max(0.01, float(timeout_ms) / 1000.0)
+    try:
+        if user32.IsIconic(h_arg):
+            user32.ShowWindow(h_arg, _SW_RESTORE)
+    except Exception:
+        pass
+
+    # Attempt 1: direct SetForegroundWindow + BringWindowToTop
+    try:
+        user32.SetForegroundWindow(h_arg)
+    except Exception:
+        pass
+    try:
+        if hasattr(user32, "BringWindowToTop"):
+            user32.BringWindowToTop(h_arg)
+    except Exception:
+        pass
+
+    quick_deadline = min(deadline, monotonic_fn() + 0.04)
+    while True:
+        if _fg() == target:
+            return True
+        if monotonic_fn() >= quick_deadline:
+            break
+        sleep_fn(0.01)
+
+    # Attempt 2: Win11 foreground-lock fallback via AttachThreadInput
+    attached_pairs: list[tuple[int, int]] = []
+    try:
+        cur_tid = int(kernel32.GetCurrentThreadId()) if kernel32 is not None else 0
+        fg_hwnd = _fg()
+        fg_tid = 0
+        target_tid = 0
+        if hasattr(user32, "GetWindowThreadProcessId"):
+            if fg_hwnd:
+                fg_arg: Any = fg_hwnd if is_mock else ctypes.c_void_p(fg_hwnd)
+                fg_tid = int(user32.GetWindowThreadProcessId(fg_arg, None) or 0)
+            target_tid = int(user32.GetWindowThreadProcessId(h_arg, None) or 0)
+        if hasattr(user32, "AttachThreadInput") and cur_tid:
+            for other_tid in (fg_tid, target_tid):
+                if other_tid and other_tid != cur_tid and (cur_tid, other_tid) not in attached_pairs:
+                    if user32.AttachThreadInput(cur_tid, other_tid, True):
+                        attached_pairs.append((cur_tid, other_tid))
+        if hasattr(user32, "AllowSetForegroundWindow"):
+            try:
+                user32.AllowSetForegroundWindow(_ASFW_ANY)
+            except Exception:
+                pass
+        if hasattr(user32, "BringWindowToTop"):
+            try:
+                user32.BringWindowToTop(h_arg)
+            except Exception:
+                pass
+        try:
+            user32.SetForegroundWindow(h_arg)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    finally:
+        if hasattr(user32, "AttachThreadInput"):
+            for tid_a, tid_b in reversed(attached_pairs):
+                try:
+                    user32.AttachThreadInput(tid_a, tid_b, False)
+                except Exception:
+                    pass
+
+    while True:
+        if _fg() == target:
+            return True
+        if monotonic_fn() >= deadline:
+            return False
+        sleep_fn(0.01)
+
+
 def _focus_win32(hwnd: int) -> tuple[bool, str | None]:
     if sys.platform != "win32":
         return False, "Window focusing requires Windows"
     try:
-        user32 = ctypes.windll.user32
-        if user32.IsIconic(ctypes.c_void_p(hwnd)):
-            user32.ShowWindow(ctypes.c_void_p(hwnd), _SW_RESTORE)
-        if not user32.SetForegroundWindow(ctypes.c_void_p(hwnd)):
+        if not focus_window_hardened(hwnd):
             return False, f"Windows denied bringing window {hwnd} to foreground"
         return True, None
     except Exception as exc:
@@ -101,6 +223,7 @@ def _focus_win32(hwnd: int) -> tuple[bool, str | None]:
 def focus_window_by_target(
     target: str | int,
     *,
+    windows: Sequence[Any] | None = None,
     windows_fn: Callable[..., Sequence[Any]] | None = None,
     focus_fn: Callable[[int], Any] | None = None,
 ) -> tuple[bool, str, str | None]:
@@ -110,14 +233,18 @@ def focus_window_by_target(
     raw = str(target).strip() if not isinstance(target, int) else str(target)
     if not raw or (isinstance(target, int) and target <= 0):
         return False, "", "Target window is empty"
-    if windows_fn is None:
-        from ima.vision.capture import list_windows_zorder
+    if windows is not None:
+        win_list = list(windows)
+    else:
+        if windows_fn is None:
+            from ima.vision.capture import list_windows_zorder
 
-        windows_fn = list_windows_zorder
-    try:
-        windows = list(windows_fn(max_windows=64) or [])
-    except Exception as exc:
-        return False, "", f"Failed to list windows: {exc}"
+            windows_fn = list_windows_zorder
+        try:
+            win_list = list(windows_fn(max_windows=64) or [])
+        except Exception as exc:
+            return False, "", f"Failed to list windows: {exc}"
+    windows = win_list
 
     def _hwnd(w: Any) -> int:
         try:
@@ -176,6 +303,229 @@ def focus_window_by_target(
     proc = str(_win_attr(match, "process_name", "") or "unknown.exe")
     title = str(_win_attr(match, "title", "") or "")
     return True, f'Focused [hwnd={hwnd}] {proc} — "{title}"', None
+
+
+class _WinRect(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _MonitorInfo(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("rcMonitor", _WinRect),
+        ("rcWork", _WinRect),
+        ("dwFlags", ctypes.c_uint),
+    ]
+
+
+_WINDOW_CONTROL_ALIASES: dict[str, str] = {
+    "min": "minimize",
+    "minimize": "minimize",
+    "max": "maximize",
+    "maximize": "maximize",
+    "restore": "restore",
+    "unmaximize": "restore",
+    "snap_left": "snap_left",
+    "snapleft": "snap_left",
+    "left": "snap_left",
+    "snap_right": "snap_right",
+    "snapright": "snap_right",
+    "right": "snap_right",
+    "close": "close",
+}
+
+
+def _resolve_work_area(hwnd: int, *, user32: Any, is_mock: bool) -> tuple[int, int, int, int] | None:
+    """Return ``(left, top, right, bottom)`` monitor work area via MonitorInfo or ``SPI_GETWORKAREA``."""
+    h_arg: Any = hwnd if is_mock else ctypes.c_void_p(hwnd)
+    if hasattr(user32, "MonitorFromWindow") and hasattr(user32, "GetMonitorInfoW"):
+        try:
+            hmon = user32.MonitorFromWindow(h_arg, _MONITOR_DEFAULTTONEAREST)
+            if hmon:
+                info = _MonitorInfo()
+                info.cbSize = ctypes.sizeof(_MonitorInfo)
+                if user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+                    r = info.rcWork
+                    if r.right > r.left and r.bottom > r.top:
+                        return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+        except Exception:
+            pass
+    if hasattr(user32, "SystemParametersInfoW"):
+        try:
+            rect = _WinRect()
+            if user32.SystemParametersInfoW(_SPI_GETWORKAREA, 0, ctypes.byref(rect), 0):
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    return (int(rect.left), int(rect.top), int(rect.right), int(rect.bottom))
+        except Exception:
+            pass
+    return None
+
+
+def _match_window_in_list(target: str | int, windows: Sequence[Any]) -> Any | None:
+    raw = str(target).strip() if not isinstance(target, int) else str(target)
+    if not raw:
+        return None
+
+    def _hwnd(w: Any) -> int:
+        try:
+            return int(_win_attr(w, "hwnd", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    numeric: int | None = None
+    if isinstance(target, int) and not isinstance(target, bool):
+        numeric = target
+    elif raw.lstrip("-").isdigit():
+        numeric = int(raw)
+    if numeric is not None:
+        found = next((w for w in windows if _hwnd(w) == numeric), None)
+        if found is not None:
+            return found
+
+    needle = raw.lower()
+    for w in windows:
+        proc = str(_win_attr(w, "process_name", "") or "")
+        stem = Path(proc).stem
+        if needle in {proc.lower(), stem.lower()}:
+            return w
+    for w in windows:
+        if str(_win_attr(w, "title", "") or "").lower() == needle:
+            return w
+    for w in windows:
+        title = str(_win_attr(w, "title", "") or "").lower()
+        proc = str(_win_attr(w, "process_name", "") or "").lower()
+        if needle in title or needle in proc:
+            return w
+    return None
+
+
+def window_control_action(
+    op: str,
+    target: str | None = None,
+    *,
+    hwnd: int | None = None,
+    windows: Sequence[Any] | None = None,
+    windows_fn: Callable[..., Sequence[Any]] | None = None,
+    foreground_fn: Callable[[], int] | None = None,
+    work_area_fn: Callable[[int], tuple[int, int, int, int]] | None = None,
+    user32: Any = None,
+) -> tuple[bool, str, str | None]:
+    """Minimize, maximize, restore, snap left/right, or close a desktop window via Win32."""
+    norm_raw = re.sub(r"[\s-]+", "_", str(op or "").strip().lower())
+    norm_op = _WINDOW_CONTROL_ALIASES.get(norm_raw)
+    if norm_op is None:
+        return False, "", f"Unsupported window_control operation: {op!r}"
+
+    if user32 is None:
+        if sys.platform != "win32":
+            return False, "", "Window control requires Windows"
+        user32 = ctypes.windll.user32
+
+    is_mock = sys.platform != "win32" or user32 is not ctypes.windll.user32
+
+    resolved_hwnd = 0
+    matched_desc = ""
+    if hwnd is not None and not isinstance(hwnd, bool):
+        try:
+            resolved_hwnd = int(hwnd)
+        except (TypeError, ValueError):
+            return False, "", f"Invalid window hwnd: {hwnd!r}"
+    elif target is not None and str(target).strip():
+        if windows is not None:
+            win_list = list(windows)
+        else:
+            if windows_fn is None:
+                from ima.vision.capture import list_windows_zorder
+
+                windows_fn = list_windows_zorder
+            try:
+                win_list = list(windows_fn(max_windows=64) or [])
+            except Exception as exc:
+                return False, "", f"Failed to list windows: {exc}"
+        match = _match_window_in_list(str(target).strip(), win_list)
+        if match is None:
+            return False, "", f"No visible window matching {target!r}"
+        try:
+            resolved_hwnd = int(_win_attr(match, "hwnd", 0) or 0)
+        except (TypeError, ValueError):
+            resolved_hwnd = 0
+        proc = str(_win_attr(match, "process_name", "") or "")
+        title = str(_win_attr(match, "title", "") or "")
+        if proc or title:
+            matched_desc = f' {proc} — "{title}"'
+    else:
+        try:
+            if foreground_fn is not None:
+                resolved_hwnd = int(foreground_fn() or 0)
+            else:
+                resolved_hwnd = int(user32.GetForegroundWindow() or 0)
+        except Exception as exc:
+            return False, "", f"Failed to resolve foreground window: {exc}"
+
+    if resolved_hwnd <= 0:
+        return False, "", "No valid target window found"
+
+    h_arg: Any = resolved_hwnd if is_mock else ctypes.c_void_p(resolved_hwnd)
+
+    try:
+        if norm_op == "minimize":
+            user32.ShowWindow(h_arg, _SW_MINIMIZE)
+            return True, f"Minimized [hwnd={resolved_hwnd}]{matched_desc}", None
+        if norm_op == "maximize":
+            user32.ShowWindow(h_arg, _SW_MAXIMIZE)
+            return True, f"Maximized [hwnd={resolved_hwnd}]{matched_desc}", None
+        if norm_op == "restore":
+            user32.ShowWindow(h_arg, _SW_RESTORE)
+            return True, f"Restored [hwnd={resolved_hwnd}]{matched_desc}", None
+        if norm_op in ("snap_left", "snap_right"):
+            if work_area_fn is not None:
+                work = work_area_fn(resolved_hwnd)
+            else:
+                work = _resolve_work_area(resolved_hwnd, user32=user32, is_mock=is_mock)
+            if work is None or len(work) != 4:
+                return False, "", "Failed to determine monitor work area"
+            left, top, right, bottom = (int(work[0]), int(work[1]), int(work[2]), int(work[3]))
+            total_w = right - left
+            total_h = bottom - top
+            if total_w <= 0 or total_h <= 0:
+                return False, "", f"Invalid monitor work area: {work!r}"
+            half_w = total_w // 2
+            if norm_op == "snap_left":
+                x, y, w, h = left, top, half_w, total_h
+                label = "Snapped left"
+            else:
+                x, y, w, h = left + half_w, top, total_w - half_w, total_h
+                label = "Snapped right"
+            user32.ShowWindow(h_arg, _SW_RESTORE)
+            ok_pos = user32.SetWindowPos(
+                h_arg,
+                0 if is_mock else ctypes.c_void_p(0),
+                x,
+                y,
+                w,
+                h,
+                _SWP_NOZORDER | _SWP_NOACTIVATE | _SWP_SHOWWINDOW,
+            )
+            if ok_pos is False or ok_pos == 0:
+                return False, "", f"SetWindowPos failed for hwnd={resolved_hwnd}"
+            return True, f"{label} [hwnd={resolved_hwnd}]{matched_desc} ({x},{y},{w},{h})", None
+        # norm_op == "close"
+        if hasattr(user32, "PostMessageW"):
+            ok_msg = user32.PostMessageW(h_arg, _WM_CLOSE, 0, 0)
+        elif hasattr(user32, "SendMessageW"):
+            ok_msg = user32.SendMessageW(h_arg, _WM_CLOSE, 0, 0)
+        else:
+            return False, "", "Win32 user32 backend lacks PostMessageW/SendMessageW"
+        if ok_msg is False or ok_msg == 0:
+            return False, "", f"Failed to post WM_CLOSE to hwnd={resolved_hwnd}"
+        return True, f"Sent close request to [hwnd={resolved_hwnd}]{matched_desc}", None
+    except Exception as exc:
+        return False, "", f"window_control({norm_op}) failed for hwnd={resolved_hwnd}: {exc}"
 
 
 def read_clipboard_text(

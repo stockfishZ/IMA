@@ -40,6 +40,154 @@ MAX_UTTERANCE_CHARS = 512
 MAX_OPEN_APP_CHARS = 60
 MAX_OPEN_URL_CHARS = 2048
 MAX_COPY_CHARS = 500
+MAX_UIA_LABEL_CHARS = 80
+
+_NON_VISUAL_INSTANT_ACTIONS = frozenset(
+    {
+        ActionType.OPEN_APP,
+        ActionType.OPEN_URL,
+        ActionType.COPY_TO_CLIPBOARD,
+        ActionType.LIST_DIRECTORY,
+        ActionType.READ_FILE,
+        ActionType.SEARCH_FILES,
+        ActionType.LIST_WINDOWS,
+        ActionType.FOCUS_WINDOW,
+        ActionType.READ_CLIPBOARD,
+        ActionType.WAIT,
+        ActionType.GREP_FILES,
+        ActionType.PRESS_KEY,
+        ActionType.SCROLL,
+        ActionType.WINDOW_CONTROL,
+    }
+)
+
+_UIA_BUTTON_CMD_RE = re.compile(
+    r"^(?P<verb>click|press|hit)(?:\s+(?:on|the))?\s+(?P<target>.+?)(?P<btn>\s+button)?$",
+    re.IGNORECASE,
+)
+_BARE_KEY_NAMES = frozenset(
+    {"enter", "return", "escape", "esc", "space", "spacebar", "tab", "backspace"}
+)
+_PASSWORD_CONTROL_RE = re.compile(
+    r"\b(?:password|passwd|passcode|passphrase|pin\s+code|one[- ]time(?:\s+code)?|2fa|otp|cvv|cvc|"
+    r"secret(?:\s+key)?|api[_ ]?key|access\s+token|auth\s+token|private\s+key|credit\s+card|"
+    r"card\s+number|security\s+code|ssn|social\s+security|totp|pwd)\b",
+    re.IGNORECASE,
+)
+_UIA_NON_CLICKABLE_ROLES = frozenset({"text", "document", "pane", "group", "window", "scrollbar", "statusbar", "tooltip"})
+
+# Expanded zero-LLM daily desktop/browser/edit/media phrase tables (sub-ms exact lookup).
+_EXACT_HOTKEY_COMMANDS: dict[str, tuple[str, str, str]] = {
+    # Tabs & Browser navigation
+    "new tab": ("Ctrl+T", "Open new tab", "New tab."),
+    "open new tab": ("Ctrl+T", "Open new tab", "New tab."),
+    "open a new tab": ("Ctrl+T", "Open new tab", "New tab."),
+    "close tab": ("Ctrl+W", "Close tab", "Closing tab."),
+    "close this tab": ("Ctrl+W", "Close tab", "Closing tab."),
+    "close the tab": ("Ctrl+W", "Close tab", "Closing tab."),
+    "reopen tab": ("Ctrl+Shift+T", "Reopen closed tab", "Reopening tab."),
+    "reopen closed tab": ("Ctrl+Shift+T", "Reopen closed tab", "Reopening tab."),
+    "reopen last tab": ("Ctrl+Shift+T", "Reopen closed tab", "Reopening tab."),
+    "restore tab": ("Ctrl+Shift+T", "Reopen closed tab", "Reopening tab."),
+    "next tab": ("Ctrl+Tab", "Next tab", "Next tab."),
+    "switch to next tab": ("Ctrl+Tab", "Next tab", "Next tab."),
+    "previous tab": ("Ctrl+Shift+Tab", "Previous tab", "Previous tab."),
+    "prev tab": ("Ctrl+Shift+Tab", "Previous tab", "Previous tab."),
+    "last tab": ("Ctrl+Shift+Tab", "Previous tab", "Previous tab."),
+    "switch to previous tab": ("Ctrl+Shift+Tab", "Previous tab", "Previous tab."),
+    "go back": ("Alt+Left", "Go back", "Going back."),
+    "navigate back": ("Alt+Left", "Go back", "Going back."),
+    "browser back": ("Alt+Left", "Go back", "Going back."),
+    "page back": ("Alt+Left", "Go back", "Going back."),
+    "go forward": ("Alt+Right", "Go forward", "Going forward."),
+    "navigate forward": ("Alt+Right", "Go forward", "Going forward."),
+    "browser forward": ("Alt+Right", "Go forward", "Going forward."),
+    "page forward": ("Alt+Right", "Go forward", "Going forward."),
+    "refresh": ("Ctrl+R", "Refresh page", "Refreshing."),
+    "refresh page": ("Ctrl+R", "Refresh page", "Refreshing."),
+    "refresh the page": ("Ctrl+R", "Refresh page", "Refreshing."),
+    "reload": ("Ctrl+R", "Reload page", "Reloading."),
+    "reload page": ("Ctrl+R", "Reload page", "Reloading."),
+    "reload the page": ("Ctrl+R", "Reload page", "Reloading."),
+    "address bar": ("Ctrl+L", "Focus address bar", "Address bar."),
+    "focus address bar": ("Ctrl+L", "Focus address bar", "Address bar."),
+    "go to address bar": ("Ctrl+L", "Focus address bar", "Address bar."),
+    "select address bar": ("Ctrl+L", "Focus address bar", "Address bar."),
+    "url bar": ("Ctrl+L", "Focus address bar", "Address bar."),
+    # Scroll to top / bottom
+    "scroll to top": ("Ctrl+Home", "Scroll to top", "Scrolling to top."),
+    "scroll top": ("Ctrl+Home", "Scroll to top", "Scrolling to top."),
+    "go to top": ("Ctrl+Home", "Scroll to top", "Scrolling to top."),
+    "scroll to bottom": ("Ctrl+End", "Scroll to bottom", "Scrolling to bottom."),
+    "scroll bottom": ("Ctrl+End", "Scroll to bottom", "Scrolling to bottom."),
+    "go to bottom": ("Ctrl+End", "Scroll to bottom", "Scrolling to bottom."),
+    # Edit & zoom
+    "undo": ("Ctrl+Z", "Undo", "Undoing."),
+    "undo that": ("Ctrl+Z", "Undo", "Undoing."),
+    "undo last": ("Ctrl+Z", "Undo", "Undoing."),
+    "redo": ("Ctrl+Y", "Redo", "Redoing."),
+    "redo that": ("Ctrl+Y", "Redo", "Redoing."),
+    "zoom in": ("Ctrl+=", "Zoom in", "Zooming in."),
+    "zoom out": ("Ctrl+-", "Zoom out", "Zooming out."),
+    "reset zoom": ("Ctrl+0", "Reset zoom", "Resetting zoom."),
+    "zoom reset": ("Ctrl+0", "Reset zoom", "Resetting zoom."),
+    # Basic keys
+    "press enter": ("Enter", "Press Enter", "Enter."),
+    "hit enter": ("Enter", "Press Enter", "Enter."),
+    "press return": ("Enter", "Press Enter", "Enter."),
+    "press escape": ("Escape", "Press Escape", "Escape."),
+    "hit escape": ("Escape", "Press Escape", "Escape."),
+    "press esc": ("Escape", "Press Escape", "Escape."),
+    "press space": ("Space", "Press Space", "Space."),
+    "hit space": ("Space", "Press Space", "Space."),
+    "press spacebar": ("Space", "Press Space", "Space."),
+    "press tab": ("Tab", "Press Tab", "Tab."),
+    "hit tab": ("Tab", "Press Tab", "Tab."),
+    "press backspace": ("Backspace", "Press Backspace", "Backspace."),
+    "hit backspace": ("Backspace", "Press Backspace", "Backspace."),
+    # Media & volume
+    "play": ("media_play_pause", "Play / Pause media", "Toggling playback."),
+    "pause": ("media_play_pause", "Play / Pause media", "Toggling playback."),
+    "play pause": ("media_play_pause", "Play / Pause media", "Toggling playback."),
+    "play music": ("media_play_pause", "Play / Pause media", "Toggling playback."),
+    "pause music": ("media_play_pause", "Play / Pause media", "Toggling playback."),
+    "play video": ("media_play_pause", "Play / Pause media", "Toggling playback."),
+    "pause video": ("media_play_pause", "Play / Pause media", "Toggling playback."),
+    "volume up": ("volume_up", "Volume up", "Volume up."),
+    "turn volume up": ("volume_up", "Volume up", "Volume up."),
+    "turn up volume": ("volume_up", "Volume up", "Volume up."),
+    "turn up the volume": ("volume_up", "Volume up", "Volume up."),
+    "louder": ("volume_up", "Volume up", "Volume up."),
+    "volume down": ("volume_down", "Volume down", "Volume down."),
+    "turn volume down": ("volume_down", "Volume down", "Volume down."),
+    "turn down volume": ("volume_down", "Volume down", "Volume down."),
+    "turn down the volume": ("volume_down", "Volume down", "Volume down."),
+    "quieter": ("volume_down", "Volume down", "Volume down."),
+    "mute audio": ("volume_mute", "Toggle audio mute", "Toggling audio mute."),
+    "mute volume": ("volume_mute", "Toggle audio mute", "Toggling audio mute."),
+    "mute sound": ("volume_mute", "Toggle audio mute", "Toggling audio mute."),
+    "mute system": ("volume_mute", "Toggle audio mute", "Toggling audio mute."),
+    "unmute audio": ("volume_mute", "Toggle audio mute", "Toggling audio mute."),
+    "unmute volume": ("volume_mute", "Toggle audio mute", "Toggling audio mute."),
+    "toggle mute": ("volume_mute", "Toggle audio mute", "Toggling audio mute."),
+}
+
+_SCROLL_DIR_RE = re.compile(
+    r"^scroll\s+(?P<dir>up|down)(?:\s+(?P<amount>\d+))?$",
+    re.IGNORECASE,
+)
+_WIN_CTRL_SIMPLE_RE = re.compile(
+    r"^(?P<op>minimize|maximize|restore|unmaximize)(?:\s+(?:this\s+|the\s+|active\s+)?window|\s+(?P<target>.+))?$",
+    re.IGNORECASE,
+)
+_WIN_CTRL_SNAP_RE = re.compile(
+    r"^snap(?:\s+(?:this\s+|the\s+|active\s+)?window|\s+(?P<target>.+?))?\s+(?P<side>left|right)$",
+    re.IGNORECASE,
+)
+_WIN_CTRL_CLOSE_RE = re.compile(
+    r"^close\s+(?:(?:this|the|active)\s+window|window|(?P<target>.+?)\s+window)$",
+    re.IGNORECASE,
+)
 
 _POLITE_PREFIX_RE = re.compile(
     r"^(?:please\s+|hey\s+ima[,\s]+|ima[,\s]+|can\s+you\s+|could\s+you\s+|would\s+you\s+)+",
@@ -100,6 +248,23 @@ _VAGUE_NOUNS = frozenset(
         "errors",
         "way",
         "help",
+    }
+)
+_UIA_VAGUE_PRONOUNS = frozenset(
+    {
+        "it",
+        "this",
+        "that",
+        "them",
+        "those",
+        "these",
+        "here",
+        "there",
+        "something",
+        "anything",
+        "everything",
+        "button",
+        "icon",
     }
 )
 
@@ -639,6 +804,62 @@ class InstantMatch:
                 working_dir=str(root_dir) if root_dir is not None else None,
                 requires_approval=False,
             )
+        if self.action_type == ActionType.PRESS_KEY:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.PRESS_KEY,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps({"keys": str(self.args.get("keys") or "")}),
+                label=self.summary,
+                target_window=target_window,
+                requires_approval=True,
+            )
+        if self.action_type == ActionType.SCROLL:
+            scroll_payload: dict[str, Any] = {
+                "dx": int(self.args.get("dx", 0)),
+                "dy": int(self.args.get("dy", 0)),
+                "direction": str(self.args.get("direction") or ("up" if int(self.args.get("dy", 0)) > 0 else "down")),
+            }
+            if target_window is not None and target_window.rect and len(target_window.rect) == 4:
+                left, top, right, bottom = (int(v) for v in target_window.rect)
+                if right > left and bottom > top:
+                    scroll_payload["x"] = (left + right) // 2
+                    scroll_payload["y"] = (top + bottom) // 2
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.SCROLL,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps(scroll_payload),
+                label=self.summary,
+                target_window=target_window,
+                requires_approval=True,
+            )
+        if self.action_type == ActionType.WINDOW_CONTROL:
+            op = str(self.args.get("op") or "").strip().lower()
+            wc_payload: dict[str, Any] = {"op": op}
+            if self.args.get("target"):
+                wc_payload["target"] = str(self.args["target"])
+            if self.args.get("hwnd") is not None:
+                wc_payload["hwnd"] = int(self.args["hwnd"])
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.WINDOW_CONTROL,
+                tier=PermissionTier.STATE_CHANGING if op == "close" else PermissionTier.LOW_IMPACT,
+                payload=json.dumps(wc_payload),
+                label=self.summary,
+                target_window=target_window,
+                requires_approval=True,
+            )
+        if self.action_type == ActionType.UI_PRESS:
+            return ActionProposal(
+                id=pid,
+                action_type=ActionType.UI_PRESS,
+                tier=PermissionTier.LOW_IMPACT,
+                payload=json.dumps(dict(self.args)),
+                label=self.summary,
+                target_window=target_window,
+                requires_approval=True,
+            )
         raise ValueError(f"Unsupported instant action type: {self.action_type!r}")
 
 
@@ -684,6 +905,38 @@ class InstantCommandMatcher:
             if 0.0 <= (self._clock() - last_ts) <= self.repeat_window_s:
                 return self._remember(last_cmd)
             return None
+
+        # 1b. Zero-LLM daily hotkeys (tabs, browser nav, edit, zoom, keys, media).
+        phrase_low = " ".join(cleaned.lower().split())
+        if hk_entry := _EXACT_HOTKEY_COMMANDS.get(phrase_low):
+            keys, summary, ack = hk_entry
+            return self._remember(
+                InstantMatch(
+                    action_type=ActionType.PRESS_KEY,
+                    args={"keys": keys},
+                    summary=summary,
+                    spoken_ack=ack,
+                )
+            )
+
+        # 1c. Scroll up / down
+        if m_scroll := _SCROLL_DIR_RE.match(phrase_low):
+            direction = m_scroll.group("dir").lower()
+            raw_amt = m_scroll.group("amount")
+            notches = max(1, min(20, int(raw_amt))) if raw_amt else 5
+            dy = notches if direction == "up" else -notches
+            return self._remember(
+                InstantMatch(
+                    action_type=ActionType.SCROLL,
+                    args={"direction": direction, "dx": 0, "dy": dy},
+                    summary=f"Scroll {direction}",
+                    spoken_ack=f"Scrolling {direction}.",
+                )
+            )
+
+        # 1d. Window control (minimize / maximize / restore / snap left|right / close window)
+        if wc_match := self._match_window_control(cleaned):
+            return self._remember(wc_match)
 
         # 2. open/launch/start [up] | pull up | bring up <url|app> (keep trailing dot before check for URLs).
         if m_open := _OPEN_CMD_RE.fullmatch(request):
@@ -994,3 +1247,245 @@ class InstantCommandMatcher:
             summary=f"Grep {pattern}",
             spoken_ack=f"Searching for {pattern}.",
         )
+
+    def _clean_window_target(self, raw_target: str | None) -> str | None:
+        if not raw_target:
+            return None
+        quoted = _unquote(raw_target)
+        target = quoted if quoted is not None else raw_target.strip()
+        if quoted is None:
+            if _TASKY_RE.search(target) or _OPEN_TASKY_RE.search(target):
+                return ""
+            target = re.sub(r"^(?:the|my|this|active)\s+", "", target, flags=re.IGNORECASE).strip()
+            target = re.sub(r"\s+window$", "", target, flags=re.IGNORECASE).strip()
+            if not target or _ARTICLE_RE.match(target) or len(target.split()) > 3:
+                return ""
+        target = target.rstrip(" .!?").strip()
+        if not target or len(target) > MAX_OPEN_APP_CHARS or target.lower() in _VAGUE_NOUNS:
+            return ""
+        return target
+
+    def _match_window_control(self, cleaned: str) -> InstantMatch | None:
+        if m_snap := _WIN_CTRL_SNAP_RE.match(cleaned):
+            side = m_snap.group("side").lower()
+            op = f"snap_{side}"
+            raw_target = m_snap.group("target")
+            target = self._clean_window_target(raw_target)
+            if raw_target and not target:
+                return None
+            args: dict[str, Any] = {"op": op}
+            if target:
+                args["target"] = target
+            label = f"Snap {target} {side}" if target else f"Snap window {side}"
+            return InstantMatch(
+                action_type=ActionType.WINDOW_CONTROL,
+                args=args,
+                summary=label,
+                spoken_ack=f"Snapping {side}.",
+            )
+
+        if m_close := _WIN_CTRL_CLOSE_RE.match(cleaned):
+            raw_target = m_close.group("target")
+            target = self._clean_window_target(raw_target)
+            if raw_target and not target:
+                return None
+            args = {"op": "close"}
+            if target:
+                args["target"] = target
+            label = f"Close {target} window" if target else "Close window"
+            return InstantMatch(
+                action_type=ActionType.WINDOW_CONTROL,
+                args=args,
+                summary=label,
+                spoken_ack="Closing window.",
+            )
+
+        if m_simple := _WIN_CTRL_SIMPLE_RE.match(cleaned):
+            raw_op = m_simple.group("op").lower()
+            op = "restore" if raw_op == "unmaximize" else raw_op
+            raw_target = m_simple.group("target")
+            if raw_op == "restore" and not raw_target and cleaned.strip().lower() == "restore":
+                return None
+            target = self._clean_window_target(raw_target)
+            if raw_target and not target:
+                return None
+            args = {"op": op}
+            if target:
+                args["target"] = target
+            verb = op.capitalize()
+            label = f"{verb} {target}" if target else f"{verb} window"
+            return InstantMatch(
+                action_type=ActionType.WINDOW_CONTROL,
+                args=args,
+                summary=label,
+                spoken_ack=f"{verb[:-1]}ing window." if verb.endswith("e") else f"{verb}ing window.",
+            )
+
+        return None
+
+
+def _iter_ui_elements(ui_table: Any) -> list[Any]:
+    if ui_table is None:
+        return []
+    elements = getattr(ui_table, "elements", None)
+    if elements is not None:
+        return list(elements)
+    if isinstance(ui_table, (list, tuple)):
+        return list(ui_table)
+    try:
+        return list(ui_table)
+    except TypeError:
+        return []
+
+
+def _valid_element_rect(el: Any) -> tuple[int, int, int, int] | None:
+    rect = getattr(el, "rect", None)
+    if not isinstance(rect, (list, tuple)) or len(rect) != 4:
+        return None
+    try:
+        left, top, width, height = (int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3]))
+    except (TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return (left, top, width, height)
+
+
+def _is_eligible_uia_target(el: Any) -> tuple[bool, str, tuple[int, int, int, int] | None]:
+    name = " ".join(str(getattr(el, "name", "") or "").split()).strip()
+    if not name:
+        return False, "", None
+    role = str(getattr(el, "role", "") or "").strip()
+    role_low = role.lower()
+    if getattr(el, "is_enabled", True) is False:
+        return False, "", None
+    if getattr(el, "is_offscreen", False) is True or getattr(el, "visible", True) is False:
+        return False, "", None
+    if getattr(el, "is_static", False) is True and role_low in _UIA_NON_CLICKABLE_ROLES:
+        return False, "", None
+    if role_low in _UIA_NON_CLICKABLE_ROLES:
+        return False, "", None
+    if (
+        bool(getattr(el, "is_password", False))
+        or "password" in role_low
+        or bool(_PASSWORD_CONTROL_RE.search(name))
+    ):
+        return False, "", None
+    rect = _valid_element_rect(el)
+    if rect is None:
+        return False, "", None
+    return True, name, rect
+
+
+def match_uia_button(
+    text: str,
+    ui_table: Any,
+    *,
+    window_info: Any = None,
+) -> ActionProposal | None:
+    """Bind ``click/press/hit <label>`` directly to a single unambiguous visible non-password UIA control.
+
+    Returns an ``ActionProposal(action_type=ActionType.UI_PRESS)`` when exactly 1 eligible
+    control matches ``<label>`` (exact match checked first, then substring); returns ``None``
+    when 0 or >=2 controls match so ambiguous utterances fall through to the VLM.
+    """
+    if ui_table is None:
+        return None
+    parts = _normalize_utterance(text)
+    if parts is None:
+        return None
+    _, cleaned = parts
+    m = _UIA_BUTTON_CMD_RE.match(cleaned)
+    if m is None:
+        return None
+
+    verb = m.group("verb").lower()
+    raw_target = (m.group("target") or "").strip()
+    explicit_button = bool(m.group("btn"))
+    quoted = _unquote(raw_target)
+    query = (quoted if quoted is not None else raw_target).strip()
+    if not query or len(query) > MAX_UIA_LABEL_CHARS:
+        return None
+    query_norm = " ".join(query.lower().split())
+    if not query_norm:
+        return None
+    if verb in ("press", "hit") and not explicit_button and query_norm in _BARE_KEY_NAMES:
+        return None
+    if quoted is None:
+        if query_norm in _UIA_VAGUE_PRONOUNS or _TASKY_RE.search(query):
+            return None
+        if len(query_norm.split()) > 6:
+            return None
+
+    eligible: list[tuple[Any, str, str, tuple[int, int, int, int]]] = []
+    for el in _iter_ui_elements(ui_table):
+        ok, clean_name, rect = _is_eligible_uia_target(el)
+        if not ok or rect is None:
+            continue
+        eligible.append((el, clean_name, clean_name.lower(), rect))
+
+    if not eligible:
+        return None
+
+    exact = [item for item in eligible if item[2] == query_norm]
+    if len(exact) == 1:
+        chosen = exact[0]
+    elif len(exact) >= 2:
+        return None
+    else:
+        wb_re = re.compile(rf"(?<!\w){re.escape(query_norm)}(?!\w)", re.IGNORECASE)
+        partial = [item for item in eligible if wb_re.search(item[2])]
+        if len(partial) != 1:
+            return None
+        chosen = partial[0]
+
+    el, clean_name, _, rect = chosen
+    left, top, width, height = rect
+    cx = left + width // 2
+    cy = top + height // 2
+    role = str(getattr(el, "role", "") or "Button").strip() or "Button"
+    el_id = str(getattr(el, "id", "") or "").strip()
+    payload = {
+        "element_id": el_id,
+        "element_name": clean_name,
+        "element_role": role,
+        "rect": [left, top, width, height],
+        "x": cx,
+        "y": cy,
+        "prefer_uia": True,
+    }
+    return ActionProposal(
+        id=uuid.uuid4().hex,
+        action_type=ActionType.UI_PRESS,
+        tier=PermissionTier.LOW_IMPACT,
+        payload=json.dumps(payload),
+        label=f'Press "{clean_name}"',
+        target_window=window_info if isinstance(window_info, WindowInfo) else None,
+        requires_approval=True,
+    )
+
+
+_DEFAULT_PROBE_MATCHER = InstantCommandMatcher()
+
+
+def is_non_visual_instant_text(
+    text: str,
+    *,
+    matcher: InstantCommandMatcher | None = None,
+) -> bool:
+    """Return ``True`` if ``text`` resolves to a local control or non-visual instant command.
+
+    Used by ``handle_voice_turn`` to skip or cancel unnecessary screenshot captures.
+    Does not mutate ``matcher`` repeat history.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if match_local_control(text) is not None:
+        return True
+    probe = matcher if matcher is not None else _DEFAULT_PROBE_MATCHER
+    saved_last = probe._last_match
+    try:
+        matched = probe.match(text)
+    finally:
+        probe._last_match = saved_last
+    return matched is not None and matched.action_type in _NON_VISUAL_INSTANT_ACTIONS

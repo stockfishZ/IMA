@@ -41,9 +41,13 @@ def test_build_element_table_dedup_overlap_and_lookup() -> None:
         window_rect=(0, 0, 1920, 1020),
     )
     assert len(table) == 2
-    assert table.get("#1") == UIElement(id="#1", role="Button", name="Inductor", rect=(832, 59, 39, 39))
-    assert table.get("2") == UIElement(id="#2", role="Button", name="Component", rect=(910, 59, 39, 39))
-    assert table.find_by_name("component") == table.get("#2")
+    el1 = table.get("#1")
+    el2 = table.get("2")
+    assert el1 is not None and (el1.id, el1.role, el1.name, el1.rect) == ("#1", "Button", "Inductor", (832, 59, 39, 39))
+    assert el1.compact_rect is not None
+    assert el2 is not None and (el2.id, el2.role, el2.name, el2.rect) == ("#2", "Button", "Component", (910, 59, 39, 39))
+    assert el2.compact_rect is not None
+    assert table.find_by_name("component") == el2
     assert table.format_for_prompt() == "#1 [Button] Inductor\n#2 [Button] Component"
 
 

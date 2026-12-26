@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, Literal
@@ -14,10 +16,11 @@ from pydantic import ValidationError
 
 from ima.config import ImaSettings
 from ima.models import GatewayHealth
-from ima.security.egress import EgressPolicy
+from ima.security.egress import EgressError, EgressPolicy
 from ima.security.redact import redact_secrets
 
 _LOCAL_HTTP_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_PREWARM_MIN_INTERVAL_S = 20.0
 _RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 _RETRYABLE_EXCEPTIONS = (httpx.ConnectError, httpx.ReadTimeout, httpx.PoolTimeout)
 _RETRY_BACKOFFS: tuple[float, ...] = (0.35, 0.85)
@@ -30,6 +33,171 @@ _THINKING_TO_REASONING_EFFORT: dict[str, str] = {
     "high": "high",
     "max": "high",
 }
+_FENCE_STRIP_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def _http2_available() -> bool:
+    """Return True when the optional ``h2`` package is installed for HTTP/2 multiplexing."""
+    try:
+        return importlib.util.find_spec("h2") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _is_deepseek_target(model: str, base_url: str) -> bool:
+    """Return True when the configured model or endpoint targets DeepSeek."""
+    return "deepseek" in (model or "").lower() or "deepseek" in (base_url or "").lower()
+
+
+def _try_build_tool_call_obj(idx: int, entry: dict[str, str]) -> dict[str, Any] | None:
+    """Assemble a completed mid-stream tool call dict without failing the stream."""
+    name = (entry.get("name") or "").strip()
+    if not name:
+        return None
+    raw_args = entry.get("arguments") or "{}"
+    try:
+        parsed_args = json.loads(raw_args)
+    except ValueError:
+        repaired = _repair_tool_args_json(raw_args)
+        if repaired is None:
+            return None
+        parsed_args = repaired
+    if not isinstance(parsed_args, dict):
+        return None
+    return {
+        "id": entry.get("id") or f"call_{idx}",
+        "name": name,
+        "arguments": parsed_args,
+    }
+
+
+def _escape_invalid_backslashes_in_json(text: str) -> str:
+    """Escape raw Windows path backslashes (including ``\\r/\\n/\\t/\\b/\\f`` in drive/UNC paths) in JSON strings."""
+    out: list[str] = []
+    in_str = False
+    is_win_path_str = False
+    i = 0
+    n = len(text)
+    valid_simple = frozenset('"\\/bfnrt')
+    path_ambiguous = frozenset("bfnrt")
+    hex_chars = frozenset("0123456789abcdefABCDEF")
+    while i < n:
+        ch = text[i]
+        if not in_str:
+            if ch == '"':
+                in_str = True
+                # Detect Windows drive ("C:\...") or UNC ("\\server\...") string literals
+                rem = text[i + 1 : i + 5]
+                is_win_path_str = (
+                    (len(rem) >= 3 and rem[0].isalpha() and rem[1] == ":" and rem[2] == "\\")
+                    or (len(rem) >= 2 and rem[0] == "\\" and rem[1] == "\\")
+                )
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_str = False
+            is_win_path_str = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "\\":
+            if i + 1 < n:
+                nxt = text[i + 1]
+                if nxt == "\\":
+                    out.append("\\\\")
+                    i += 2
+                    continue
+                if is_win_path_str and nxt in path_ambiguous:
+                    out.append("\\\\")
+                    i += 1
+                    continue
+                if nxt in valid_simple:
+                    out.append("\\")
+                    out.append(nxt)
+                    i += 2
+                    continue
+                if nxt == "u" and i + 5 < n and all(c in hex_chars for c in text[i + 2 : i + 6]):
+                    out.append(text[i : i + 6])
+                    i += 6
+                    continue
+                out.append("\\\\")
+                i += 1
+                continue
+            out.append("\\\\")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _close_truncated_json(text: str) -> str:
+    """Append missing closing quote/brackets/braces for truncated JSON tool arguments."""
+    stack: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch in ("}", "]") and stack and stack[-1] == ch:
+            stack.pop()
+    repaired = text
+    if in_str:
+        if repaired.endswith("\\") and not repaired.endswith("\\\\"):
+            repaired = repaired[:-1]
+        repaired += '"'
+    repaired = _TRAILING_COMMA_RE.sub(r"\1", repaired)
+    stripped_end = repaired.rstrip()
+    if stripped_end.endswith(","):
+        repaired = stripped_end[:-1]
+    if stack:
+        repaired += "".join(reversed(stack))
+    return _TRAILING_COMMA_RE.sub(r"\1", repaired)
+
+
+def _repair_tool_args_json(raw: str) -> dict[str, Any] | None:
+    """Deterministically repair common malformed tool-call JSON (Windows ``\\``, trailing commas, missing ``}``)."""
+    candidate = (raw or "").strip()
+    if not candidate:
+        return {}
+    fence = _FENCE_STRIP_RE.match(candidate)
+    if fence:
+        candidate = fence.group(1).strip()
+
+    attempts = [
+        _TRAILING_COMMA_RE.sub(r"\1", candidate),
+        _escape_invalid_backslashes_in_json(candidate),
+    ]
+    escaped_and_clean = _TRAILING_COMMA_RE.sub(r"\1", attempts[-1])
+    attempts.append(escaped_and_clean)
+    attempts.append(_close_truncated_json(escaped_and_clean))
+
+    seen: set[str] = set()
+    for text in attempts:
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
 
 
 def _extract_error_detail(body: bytes, secret: str = "") -> str:
@@ -175,9 +343,12 @@ class GatewayClient:
             base_url=self.base_url,
             headers=headers,
             follow_redirects=False,
+            http2=_http2_available(),
+            limits=httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=60.0),
             timeout=client_timeout,
             transport=transport,
         )
+        self._last_request_t: float = 0.0
         self._abort_event = asyncio.Event()
         self._abort_epoch = 0
         self._abort_waiters: set[asyncio.Event] = set()
@@ -185,7 +356,9 @@ class GatewayClient:
         self._closing_tasks: set[asyncio.Task[Any]] = set()
         self._supports_stream_options: bool = True
         self._supports_reasoning_effort: bool = True
+        self._supports_thinking: bool = True
         self._supports_tool_choice: bool = True
+        self._last_stream_saw_reasoning: bool = False
         self._context_limit: int | None = None
 
     @property
@@ -231,6 +404,22 @@ class GatewayClient:
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    async def prewarm(self, *, force: bool = False) -> None:
+        """Warm the TCP/TLS socket with a zero-payload HEAD request obeying EgressPolicy."""
+        try:
+            self._enforce_egress()
+        except EgressError:
+            return
+        now = time.monotonic()
+        if not force and self._last_request_t > 0.0 and (now - self._last_request_t) < _PREWARM_MIN_INTERVAL_S:
+            return
+        url = self._endpoint_url("models" if self._api_mode == "openai_compatible" else "health")
+        try:
+            await self._client.head(url, timeout=3.0)
+            self._last_request_t = time.monotonic()
+        except (httpx.HTTPError, OSError, asyncio.TimeoutError):
+            pass
 
     @staticmethod
     async def _close_response_safely(resp: httpx.Response) -> None:
@@ -312,6 +501,7 @@ class GatewayClient:
                     raise GatewayUnavailableError("Gateway request aborted", kind="aborted", retryable=False)
                 try:
                     resp = await make_request()
+                    self._last_request_t = time.monotonic()
                 except _RETRYABLE_EXCEPTIONS as exc:
                     if cancel_ev.is_set() or self._abort_epoch != start_epoch:
                         raise GatewayUnavailableError("Gateway request aborted", kind="aborted", retryable=False) from exc
@@ -470,8 +660,12 @@ class GatewayClient:
         cancel_ev = asyncio.Event()
         start_epoch = self._abort_epoch
         self._abort_waiters.add(cancel_ev)
+        effective_model = model or self._settings.vlm_model
+        is_deepseek = _is_deepseek_target(effective_model, self.base_url)
+        norm_thinking = (thinking_level or "").strip().lower()
+        norm_reasoning = (reasoning_effort or "").strip().lower()
         body: dict[str, Any] = {
-            "model": model or self._settings.vlm_model,
+            "model": effective_model,
             "messages": messages,
             "stream": True,
         }
@@ -488,16 +682,20 @@ class GatewayClient:
                 body["tool_choice"] = tool_choice
         if self._supports_reasoning_effort:
             eff_reasoning: str | None = None
-            if reasoning_effort is not None and reasoning_effort.strip():
-                eff_reasoning = reasoning_effort.strip().lower()
-            elif (
-                thinking_level is not None
-                and thinking_level.strip()
-                and self._api_mode != "colab"
-            ):
-                eff_reasoning = _THINKING_TO_REASONING_EFFORT.get(thinking_level.strip().lower())
+            if norm_reasoning:
+                eff_reasoning = norm_reasoning
+            elif norm_thinking and self._api_mode != "colab":
+                eff_reasoning = _THINKING_TO_REASONING_EFFORT.get(norm_thinking)
+                if eff_reasoning is None and is_deepseek and norm_thinking in ("off", "none"):
+                    eff_reasoning = "none"
             if eff_reasoning is not None:
                 body["reasoning_effort"] = eff_reasoning
+        if (
+            self._supports_thinking
+            and is_deepseek
+            and (norm_thinking in ("off", "none") or norm_reasoning in ("off", "none"))
+        ):
+            body["thinking"] = {"type": "disabled"}
         if max_tokens is not None:
             body["max_tokens"] = max_tokens
         if temperature is not None:
@@ -517,9 +715,11 @@ class GatewayClient:
         tool_acc: dict[int, dict[str, str]] = {}
         finish_reason: str | None = None
         usage: dict[str, Any] | None = None
+        saw_reasoning = False
 
         retried_without_stream_options = False
         retried_without_reasoning_effort = False
+        retried_without_thinking = False
         retried_without_tool_choice = False
         attempt = 0
 
@@ -530,14 +730,18 @@ class GatewayClient:
                     return
 
                 tool_acc = {}
+                ready_emitted: set[int] = set()
                 finish_reason = None
                 usage = None
+                saw_reasoning = False
+                self._last_stream_saw_reasoning = False
                 first_event_seen = False
                 retry_delay: float | None = None
                 retry_without_optional_param = False
 
                 try:
                     async with self._client.stream("POST", url, json=body) as resp:
+                        self._last_request_t = time.monotonic()
                         self._active_responses.add(resp)
                         try:
                             if cancel_ev.is_set() or self._abort_epoch != start_epoch:
@@ -614,6 +818,15 @@ class GatewayClient:
                                         self._supports_reasoning_effort = False
                                         body.pop("reasoning_effort", None)
                                         retried_without_reasoning_effort = True
+                                        retry_without_optional_param = True
+                                    if (
+                                        not retried_without_thinking
+                                        and "thinking" in body
+                                        and "thinking" in searchable_lower
+                                    ):
+                                        self._supports_thinking = False
+                                        body.pop("thinking", None)
+                                        retried_without_thinking = True
                                         retry_without_optional_param = True
                                     if (
                                         not retried_without_tool_choice
@@ -713,12 +926,26 @@ class GatewayClient:
                                             finish_reason = choice["finish_reason"]
 
                                         delta = choice.get("delta") or {}
+                                        if delta.get("reasoning_content") or delta.get("reasoning"):
+                                            saw_reasoning = True
                                         content = delta.get("content")
                                         if content:
                                             yield {"type": "delta", "content": content}
 
                                         for tc in delta.get("tool_calls") or []:
                                             idx = int(tc.get("index", 0))
+                                            if idx not in tool_acc:
+                                                for prev_idx in sorted(tool_acc):
+                                                    if prev_idx < idx and prev_idx not in ready_emitted:
+                                                        ready_obj = _try_build_tool_call_obj(
+                                                            prev_idx, tool_acc[prev_idx]
+                                                        )
+                                                        if ready_obj is not None:
+                                                            ready_emitted.add(prev_idx)
+                                                            yield {
+                                                                "type": "tool_call_ready",
+                                                                "tool_call": ready_obj,
+                                                            }
                                             entry = tool_acc.setdefault(idx, {"id": "", "name": "", "arguments": ""})
                                             if tc.get("id"):
                                                 entry["id"] = tc["id"]
@@ -731,6 +958,19 @@ class GatewayClient:
                                                     entry["name"] += name_part
                                             if fn.get("arguments"):
                                                 entry["arguments"] += fn["arguments"]
+
+                                        if choice.get("finish_reason") == "tool_calls":
+                                            for prev_idx in sorted(tool_acc):
+                                                if prev_idx not in ready_emitted:
+                                                    ready_obj = _try_build_tool_call_obj(
+                                                        prev_idx, tool_acc[prev_idx]
+                                                    )
+                                                    if ready_obj is not None:
+                                                        ready_emitted.add(prev_idx)
+                                                        yield {
+                                                            "type": "tool_call_ready",
+                                                            "tool_call": ready_obj,
+                                                        }
                                 finally:
                                     if next_line_task is not None and not next_line_task.done():
                                         next_line_task.cancel()
@@ -806,16 +1046,20 @@ class GatewayClient:
 
         for idx in sorted(tool_acc):
             entry = tool_acc[idx]
+            raw_args = entry["arguments"] or "{}"
             try:
-                parsed_args = json.loads(entry["arguments"] or "{}")
+                parsed_args = json.loads(raw_args)
             except ValueError as exc:
-                yield {
-                    "type": "error",
-                    "kind": "bad_tool_call",
-                    "retryable": False,
-                    "message": f"Invalid JSON arguments for tool {entry['name']!r}: {exc}",
-                }
-                return
+                repaired = _repair_tool_args_json(raw_args)
+                if repaired is None:
+                    yield {
+                        "type": "error",
+                        "kind": "bad_tool_call",
+                        "retryable": False,
+                        "message": f"Invalid JSON arguments for tool {entry['name']!r}: {exc}",
+                    }
+                    return
+                parsed_args = repaired
             yield {
                 "type": "tool_call",
                 "id": entry["id"] or f"call_{idx}",
@@ -823,4 +1067,9 @@ class GatewayClient:
                 "arguments": parsed_args,
             }
 
-        yield {"type": "done", "finish_reason": finish_reason or "stop", "usage": usage}
+        self._last_stream_saw_reasoning = saw_reasoning
+        yield {
+            "type": "done",
+            "finish_reason": finish_reason or "stop",
+            "usage": usage,
+        }

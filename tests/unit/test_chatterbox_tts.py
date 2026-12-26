@@ -262,13 +262,16 @@ def test_settings_defaults_env_and_egress_treat_chatterbox_as_local(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     defaults = ImaSettings()
-    assert defaults.tts_provider == "chatterbox"
+    assert defaults.tts_provider == "auto"
     assert defaults.chatterbox_variant == "turbo"
     assert defaults.chatterbox_voice_prompt == ""
     assert defaults.chatterbox_device == "auto"
     assert defaults.chatterbox_exaggeration == 0.5
     assert defaults.chatterbox_cfg_weight == 0.5
-    assert defaults.allow_cloud_tts is False
+    assert defaults.allow_cloud_tts is True
+
+    cb_defaults = ImaSettings(tts_provider="chatterbox")
+    assert cb_defaults.allow_cloud_tts is False
 
     monkeypatch.setenv("IMA_CHATTERBOX_VARIANT", "standard")
     monkeypatch.setenv("IMA_CHATTERBOX_VOICE_PROMPT", "D:/voices/me.wav")
@@ -299,7 +302,9 @@ def test_settings_dialog_chatterbox_controls_visibility_and_save(qtbot, tmp_path
         dlg = tray.open_settings_dialog()
         cb_idx = dlg.tts_provider_combo.findData("chatterbox")
         assert cb_idx >= 0
-        # Visible by default now that Chatterbox Turbo is the default voice.
+        # Hidden by default under streaming local "auto" default; selecting Chatterbox reveals controls.
+        assert dlg._chatterbox_group.isHidden()
+        dlg.tts_provider_combo.setCurrentIndex(cb_idx)
         assert not dlg._chatterbox_group.isHidden()
         assert dlg.chatterbox_variant_combo.currentData() == "turbo"
 

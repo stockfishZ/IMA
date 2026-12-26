@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections.abc import Sequence
+from typing import Any
 
 from ima.actions.instant import (
     InstantMatch,
@@ -35,6 +37,116 @@ from ima.controller.prompt_helpers import (
 )
 
 log = logging.getLogger("ima.main")
+
+
+def _extract_screen_metrics(screen: Any) -> tuple[float, float, float, float, float, float, float] | None:
+    """Return ``(phys_x, phys_y, phys_w, phys_h, log_x, log_y, dpr)`` for a QScreen or duck-typed screen."""
+    try:
+        dpr = max(0.25, float(screen.devicePixelRatio() or 1.0))
+        geom = screen.geometry()
+        lx = float(geom.x())
+        ly = float(geom.y())
+        lw = max(1.0, float(geom.width()))
+        lh = max(1.0, float(geom.height()))
+    except Exception:
+        return None
+    phys_rect = getattr(screen, "physical_rect", None)
+    if callable(phys_rect):
+        try:
+            phys_rect = phys_rect()
+        except Exception:
+            phys_rect = None
+    if isinstance(phys_rect, (tuple, list)) and len(phys_rect) == 4:
+        px, py, pw, ph = (float(phys_rect[0]), float(phys_rect[1]), float(phys_rect[2]), float(phys_rect[3]))
+        return (px, py, max(1.0, pw), max(1.0, ph), lx, ly, dpr)
+    # In Qt 6 on Windows (QWindowsScreen), QScreen.geometry().topLeft() is anchored at
+    # the monitor's native physical origin while width/height are scaled by 1/dpr.
+    return (lx, ly, lw * dpr, lh * dpr, lx, ly, dpr)
+
+
+def _qt_screens(screens: Sequence[Any] | None = None) -> list[Any]:
+    if screens is not None:
+        return list(screens)
+    try:
+        from PySide6.QtGui import QGuiApplication
+
+        if QGuiApplication.instance() is not None:
+            return list(QGuiApplication.screens())
+    except Exception:
+        pass
+    return []
+
+
+def physical_to_logical(
+    px_x: float,
+    px_y: float,
+    *,
+    screens: Sequence[Any] | None = None,
+    fallback_dpr: float = 1.0,
+) -> tuple[float, float]:
+    """Convert physical virtual-desktop pixel coordinates to Qt logical DIPs per monitor."""
+    fx, fy = float(px_x), float(px_y)
+    cand_screens = _qt_screens(screens)
+    best_metrics: tuple[float, float, float, float, float, float, float] | None = None
+    best_dist_sq: float | None = None
+
+    for screen in cand_screens:
+        metrics = _extract_screen_metrics(screen)
+        if metrics is None:
+            continue
+        px, py, pw, ph, lx, ly, dpr = metrics
+        if px <= fx < px + pw and py <= fy < py + ph:
+            return (lx + (fx - px) / dpr, ly + (fy - py) / dpr)
+        dx = max(px - fx, 0.0, fx - (px + pw))
+        dy = max(py - fy, 0.0, fy - (py + ph))
+        dist_sq = dx * dx + dy * dy
+        if best_dist_sq is None or dist_sq < best_dist_sq:
+            best_dist_sq = dist_sq
+            best_metrics = metrics
+
+    if best_metrics is not None:
+        px, py, _pw, _ph, lx, ly, dpr = best_metrics
+        return (lx + (fx - px) / dpr, ly + (fy - py) / dpr)
+
+    scale = max(0.25, float(fallback_dpr or 1.0))
+    return (fx / scale, fy / scale)
+
+
+def logical_to_physical(
+    lx: float,
+    ly: float,
+    *,
+    screens: Sequence[Any] | None = None,
+    fallback_dpr: float = 1.0,
+) -> tuple[float, float]:
+    """Convert Qt logical DIP coordinates to physical virtual-desktop pixels per monitor."""
+    flx, fly = float(lx), float(ly)
+    cand_screens = _qt_screens(screens)
+    best_metrics: tuple[float, float, float, float, float, float, float] | None = None
+    best_dist_sq: float | None = None
+
+    for screen in cand_screens:
+        metrics = _extract_screen_metrics(screen)
+        if metrics is None:
+            continue
+        px, py, pw, ph, gx, gy, dpr = metrics
+        lw = pw / dpr
+        lh = ph / dpr
+        if gx <= flx < gx + lw and gy <= fly < gy + lh:
+            return (px + (flx - gx) * dpr, py + (fly - gy) * dpr)
+        dx = max(gx - flx, 0.0, flx - (gx + lw))
+        dy = max(gy - fly, 0.0, fly - (gy + lh))
+        dist_sq = dx * dx + dy * dy
+        if best_dist_sq is None or dist_sq < best_dist_sq:
+            best_dist_sq = dist_sq
+            best_metrics = metrics
+
+    if best_metrics is not None:
+        px, py, _pw, _ph, gx, gy, dpr = best_metrics
+        return (px + (flx - gx) * dpr, py + (fly - gy) * dpr)
+
+    scale = max(0.25, float(fallback_dpr or 1.0))
+    return (flx * scale, fly * scale)
 
 
 class ActionsMixin:
@@ -159,7 +271,10 @@ class ActionsMixin:
         target_win = (
             capture.window
             if capture is not None
-            else (self._last_capture.window if self._last_capture is not None else None)
+            else (
+                getattr(self, "_last_foreground_window", None)
+                or (self._last_capture.window if self._last_capture is not None else None)
+            )
         )
         proposal = match.to_proposal(target_window=target_win)
 
@@ -203,7 +318,9 @@ class ActionsMixin:
                 return refusal
 
             if not decision.requires_approval:
-                res = await asyncio.to_thread(self.executor.execute, proposal, True, self.session_id)
+                res = await asyncio.to_thread(
+                    self._exec_proposal_sync, proposal, True, self._turn_cancel_event
+                )
                 if res.ok:
                     out_text = res.output.strip() or match.spoken_ack
                     spoken_text = self._instant_spoken_followup(match, out_text)
@@ -263,6 +380,102 @@ class ActionsMixin:
         self._record_telemetry(turn_clock)
         return reply
 
+    async def _execute_instant_proposal(
+        self,
+        text_prompt: str,
+        proposal: ActionProposal,
+        *,
+        capture: CaptureResult | None,
+        turn_clock: TurnClock,
+    ) -> AssistantReply:
+        """Route a Direct UIA Button Binding proposal strictly through ActionPolicy (<50 ms, 0 LLM tokens)."""
+        turn_clock.fast_path = True
+        target_win = proposal.target_window or (capture.window if capture is not None else None)
+        user_msg_id = self.store.add_message(
+            self.session_id,
+            "user",
+            text_prompt,
+            has_image=False,
+            app_name=target_win.process_name if target_win is not None else None,
+            window_title=target_win.title if target_win is not None else None,
+        )
+        self._last_user_message_id = user_msg_id
+        self._last_visual_note_id = None
+        self.hud.set_pinned(False)
+
+        with turn_clock.stage("dispatch"):
+            decision = self.policy.evaluate(proposal)
+            if not decision.allowed or decision.tier == PermissionTier.HARD_BLOCKED:
+                self._pending_proposal = None
+                self.audit.record(
+                    self.audit.make_record(
+                        session_id=self.session_id,
+                        tier=decision.tier,
+                        action_type=proposal.action_type.value,
+                        decision="blocked_policy",
+                        payload=proposal.payload,
+                        target_app=target_win.process_name if target_win is not None else None,
+                        target_hwnd=target_win.hwnd if target_win is not None else None,
+                        result_status=decision.reason,
+                    )
+                )
+                self.orb.set_state(ImaState.BLOCKED)
+                refusal = AssistantReply(
+                    text=f"Blocked by local safety policy: {decision.reason}",
+                    spoken_text="",
+                )
+                self._last_reply = refusal
+                self.hud.show_reply(refusal, anchor_center=self.orb.center_point())
+                turn_clock.finish()
+                self._record_telemetry(turn_clock)
+                return refusal
+
+            if not decision.requires_approval:
+                res = await asyncio.to_thread(
+                    self._exec_proposal_sync, proposal, True, self._turn_cancel_event
+                )
+                out_text = (res.output.strip() or proposal.label) if res.ok else (res.error or f"Failed: {proposal.label}")
+                reply = AssistantReply(text=out_text, spoken_text="")
+                self._last_reply = reply
+                self.store.add_message(
+                    self.session_id,
+                    "assistant",
+                    out_text,
+                    spoken_summary="",
+                    app_name=target_win.process_name if target_win is not None else None,
+                    window_title=target_win.title if target_win is not None else None,
+                )
+                if self.assistant_mode == AssistantMode.WORK and hasattr(self.hud, "show_work_step"):
+                    self.hud.show_work_step(out_text if not res.ok else proposal.label, done=True, anchor_center=self.orb.center_point())
+                    if not self._live_mic_active:
+                        self._schedule_work_pill_hide(1600)
+                    self._set_idle_or_offline()
+                else:
+                    self.orb.set_state(ImaState.ANSWERING)
+                    self.hud.show_reply(reply, anchor_center=self.orb.center_point())
+                turn_clock.finish()
+                self._record_telemetry(turn_clock)
+                return reply
+
+            gated = proposal.model_copy(update={"tier": decision.tier, "requires_approval": True})
+            reply = AssistantReply(text=proposal.label, spoken_text="", proposal=gated)
+            self._last_reply = reply
+            self.store.add_message(
+                self.session_id,
+                "assistant",
+                proposal.label,
+                spoken_summary="",
+                app_name=target_win.process_name if target_win is not None else None,
+                window_title=target_win.title if target_win is not None else None,
+            )
+            self._pending_proposal = gated
+            self.orb.set_state(ImaState.SAFETY_GATE)
+            self.safety_sheet.prompt_proposal(gated, anchor_center=self.orb.center_point())
+
+        turn_clock.finish()
+        self._record_telemetry(turn_clock)
+        return reply
+
     @staticmethod
     def _instant_spoken_followup(match: InstantMatch, out_text: str) -> str:
         """Concise spoken follow-up for read-only instant actions (never read clipboard aloud)."""
@@ -294,11 +507,8 @@ class ActionsMixin:
     def _point_hits_hud(self, px_x: int | None, px_y: int | None) -> bool:
         if px_x is None or px_y is None or not self.hud.isVisible():
             return False
-        if hasattr(self.guide_overlay, "_physical_to_logical"):
-            lx, ly = self.guide_overlay._physical_to_logical(px_x, px_y)
-        else:
-            dpr = max(0.25, float(self.hud.devicePixelRatioF() or 1.0))
-            lx, ly = float(px_x) / dpr, float(px_y) / dpr
+        dpr = max(0.25, float(self.hud.devicePixelRatioF() or 1.0))
+        lx, ly = physical_to_logical(px_x, px_y, fallback_dpr=dpr)
         return self.hud.frameGeometry().adjusted(-8, -8, 8, 8).contains(int(round(lx)), int(round(ly)))
 
     def _gui_proposal_hits_hud(self, proposal: ActionProposal) -> bool:
@@ -329,19 +539,14 @@ class ActionsMixin:
         target_rect = _capture_window_rect(cap)
         dpi_scale = float(cap.dpi_scale) if cap is not None and cap.dpi_scale > 0 else None
         annotations: list[GuideAnnotation] = []
-        to_logical = getattr(self.guide_overlay, "_physical_to_logical", None)
+        fallback_scale = dpi_scale or 1.0
 
         if isinstance(raw_rect, (list, tuple)) and len(raw_rect) == 4:
             vals = [_coerce_int(v) for v in raw_rect]
             if all(v is not None for v in vals) and vals[2] > 0 and vals[3] > 0:  # type: ignore[operator]
                 rx, ry, rw, rh = int(vals[0]), int(vals[1]), int(vals[2]), int(vals[3])  # type: ignore[arg-type]
-                if callable(to_logical):
-                    lx1, ly1 = to_logical(rx, ry)
-                    lx2, ly2 = to_logical(rx + rw, ry + rh)
-                else:
-                    scale = dpi_scale or 1.0
-                    lx1, ly1 = rx / scale, ry / scale
-                    lx2, ly2 = (rx + rw) / scale, (ry + rh) / scale
+                lx1, ly1 = physical_to_logical(rx, ry, fallback_dpr=fallback_scale)
+                lx2, ly2 = physical_to_logical(rx + rw, ry + rh, fallback_dpr=fallback_scale)
                 annotations.append(
                     GuideAnnotation(
                         kind=AnnotationKind.BOX,
@@ -355,11 +560,7 @@ class ActionsMixin:
                     )
                 )
         elif px_x is not None and px_y is not None:
-            if callable(to_logical):
-                lx, ly = to_logical(px_x, px_y)
-            else:
-                scale = dpi_scale or 1.0
-                lx, ly = px_x / scale, px_y / scale
+            lx, ly = physical_to_logical(px_x, px_y, fallback_dpr=fallback_scale)
             annotations.append(
                 GuideAnnotation(
                     kind=AnnotationKind.POINT,
